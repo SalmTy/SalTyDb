@@ -311,11 +311,7 @@ fn a_refusal_inside_a_change_set_is_in_the_audit_log() {
 #[test]
 fn an_impersonated_users_password_needs_their_current_one() {
     let s = started_with(|d| d.security.password_change_needs_current = true);
-    s.user("da", &["DataAdmin"]);
-    let as_u1 = |body: Value| {
-        let headers = [("Authorization", &*basic("da", "pw")), (saltydb_server::compat::IMPERSONATE_HEADER, "u1")];
-        s.plain("db", &headers, "PATCH", "Users('u1')", body.to_string().as_bytes())
-    };
+    let as_u1 = |body: Value| s.acting(ADMIN, "u1", "PATCH", "Users('u1')", body);
     as_u1(json!({ "Password": "taken" })).refused(403, "278");
     assert_eq!((s.sign_in("u1", "pw").status, s.sign_in("u1", "taken").status), (200, 401));
     as_u1(json!({ "FriendlyName": "Uno" })).ok();
@@ -381,6 +377,22 @@ fn a_data_administrator_gives_no_user_and_no_group_an_attribute() {
     // Any other dimension's are its own.
     s.by("da", "POST", &format!("{}/ElementAttributes", hier("A")), json!({ "Name": "Label", "Type": "String" })).ok();
     s.write("da", "}ElementAttributes_A", &["a", "Label"], "text").ok();
+}
+
+#[test]
+fn a_data_administrator_acting_as_a_writer_of_users_attributes_writes_none() {
+    let s = with_data_admin();
+    s.rights("}CubeSecurity", "G1", "C:WRITE");
+    s.attribute("}Clients", "Known as", "Alias");
+    let cube = "}ElementAttributes_}Clients";
+    s.put("}CubeSecurity", &[cube, "G1"], "WRITE");
+    let body = json!({ "Cells": [{ "Tuple": ["boss2", "Known as"] }], "Value": "mine" });
+    let at = act(&at_cube(cube), "Update");
+    s.acting("da", "u1", "POST", &at, body.clone()).refused(400, "63");
+    let number = json!({ "Cells": [{ "Tuple": ["a", "v"] }], "Value": 3 });
+    s.acting("da", "u1", "POST", &act("Cubes('C')", "Update"), number).ok();
+    // (The user themselves has the right by }CubeSecurity.)
+    s.by("u1", "POST", &at, body).ok();
 }
 
 #[test]

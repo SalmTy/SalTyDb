@@ -31,6 +31,7 @@ mod address;
 mod admin;
 mod body;
 mod cells;
+pub(crate) mod credentials;
 mod elsewhere;
 pub(crate) mod ended;
 mod graph;
@@ -243,6 +244,8 @@ pub struct Services {
     pub sessions: Option<Arc<crate::auth::Sessions>>,
     /// The request's session id, if any.
     pub session: Option<String>,
+    /// Where the request came from, if that is known.
+    pub peer: Option<std::net::IpAddr>,
     /// Process error logs of the database.
     pub error_logs: Arc<crate::process::ErrorLogs>,
     /// Process debugging sessions of the database.
@@ -398,6 +401,9 @@ struct Secured<'a> {
     /// Whether the request's user gave their credentials lately enough for
     /// the changes `Security.ReauthMinutes` guards (see `signed_in_lately`).
     fresh: bool,
+    /// The request, which knows of an administrator who acts as the user
+    /// (see `credentials`).
+    svc: Option<&'a Services>,
 }
 
 /// Whether the request's user gave their credentials lately enough for the
@@ -790,6 +796,7 @@ impl Backend for Secured<'_> {
         }
         let model = self.inner.model();
         check_ops(&model, &self.principal, &ops)?;
+        credentials::check_acting(&model, || credentials::acting(self.svc?), &ops)?;
         let ended = ended::Ended::by(&model, &ops);
         self.inner.execute(ops)?;
         ended.end();
@@ -1477,7 +1484,7 @@ fn dispatch_once(db: &mut dyn Backend, svc: &Services, req: &Request) -> Reply {
     };
     let scope = RequestScope::enter(scoped, svc.sessions.clone(), attributes.clone());
     let fresh = signed_in_lately(&*db, svc);
-    let mut secured = Secured { inner: db, principal, fresh };
+    let mut secured = Secured { inner: db, principal, fresh, svc: Some(svc) };
     // The session's own subsets are part of the model the request sees.
     let mine = svc.session_subsets.of(&svc.session_key());
     let there = elsewhere.map(|(target, _)| target.model());
@@ -2278,19 +2285,8 @@ fn patch_entity(db: &mut dyn Backend, model: &Arc<Model>, node: Node, call: &Cal
             enabled: None,
             earlier_kept: 0,
         };
-        check_ops(model, &principal(), std::slice::from_ref(&set))?;
-        if needs_fresh_sign_in(&set) && !signed_in_lately(&*db, svc) {
-            return Err(Error::sign_in_again("A change to users, groups, security or tokens").into());
-        }
-        // A change of one's own password gives the current one, where that
-        // is asked for (`Security.PasswordChangeNeedsCurrent`).
-        let asked = db.settings_of().is_some_and(|d| crate::config::security(d).password_change_needs_current);
-        if asked && u.name.eq_ignore_ascii_case(&svc.identity.user) {
-            let given = current.as_ref().and_then(Value::as_str);
-            if !given.is_some_and(|c| crate::auth::is_password_of(model, &u.name, c)) {
-                return Err(Reply::error(403, "278", "Give your current password ('CurrentPassword') to change it."));
-            }
-        }
+        credentials::may_change(&*db, svc, model, &set)?;
+        credentials::ask_current(&*db, svc, u, current.as_ref(), "change it")?;
         // (Hashed once, by the change itself.)
         password_allowed(&*db, Some(u), pw)?;
     }

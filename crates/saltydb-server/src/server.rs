@@ -634,6 +634,8 @@ struct Work {
     batch_parallel: Option<bool>,
     identity: crate::auth::Identity,
     session: Option<String>,
+    /// Where the request came from.
+    peer: Option<std::net::IpAddr>,
     conditions: rest::Conditions,
 }
 
@@ -655,6 +657,7 @@ impl Work {
             identity: self.identity.clone(),
             sessions: Some(self.hosted.sessions.clone()),
             session: self.session.clone(),
+            peer: self.peer,
             error_logs: self.hosted.error_logs.clone(),
             debug_sessions: self.hosted.debug_sessions.clone(),
             session_subsets: self.hosted.session_subsets.clone(),
@@ -935,6 +938,7 @@ async fn respond(
                         batch_parallel: prefers_batch(headers),
                         identity,
                         session,
+                        peer,
                         conditions: rest::Conditions {
                             if_match: joined(headers, header::IF_MATCH),
                             if_none_match: joined(headers, header::IF_NONE_MATCH),

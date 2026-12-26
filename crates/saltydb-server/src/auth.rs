@@ -29,6 +29,32 @@ pub struct Identity {
     pub admin: bool,
 }
 
+/// What a session's user signed in with last, as far as it bounds what may
+/// be made of the sign-in that outlasts it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Means {
+    /// The administrator who acts as the user (the impersonation header).
+    pub acting: Option<Acting>,
+    /// When the application token ends (milliseconds since the Unix epoch).
+    pub token_ends: Option<u64>,
+}
+
+/// An administrator who acts as another user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Acting {
+    pub by: String,
+    /// Whether a provider's token makes them one who manages security
+    /// (`None`: as the database has them at the time).
+    manages: Option<bool>,
+}
+
+impl Acting {
+    /// Whether who acts manages security themselves.
+    pub fn manages_security(&self, model: &saltydb_core::Model) -> bool {
+        self.manages.unwrap_or_else(|| Principal::for_user(model, &self.by).is_some_and(|p| p.can_manage_security()))
+    }
+}
+
 impl Identity {
     pub fn system() -> Identity {
         Identity { user: "Admin".into(), groups: vec![ADMIN.into()], admin: true }
@@ -104,6 +130,8 @@ struct Open {
     /// hash): a session whose user's password has changed since is closed
     /// (security L5), the one that changed it excepted.
     password_at: HashMap<u64, u64>,
+    /// What each session's user signed in with last.
+    means: HashMap<u64, Means>,
     /// Sessions opened for a request whose cookie has not come back yet:
     /// a client that sends its password with every request and keeps no
     /// cookie opens one with each, and they were kept for the whole idle
@@ -184,6 +212,7 @@ impl Open {
         self.credential_sids.retain(|sid| map.contains_key(sid));
         self.read_at.retain(|sid, _| map.contains_key(sid));
         self.password_at.retain(|sid, _| map.contains_key(sid));
+        self.means.retain(|sid, _| map.contains_key(sid));
         self.context.retain(|sid, _| map.contains_key(sid));
     }
 }
@@ -220,6 +249,7 @@ impl Sessions {
                 credential_sids: std::collections::HashSet::new(),
                 read_at: HashMap::new(),
                 password_at: HashMap::new(),
+                means: HashMap::new(),
                 context: HashMap::new(),
                 unconfirmed: std::collections::HashSet::new(),
                 opened: HashMap::new(),
@@ -489,6 +519,23 @@ impl Sessions {
         }
     }
 
+    /// Notes what a session's user signed in with, with this request.
+    fn signed_in_by(&self, token: &str, means: Means) {
+        if let Some((sid, _)) = self.decode(token) {
+            let mut open = self.open.lock();
+            if open.map.contains_key(&sid) {
+                open.means.insert(sid, means);
+            }
+        }
+    }
+
+    /// What an open session's user signed in with last.
+    pub fn means_of(&self, token: &str) -> Option<Means> {
+        let (sid, _) = self.decode(token)?;
+        let open = self.open.lock();
+        open.map.contains_key(&sid).then(|| open.means.get(&sid).cloned())?
+    }
+
     /// Notes that a session's user gave their credentials with this request.
     fn proved(&self, token: &str) {
         if let Some((sid, _)) = self.decode(token) {
@@ -596,6 +643,11 @@ fn api_token(db: &Arc<Database>, token: &str) -> Option<Identity> {
         return None;
     }
     Principal::for_user(&model, &user.name).map(|p| Identity::from_principal(&p))
+}
+
+/// When an application token ends (`None`: never).
+fn token_ends(db: &Database, token: &str) -> Option<u64> {
+    db.model().token(&token_hash(token))?.1.expires_ms
 }
 
 const DAY_MS: u64 = 86_400_000;
@@ -782,11 +834,6 @@ pub(crate) fn random_id(len: usize, alphabet: &[u8]) -> String {
 /// An Argon2id hash of a password, with a random salt of its own.
 pub fn hash_password(password: &str) -> String {
     Argon2::default().hash_password(password.as_bytes()).map(|h| h.to_string()).unwrap_or_default()
-}
-
-/// Whether `password` is the user's current one.
-pub(crate) fn is_password_of(model: &saltydb_core::Model, user: &str, password: &str) -> bool {
-    model.user(user).and_then(|u| u.password_hash.as_deref()).is_some_and(|h| verify_password(h, password))
 }
 
 pub fn verify_password(hash: &str, password: &str) -> bool {
@@ -1085,10 +1132,12 @@ pub fn authenticate(
     };
     // (A token is sent with every request: its requests share a session.)
     let mut stateless = false;
+    let mut means = Means::default();
     let identity = match scheme.to_ascii_lowercase().as_str() {
         // Application tokens sign in whatever the mode (there is security).
         "bearer" if value.starts_with(API_TOKEN_PREFIX) => {
             stateless = true;
+            means.token_ends = token_ends(db, value);
             api_token(db, value)
         }
         "basic" if matches!(cfg.mode, SecurityMode::Basic | SecurityMode::Mixed) => basic(db, value, peer),
@@ -1103,7 +1152,14 @@ pub fn authenticate(
     // requests keep the session's user.)
     let identity = match identity {
         Some(caller) => match impersonate(db, &caller, headers) {
-            Ok(Some(user)) => Some(user),
+            Ok(Some(user)) => {
+                if user.user != caller.user {
+                    let provided = stateless && !value.starts_with(API_TOKEN_PREFIX);
+                    let manages = provided.then(|| caller.principal().can_manage_security());
+                    means.acting = Some(Acting { by: caller.user, manages });
+                }
+                Some(user)
+            }
             Ok(None) => Some(caller),
             Err(reply) => {
                 if reply.status == 403 {
@@ -1144,6 +1200,10 @@ pub fn authenticate(
                     (Some(token), true)
                 }
             };
+            let session = new_session.clone().or_else(|| sessions.id_of(headers));
+            if let Some(session) = session {
+                sessions.signed_in_by(&session, means);
+            }
             // A sign-in is a new session (a session's later requests, and a
             // token's, are not sign-ins of their own).
             if opened && first_sign_in_lately(db, &identity.user, &from, how) {
@@ -1389,6 +1449,53 @@ fn failed_login(db: &Arc<Database>, user: &str, max: u32) {
             }
         }
     }
+}
+
+/// A password given as the user's current one by a request already signed
+/// in: whether it is, a wrong one counted as a wrong sign-in is. It holds
+/// off the next (`false` unseen meanwhile, as a sign-in is refused), and
+/// is one of those `Security.MaximumLoginAttempts` counts, which `count`
+/// is given to do (it may write the model, and the request may hold its
+/// lock).
+///
+/// An administrator acting as the user (`acting`) is held off for
+/// themselves and counted towards nobody's account: they do not shut the
+/// user out by it.
+pub fn gives_current(
+    db: &Database,
+    user: &saltydb_core::security::UserInfo,
+    password: &str,
+    peer: Option<std::net::IpAddr>,
+    acting: Option<&str>,
+    count: impl FnOnce(),
+) -> bool {
+    // (Nothing to guess of a user without one.)
+    let Some(hash) = user.password_hash.as_deref() else { return false };
+    let who = match acting {
+        Some(by) => guesser(db, &format!("{by}\n{}", user.name), peer),
+        None => guesser(db, &user.name, peer),
+    };
+    if held_off(&who) {
+        return false;
+    }
+    if verify_password(hash, password) {
+        GUESSES.lock().remove(&who);
+        if acting.is_none() {
+            FAILED_LOGINS.lock().remove(&account(db, &user.name));
+        }
+        return true;
+    }
+    guessed_wrong(who);
+    if acting.is_none() {
+        count();
+    }
+    false
+}
+
+/// Counts a wrong password given for a user by a request signed in as them
+/// (see `gives_current`).
+pub fn wrong_current(db: &Arc<Database>, user: &str) {
+    failed_login(db, user, crate::config::security(db).maximum_login_attempts);
 }
 
 fn basic(db: &Arc<Database>, value: &str, peer: Option<std::net::IpAddr>) -> Option<Identity> {

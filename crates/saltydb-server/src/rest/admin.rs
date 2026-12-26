@@ -26,6 +26,7 @@ pub(super) fn create_api_token(
 ) -> R<Reply> {
     let Call { prefix, body, .. } = *call;
     let body = parse_body(body)?;
+    let current = body.get("CurrentPassword");
     let token_name =
         body.get("Name").and_then(Value::as_str).ok_or_else(|| bad_request("'Name' is required"))?.trim().to_string();
     let days = match body.get("ExpiresInDays") {
@@ -34,8 +35,14 @@ pub(super) fn create_api_token(
             v.as_f64().filter(|d| *d > 0.0).ok_or_else(|| bad_request("'ExpiresInDays' must be a positive number"))?,
         ),
     };
-    let (secret, record) = crate::auth::new_api_token(&token_name, days);
-    db.execute(vec![Op::CreateApiToken { user: u.name.clone(), token: record.clone() }])?;
+    let (secret, mut record) = crate::auth::new_api_token(&token_name, days);
+    if let Some(latest) = credentials::latest_end(&*db, call.svc)? {
+        record.expires_ms = Some(record.expires_ms.map_or(latest, |ends| ends.min(latest)));
+    }
+    let make = Op::CreateApiToken { user: u.name.clone(), token: record.clone() };
+    credentials::may_change(&*db, call.svc, &db.model(), &make)?;
+    credentials::ask_current(&*db, call.svc, u, current, "make a token")?;
+    db.execute(vec![make])?;
     let mut v = api_token_json(&u.name, &record);
     v["Token"] = json!(secret);
     prepend_context(&mut v, format!("{prefix}$metadata#saltydb.ApiToken"));

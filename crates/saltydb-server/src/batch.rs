@@ -590,6 +590,7 @@ fn run_group(
         Some(at) => {
             drop(txn); // rollback
             undone();
+            on_sessions.end(false);
             let group_name = group[0].group.clone().unwrap_or_default();
             let failed_id = group[at].id.clone();
             let error = replies.swap_remove(at);
@@ -616,11 +617,12 @@ fn run_group(
         }
         None => match txn.commit() {
             Ok(_) => {
-                on_sessions.into_iter().for_each(|done| done());
+                on_sessions.end(true);
                 replies
             }
             Err(e) => {
                 undone();
+                on_sessions.end(false);
                 let r = Reply::from(e);
                 group.iter().map(|_| Reply::new(r.status, r.body.clone())).collect()
             }

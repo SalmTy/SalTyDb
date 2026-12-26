@@ -254,6 +254,7 @@ fn backend_decorators_forward_sandbox_and_session_subsets() {
         inner: &mut sandboxed,
         principal: saltydb_core::security::Principal::new("u1".into(), Vec::new(), false).into(),
         fresh: true,
+        svc: None,
     };
     assert_eq!(secured.sandbox(), Some(("u1".into(), "sb".into())));
     assert_eq!(secured.session_subsets().len(), 1);

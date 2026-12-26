@@ -641,6 +641,7 @@ fn update_cellset_as(
                     return Err(Error::sign_in_again("A change to users, groups, security or tokens").into());
                 }
                 let identity = crate::rest::identity_in(&*db, svc, o)?;
+                crate::rest::credentials::check_acting(&db.model(), || crate::rest::credentials::acting(svc), &ops)?;
                 crate::rest::check_ops(&o.model(), &identity.principal(), &ops)
                     .map_err(crate::rest::refused_of(reached))?;
                 saltydb_core::Database::execute(o, ops).map_err(spread_error)?;

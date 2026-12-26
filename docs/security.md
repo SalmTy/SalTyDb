@@ -184,6 +184,23 @@ application signs in with it instead of the user's password:
   `SecurityAdmin`); to anyone else the user is not there (`404`).
 * A token acts as its user, with the user's groups as they are at each request. It stops working
   when it expires, is revoked, or its user is disabled or deleted.
+* **A change of the user's password revokes no token**, whoever changes it: the applications
+  that sign in with them go on. Where the password is changed because somebody else may know it,
+  revoke the tokens too, since whoever had the password may have made one: `GET
+  ActiveUser/saltydb.ApiTokens` lists them with their `Created` times (`Users('name')/...` for a
+  security administrator), and `RevokeApiToken` takes each by its `ID`. Disabling the user stops
+  all of them at once, until the user is enabled again. The access review
+  (`saltydb.AccessReview`) counts every user's tokens.
+* A token made by a request that signed in with an application token (or by the session it
+  opened, or for another user, or acting as one) expires no later than that token, whatever
+  `ExpiresInDays` asks for: the answer's `Expires` is what it got. One made with a token that does not
+  expire may expire whenever it asks. (An identity provider's token does not bound the tokens its
+  user makes: it is a sign-in, as a password is.)
+* With `Security.PasswordChangeNeedsCurrent`, a user making a token for themselves gives their
+  password as `CurrentPassword` beside `Name`, as for a change of the password; without it, or with
+  a wrong one, the token is refused (`403`). A security administrator making one for another user
+  gives none. A user without a password (one the identity provider signs in) has none to give and
+  is refused, as it is refused setting a password: a security administrator makes their tokens.
 * Tokens are 256 random bits, start with `sdb_` (so they are told apart from OAuth tokens and are
   easy to spot where they should not be), and are stored as SHA-256 hashes on the user's record:
   in the log, checkpoints and replicas, never the token itself.
@@ -209,6 +226,15 @@ apply as for the user, and writes are the user's. The server's events log record
 | A request with the session cookie only | The session's user (the header is read when credentials are sent) |
 
 Who may act as whom, and the answers (plain text), are as the reference server's.
+
+Three things are not done with the user's rights but with those of who acts, since they outlast
+the acting: setting the user's password, making an application token for them, and writing the
+attributes of `}Clients` and `}Groups` where the user may. A data administrator acting as a user
+is refused them (`400`, code `63`), in the request, in a change set, and in the session it
+opened; the reference server lets it set the password. `ADMIN`, and a data administrator in
+`SecurityAdmin` too, do them, as they may without acting (a data administrator taken out of
+`SecurityAdmin` no more, in an open session either). `SecurityAdmin` and `OperationsAdmin` alone
+act as nobody.
 
 Okta example:
 
@@ -355,7 +381,13 @@ in, so one past the days shows as enabled in `Users` until it tries;
 only enabled administrator is never refused or disabled by these two (a warning is logged), and
 all three are off unless configured.
 `Security.PasswordChangeNeedsCurrent` makes a user give their current password to change it, so
-that a session someone else got hold of cannot be made theirs for good.
+that a session someone else got hold of cannot be made theirs for good; and to make an
+[application token](#application-tokens), which would do the same. A wrong `CurrentPassword` is a
+wrong password of the signed-in user: it is slowed down with the wrong sign-ins of that name and
+address (below), the right one refused meanwhile too, and it counts towards
+`MaximumLoginAttempts`, inside a change set as well (also one undone by it). One left out does not
+count, nor does one sent with another user's password. An administrator acting as a user is
+slowed down for itself, and disables nobody by it.
 `Security.MaximumLoginAttempts` disables an account after that many failed Basic logins in a row;
 an administrator enables it again (`PATCH Users('u') {"Enabled": true}`). The only enabled
 administrator is never disabled this way.
