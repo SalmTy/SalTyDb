@@ -90,8 +90,6 @@ pub struct ForeignCube {
     pub filter: Box<dyn MemberFilter>,
     /// Where its cells are read (`None`: from the model).
     pub source: Option<Arc<dyn CellSource + Send + Sync>>,
-    /// Whether the caller may read a cell (`None`: every cell).
-    pub readable: Option<Box<dyn Fn(&Model, &Cube, &[ElementId]) -> bool + Send + Sync>>,
 }
 
 /// Where cell values come from (a database reads other nodes' shards

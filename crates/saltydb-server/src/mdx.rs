@@ -210,24 +210,19 @@ impl mdx::MemberFilter for ForeignFilter {
         self.principal.lock().masks_values(&self.model, cube.name())
     }
 
-    fn hides_cells(&self, _: &saltydb_core::Cube) -> bool {
-        true
+    // (Not whether any right there hides a cell, as `ElementFilter` says:
+    // this one is made anew for every cell read, and telling may take a
+    // pass over the security cube.)
+    fn hides_cells(&self, cube: &saltydb_core::Cube) -> bool {
+        let p = self.principal.lock();
+        p.masks_values(&self.model, cube.name()) || p.cell_security(&self.model, cube).is_some()
     }
 
     fn cell_hidden(&self, cube: &saltydb_core::Cube, coords: &[saltydb_core::ElementId]) -> bool {
-        !may_read(&self.principal.lock(), &self.model, cube, coords)
+        let p = self.principal.lock();
+        p.masks_values(&self.model, cube.name())
+            || p.cell_level(&self.model, cube, coords).is_some_and(|l| !l.can_read())
     }
-}
-
-/// Whether `p` may read a cell of a cube it may read (one read with its
-/// values masked shows none: see `Principal::masks_values`).
-fn may_read(
-    p: &saltydb_core::security::Principal,
-    model: &saltydb_core::Model,
-    cube: &saltydb_core::Cube,
-    coords: &[saltydb_core::ElementId],
-) -> bool {
-    !p.masks_values(model, cube.name()) && p.cell_level(model, cube, coords).is_none_or(|l| l.can_read())
 }
 
 /// The other databases a query run in `own` by `identity` reads
@@ -255,7 +250,6 @@ impl mdx::Databases for OtherDatabases {
         if !principal.cube_level(&model, &name).can_read() {
             return Err(denied());
         }
-        let cells = parking_lot::Mutex::new(identity.principal());
         Ok(Some(mdx::ForeignCube {
             filter: Box::new(ForeignFilter {
                 model: model.clone(),
@@ -264,7 +258,6 @@ impl mdx::Databases for OtherDatabases {
             }),
             model,
             source: Some(target),
-            readable: Some(Box::new(move |model, cube, coords| may_read(&cells.lock(), model, cube, coords))),
         }))
     }
 }

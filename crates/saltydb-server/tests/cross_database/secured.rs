@@ -499,6 +499,23 @@ fn members_meet_in_a_cube_there_by_the_rights_there() {
     assert_eq!((read(&top, false), read(&top, true)), (Some(d), Some(d)));
 }
 
+/// Nor does a cube whose values are masked there show one where members
+/// meet, a leaf's or a total's.
+#[test]
+fn members_that_meet_in_a_cube_masked_there_show_no_value() {
+    let s = of_two_hierarchies(false);
+    let rows = "{([P].[P].[Y],[P].[Alt].[S]),([P].[P].[Y],[P].[Alt].[N])}";
+    let q =
+        format!("WITH MEMBER [M].[M].[x] AS [b].[C].([M].[M].[v]) SELECT {{[M].[M].[x]}} ON 0, {rows} ON 1 FROM [C]");
+    let read =
+        || cells_read(ok_u(&s, "a", "POST", "ExecuteMDX?$expand=Cells($select=Value)", json!({ "MDX": q.as_str() })));
+    assert_eq!(read(), [json!(4), json!(12)]);
+    // (Values masked where there is cube security.)
+    s.cube("b", "}CubeSecurity", &["}Cubes", "}Groups"]);
+    s.ok("b", "PATCH", "Users('u')", json!({ "Groups@odata.bind": ["Groups('SecurityAdmin')"] }));
+    assert_eq!(read(), [Value::Null, Value::Null]);
+}
+
 fn cells_read(v: Value) -> Vec<Value> {
     v["Cells"].as_array().unwrap().iter().map(|c| c["Value"].clone()).collect()
 }

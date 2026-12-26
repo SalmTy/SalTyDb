@@ -464,7 +464,7 @@ impl<'a> Evaluator<'a> {
         there.in_formula = self.in_formula;
         there.watched = true;
         let mut row = Vec::with_capacity(there.dims.len());
-        match self.foreign_cell(database, cube, &foreign, &target, &mut there, items, ctx, &mut row) {
+        match self.foreign_cell(database, cube, &target, &mut there, items, ctx, &mut row) {
             // (Hidden there. The cell of a member of the row, not of one the
             // tuple names, may be the own one of a set's tuple: see
             // `at_tuple`.)
@@ -482,7 +482,6 @@ impl<'a> Evaluator<'a> {
         &mut self,
         database: &str,
         cube: &str,
-        foreign: &ForeignCube,
         target: &Arc<Cube>,
         there: &mut Evaluator<'_>,
         items: &[Expr],
@@ -562,7 +561,7 @@ impl<'a> Evaluator<'a> {
                 _ => V::Empty,
             });
         };
-        if foreign.readable.as_ref().is_some_and(|readable| !readable(&foreign.model, target, &ids)) {
+        if there.filter.cell_hidden(target, &ids) {
             return there.hidden_cell();
         }
         let key = (format!("{database}\u{0}{cube}"), ids);
