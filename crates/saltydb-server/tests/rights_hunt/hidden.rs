@@ -631,3 +631,95 @@ fn a_picklist_of_a_hidden_dimension_takes_no_value() {
     held("by a rule");
     assert_eq!(write("p2", "anything").status, 204);
 }
+
+#[test]
+fn a_picklist_whose_query_reads_what_is_hidden_takes_no_value() {
+    let s = over_h();
+    s.dim("P", "p1 p2 p3", "");
+    s.cube("L", &["P", "A", "M"]);
+    s.cube("Brief", &["A", "M"]);
+    for a in ["a", "b"] {
+        s.put("Brief", &[a, "v"], 1);
+    }
+    s.attribute("P", "Picklist", "String");
+    let filtered = |by: &str| format!("{{FILTER([A].[A].Members, {by} > 0)}}");
+    let base = format!("{{{}SUBSETTOSET([A].[A], \"base\")}}", saltydb_core::compat::NAME_PREFIX);
+    let subsets = format!("{}/Subsets", hier("A"));
+    s.admin("POST", &subsets, json!({ "Name": "base", "Elements@odata.bind": bind(&[("A", "a")]) }));
+    for (name, of) in [
+        ("cube", filtered("[K].([H].[H].[h1], [M].[M].[v])")),
+        ("dimension", filtered("COUNT([H].[H].Members)")),
+        ("open", filtered("[C].([M].[M].[v])")),
+        ("gone", filtered("[Brief].([M].[M].[v])")),
+        ("within", base),
+    ] {
+        s.admin("POST", &subsets, json!({ "Name": name, "Expression": of }));
+    }
+    // (The attribute's own cell is held to the list it gives.)
+    let list = |def: &str| {
+        for d in [String::new(), format!("subset:A:{def}")] {
+            s.put("}ElementAttributes_P", &["p1", "Picklist"], d);
+        }
+    };
+    let write = |v: &str| s.write("u1", "L", &["p1", "a", "s"], v);
+    let q = "SELECT {[M].[M].[s]} ON 0 FROM [L] WHERE ([P].[P].[p1], [A].[A].[a])";
+    let offered = |who: &str| {
+        let cells = s.mdx(who, "$expand=Cells($select=PicklistValues)", q);
+        cells.ok().body["Cells"][0]["PicklistValues"].as_array().map(Vec::len)
+    };
+    // (What a value not in the list is answered, by each road.)
+    let refusals = |v: &str| {
+        let id = s.cellset("u1", q);
+        let one = json!([{ "Ordinal": 0, "Value": v }]);
+        let many = json!({ "Updates": [{ "Tuple": ["p2", "a", "s"], "Value": "x" }, { "Tuple": ["p1", "a", "s"], "Value": v }] });
+        [
+            write(v),
+            s.by("u1", "PATCH", &format!("Cellsets('{id}')/Cells"), one),
+            s.by("u1", "POST", &act("Cubes('L')", "UpdateCells"), many.clone()),
+            s.in_change_set("u1", "POST", &act("Cubes('L')", "UpdateCells"), many),
+        ]
+        .map(|r| (r.status, r.text))
+    };
+    for def in ["cube", "dimension", "open", "gone"] {
+        list(def);
+        write("a").ok();
+        assert!(offered("u1").is_some_and(|n| n > 0), "{def}");
+    }
+    list("open");
+    let not_in_it = refusals("nope");
+    assert_eq!(not_in_it.each_ref().map(|r| r.0), [400; 4], "{not_in_it:?}");
+
+    // The cube hidden by its own right, the dimension by its.
+    s.rights("}CubeSecurity", "G1", "C:READ L:WRITE Brief:READ }ElementAttributes_P:READ");
+    s.rights("}DimensionSecurity", "G1", "A:READ M:READ P:READ");
+    for def in ["cube", "dimension"] {
+        list(def);
+        for v in ["a", "b", "nope"] {
+            assert_eq!(refusals(v), not_in_it, "{def}: {v}");
+        }
+        write("").ok();
+        assert_eq!(offered("u1").unwrap_or(0), 0, "{def}");
+        // Its query is an administrator's as before.
+        assert!(offered(ADMIN).is_some_and(|n| n > 0), "{def}");
+        s.put("L", &["p1", "a", "s"], "a");
+        s.write(ADMIN, "L", &["p1", "a", "s"], "nope").refused(400, "285");
+    }
+    list("open");
+    write("a").ok();
+    assert_eq!(refusals("nope"), not_in_it);
+
+    // A subset of the user's own that fails is no reason for everybody.
+    list("within");
+    write("a").ok();
+    let own = json!({ "Name": "base", "Expression": filtered("[Brief].([M].[M].[v])") });
+    s.by("u1", "POST", &format!("{}/PrivateSubsets", hier("A")), own).ok();
+    s.admin("DELETE", "Cubes('Brief')", Value::Null);
+    assert_eq!(refusals("nope"), not_in_it);
+
+    // One that fails for everybody lists nothing for anybody: as it was.
+    list("gone");
+    for who in ["u1", ADMIN] {
+        s.write(who, "L", &["p1", "a", "s"], "nope").ok();
+        assert_eq!(offered(who).unwrap_or(0), 0);
+    }
+}

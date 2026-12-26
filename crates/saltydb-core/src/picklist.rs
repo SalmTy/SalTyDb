@@ -13,7 +13,10 @@
 //! A list naming a dimension or a subset is the elements the user who asks
 //! may read (none of a dimension hidden from them: it takes no value then,
 //! whether or not the dimension has an element of the name): worked out with the request's element security (a dynamic
-//! subset's query too), as any other list of elements is. A user who may
+//! subset's query too), as any other list of elements is. Where that query
+//! fails for them alone, for what it reads that is hidden from them, the
+//! list is empty in the same way; one that fails for everybody is none.
+//! A user who may
 //! not read the cube's control cube is shown no picklist of its cells (of
 //! the attribute neither), as on the reference server; a value written is
 //! held to the cell's list all the same (see [`refuses`]).
@@ -208,6 +211,22 @@ pub fn refuses(model: &Model, cube: &Cube, coords: &[ElementId], value: &CellVal
     })
 }
 
+/// The user of a filter with nothing hidden from them, and without private
+/// subsets, which are nobody else's: whether a query fails for everybody.
+struct Unrestricted<'a>(&'a dyn MemberFilter);
+
+impl MemberFilter for Unrestricted<'_> {
+    fn visible(&self, _: &str, _: &str, _: ElementId) -> bool {
+        true
+    }
+    fn restricts_elements(&self) -> bool {
+        false
+    }
+    fn user(&self) -> &str {
+        self.0.user()
+    }
+}
+
 /// The list of a definition (trimmed).
 fn parse(model: &Model, def: &str, filter: &dyn MemberFilter) -> Option<Vec<String>> {
     if def.is_empty() {
@@ -244,8 +263,14 @@ fn parse(model: &Model, def: &str, filter: &dyn MemberFilter) -> Option<Vec<Stri
                 .cloned()
                 .collect(),
             Some(expr) => {
-                let axis = crate::mdx::execute_set(model, expr, crate::mdx::MdxOptions::default(), filter).ok()?;
-                axis.tuples.iter().filter_map(|t| t.first().map(|m| m.name.to_string())).collect()
+                let members = |filter| crate::mdx::execute_set(model, expr, crate::mdx::MdxOptions::default(), filter);
+                match members(filter) {
+                    Ok(axis) => axis.tuples.iter().filter_map(|t| t.first().map(|m| m.name.to_string())).collect(),
+                    // (No list, any value was taken: that of a cell whose
+                    // list reads a cube hidden from the user.)
+                    Err(_) if members(&Unrestricted(filter)).is_ok() => Vec::new(),
+                    Err(_) => return None,
+                }
             }
         });
     }
