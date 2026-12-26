@@ -338,12 +338,10 @@ fn of_a_row_of_two_hierarchies_the_one_named_decides() {
     same(&format!("Filter({alike}, [P].[Alt].CurrentMember.Name = \"R\")"), "RY");
     same(&format!("Filter({alike}, [P].[P].CurrentMember.Name = \"b\")"), "Sb");
 
-    // The default member of the dimension, put in a row of a query before
-    // one of another hierarchy, is as if it were not there (a cell holds
-    // it where there is nothing); by itself a row has it.
+    // The default member of the dimension too.
     let rows = "{([P].[P].[T],[P].[Alt].[a])}";
-    assert_eq!(db.alone(&format!("Filter({rows}, [P].[Num] = 5)")), "Ta");
-    assert_eq!(db.in_query(&format!("Filter({rows}, [P].[Num] = 10)")), "Ta");
+    same(&format!("Filter({rows}, [P].[Num] = 5)"), "Ta");
+    same(&format!("Filter({rows}, [P].[Alt].[Num] = 10)"), "Ta");
 }
 
 #[test]
@@ -899,4 +897,65 @@ fn a_member_named_with_its_cube_meets_the_rows() {
             );
         }
     }
+}
+
+/// The default member a row names is the row's member of its hierarchy, in
+/// queries as in sets by themselves, though a member of another hierarchy
+/// beside it is all the cell is of.
+#[test]
+fn a_default_member_beside_another_is_read_where_its_hierarchy_is_named() {
+    let db = build();
+    let hier = |of: &str| format!("[P].[{of}].[Num]");
+    for (row, p, alt, oth) in [
+        ("[P].[P].[T],[P].[Alt].[a]", 5.0, 10.0, 10.0),
+        ("[P].[Alt].[a],[P].[P].[T]", 5.0, 10.0, 5.0),
+        ("[P].[P].[T],[P].[Alt].[S]", 5.0, 3.0, 3.0),
+        ("[P].[P].[T],[P].[Alt].[S],[P].[Oth].[O]", 5.0, 3.0, 60.0),
+        // Named or not, it is not what another row reads.
+        ("[P].[Alt].[a]", 10.0, 10.0, 10.0),
+        ("[P].[P].[X],[P].[Alt].[a]", 30.0, 10.0, 10.0),
+        ("[P].[P].[T]", 5.0, 5.0, 5.0),
+    ] {
+        for (h, want) in [("P", p), ("Alt", alt), ("Oth", oth)] {
+            let typed = format!("[P].[{h}].CurrentMember.Properties(\"Num\", TYPED)");
+            for num in [hier(h), typed] {
+                let set = format!("Filter({{({row})}}, {num} = {want})");
+                assert_ne!(db.alone(&set), "", "alone: {set}");
+                for cell_by_cell in [false, true] {
+                    let q = format!("SELECT {{{set}}} ON 0 FROM [C]");
+                    assert_ne!(names(&db.query(&q, cell_by_cell, &AllowAll).axes[0]), "", "{q}");
+                }
+                // A calculated member's formula, of the row and of the slicer.
+                let q = format!("WITH MEMBER [M].[M].[x] AS {num} SELECT {{[M].[M].[x]}} ON 0");
+                assert_eq!(
+                    cells(&db, &format!("{q}, {{({row})}} ON 1 FROM [C]"), &AllowAll),
+                    want.to_string(),
+                    "{q} {row}"
+                );
+                assert_eq!(
+                    cells(&db, &format!("{q} FROM [C] WHERE ({row})"), &AllowAll),
+                    want.to_string(),
+                    "{q} {row}"
+                );
+            }
+        }
+    }
+    // Rows within rows: the inner row's X takes the place of T, T that of X.
+    for (outer, inner, want) in [
+        ("[P].[P].[T],[P].[Alt].[a]", "[P].[P].[X]", 30.0),
+        ("[P].[P].[X],[P].[Alt].[a]", "[P].[P].[T]", 5.0),
+        ("[P].[P].[T]", "[P].[Alt].[a]", 5.0),
+    ] {
+        let set = format!("Filter({{({outer})}}, Count(Filter({{{inner}}}, [P].[P].[Num] = {want})) = 1)");
+        assert_ne!(db.alone(&set), "", "{set}");
+        for cell_by_cell in [false, true] {
+            let q = format!("SELECT {{{set}}} ON 0 FROM [C]");
+            assert_ne!(names(&db.query(&q, cell_by_cell, &AllowAll).axes[0]), "", "{q}");
+        }
+    }
+    // The cell is that of the other member, its own to write: its elements
+    // are known.
+    let r = db.query("SELECT {[P].[Alt].[a]} ON 0, {[M].[M].[v]} ON 1 FROM [C] WHERE ([P].[P].[T])", true, &AllowAll);
+    let c = r.cells.get(0).unwrap();
+    assert!(!c.calculated && c.coords.is_some() && c.value == CellValue::Number(1.0), "{c:?}");
 }

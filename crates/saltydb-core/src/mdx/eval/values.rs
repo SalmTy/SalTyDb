@@ -47,7 +47,22 @@ impl<'a> Evaluator<'a> {
             if let Some(p) = hi.pos {
                 // (Beside a member of another hierarchy of its dimension,
                 // not in its place: see `Meet`.)
-                c[p] = if self.must_meet(c[p], *m) { self.meet(c[p], *m) } else { self.placed(*m) };
+                let n = self.dims.len();
+                if let Some(at) = c.iter().skip(n).position(|x| x.h == m.h) {
+                    c.remove(n + at);
+                }
+                if self.must_meet(c[p], *m) {
+                    c[p] = self.meet(c[p], *m);
+                    continue;
+                }
+                c[p] = self.placed(*m);
+                // (The default member that holds every leaf takes no part
+                // in a cell, and gives its place to the next member of its
+                // dimension. That the row has it is kept behind the cube's
+                // positions, for `current_member`.)
+                if c[p] == *m && self.is_default(p, *m) && self.several_at(p) {
+                    c.push(*m);
+                }
             } else {
                 // (Of a dimension outside the cube: after the cube's
                 // positions, one member of each hierarchy, in the order

@@ -135,7 +135,11 @@ impl<'a> Evaluator<'a> {
     /// attribute was read of the default member at every row of another
     /// hierarchy than the one named.
     pub(super) fn current_member(&self, h: u16, ctx: &[Mem]) -> Option<Mem> {
+        let behind = ctx.get(self.dims.len()..).unwrap_or_default();
         match self.hiers[h as usize].pos {
+            // (The default member of a row that has another beside it: see
+            // `apply_tuple`.)
+            Some(_) if behind.iter().any(|m| m.h == h) => behind.iter().find(|m| m.h == h).copied(),
             Some(p) => ctx.get(p).map(|m| match m.id {
                 MId::Calc(c) => match &self.calcs[c as usize].meet {
                     Some(meet) => self.member_for(h, &meet.parts).unwrap_or(*m),
@@ -143,7 +147,7 @@ impl<'a> Evaluator<'a> {
                 },
                 MId::Element(_) => *m,
             }),
-            None => self.member_for(h, ctx.get(self.dims.len()..).unwrap_or_default()).or_else(|| self.first_root(h)),
+            None => self.member_for(h, behind).or_else(|| self.first_root(h)),
         }
     }
 

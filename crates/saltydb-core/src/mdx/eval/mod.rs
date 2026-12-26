@@ -1128,6 +1128,11 @@ impl<'a> Evaluator<'a> {
         self.hiers.iter().filter(|h| h.pos == Some(p)).count() > 1
     }
 
+    /// Whether `m` is the default member at a position of the cube.
+    fn is_default(&self, p: usize, m: Mem) -> bool {
+        self.defaults.get(p).is_some_and(|d| d.same_element(&m))
+    }
+
     /// Whether `m`, put where a context holds `base`, meets it instead of
     /// taking its place: both are elements (or `base` is such a meeting
     /// already), of different hierarchies, and `base` was put there by the
@@ -1166,7 +1171,7 @@ impl<'a> Evaluator<'a> {
     /// the two are the same.)
     fn placed(&mut self, m: Mem) -> Mem {
         let Some(p) = self.hiers[m.h as usize].pos else { return m };
-        if !self.several_at(p) || self.defaults.get(p).is_none_or(|d| d.h != m.h || d.id != m.id) {
+        if !self.is_default(p, m) || !self.several_at(p) {
             return m;
         }
         if self.holds_every_leaf(m) {
@@ -1417,11 +1422,23 @@ impl<'a> Evaluator<'a> {
         }
     }
 
+    /// What of a context a cell is worked out from: a member at each
+    /// position of the cube, and for a calculated member's formula the
+    /// default members the row has too (see `apply_tuple`).
+    fn cell_context<'c>(&self, coords: &'c [Mem]) -> std::borrow::Cow<'c, [Mem]> {
+        let (cell, rest) = coords.split_at(self.dims.len().min(coords.len()));
+        let named = |m: &&Mem| self.hiers[m.h as usize].pos.is_some();
+        if !rest.iter().any(|m| named(&m)) || !cell.iter().any(|m| matches!(m.id, MId::Calc(_))) {
+            return cell.into();
+        }
+        cell.iter().chain(rest.iter().filter(named)).copied().collect()
+    }
+
     /// A cell's value as it is, whoever asks (see `cell`): for what the
     /// query's grid shows (the server blanks what the user may not read)
     /// and for which tuples zero suppression keeps.
     fn cell_unmasked(&mut self, coords: &[Mem]) -> Result<V> {
-        let coords = &coords[..self.dims.len().min(coords.len())];
+        let coords = &*self.cell_context(coords);
         if self.elsewhere.is_some() {
             return self.cell_elsewhere(coords);
         }

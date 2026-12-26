@@ -1140,8 +1140,8 @@ impl<'a> Evaluator<'a> {
 
     pub(super) fn cell_result(&mut self, coords: &[Mem]) -> Result<CellResult> {
         // (As it is: see `cell_unmasked`.)
-        let coords = &coords[..self.dims.len().min(coords.len())];
         let v = self.cell_unmasked(coords)?;
+        let coords = &coords[..self.dims.len().min(coords.len())];
         let calc = coords.iter().filter_map(|m| match m.id {
             MId::Calc(c) => Some(c),
             _ => None,
