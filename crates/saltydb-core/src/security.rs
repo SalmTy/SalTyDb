@@ -749,6 +749,12 @@ struct ElementRights {
 /// once the cells read so far come to an eighth of the rights stored.
 const ELEMENT_SCAN_AFTER: usize = 64;
 
+/// How often the elements of a hierarchy were gone through to count those a
+/// user sees (see `Principal::seen_in`; counted for the tests: not for a
+/// page of its elements).
+#[doc(hidden)]
+pub static HIERARCHIES_COUNTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl Principal {
     pub fn new(user: String, groups: Vec<String>, admin: bool) -> Principal {
         let member = |g: &str| groups.iter().any(|m| m.eq_ignore_ascii_case(g));
@@ -1174,6 +1180,7 @@ impl Principal {
         if let Some((_, seen)) = self.counted.borrow().iter().find(|(k, _)| std::sync::Arc::ptr_eq(k, &depths)) {
             return Some(seen.clone());
         }
+        HIERARCHIES_COUNTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // (A hierarchy as a kept cellset has it: each element as the one of
         // its name now.)
         let now = model.dimension(d.name()).ok().filter(|now| now.version() != d.version());

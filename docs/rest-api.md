@@ -346,7 +346,8 @@ and are computed from their weighted leaves. Numeric cells accept numbers or num
 
 A single dimension, hierarchy, element, subset, view, cube or process is answered with its tag
 (`ETag`, `@odata.etag`), which changes when the object does (a hierarchy's with its elements,
-edges and weights, a subset's with its elements). Every request may name tags:
+edges and weights, a subset's with its elements). It is the same whoever reads the object, and does
+not change with their rights (a hierarchy's `Cardinality` may). Every request may name tags:
 
 * `If-Match: W/"..."` (several separated by commas, or `*`): the request is run only if the object
   has one of them, else it is `412`. Nothing has a tag that is not there, is a collection or an

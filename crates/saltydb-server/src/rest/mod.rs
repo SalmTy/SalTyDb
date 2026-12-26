@@ -2179,7 +2179,7 @@ fn check_select(model: &Model, node: &Node, opts: &QueryOptions) -> R<()> {
     ) {
         return Ok(());
     }
-    let props = node.props(model);
+    let props = node.tag_props(model);
     for s in select {
         let head = s.split('/').next().unwrap_or(s);
         if head == "*" || head.starts_with('@') || head.contains('.') || head == "$ref" {
@@ -2378,7 +2378,7 @@ fn bound_function(
 
 /// Adds the entity's `ETag` header (the reference server sends it for single entities).
 fn with_etag(model: &Model, reply: Reply, node: &Node) -> Reply {
-    match node.etag(&node.props(model)) {
+    match node.etag(&node.tag_props(model)) {
         Some(tag) => reply.with_header("ETag", tag),
         None => reply,
     }

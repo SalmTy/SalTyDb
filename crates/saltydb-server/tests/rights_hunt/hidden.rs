@@ -337,6 +337,44 @@ fn hidden_elements_are_counted_nowhere() {
     assert_eq!(cardinality(&s, "u1", &hier("A")), 4);
 }
 
+/// (Tests beside this one count too: far fewer than the requests here.)
+#[test]
+fn a_page_of_elements_counts_nobodys_elements() {
+    use std::sync::atomic::Ordering;
+    const REQUESTS: u64 = 400;
+    let s = c_hidden();
+    let id = s.cellset("u1", "SELECT {[A].[A].Members} ON 0, {[M].[M].[v]} ON 1 FROM [C]");
+    let a = hier("A");
+    let paths = [
+        format!("{a}/Elements?$top=2"),
+        format!("{a}/Elements('Tot')/Components"),
+        format!("{a}?$select=Name"),
+        format!("{a}/Name"),
+        "Dimensions('A')/Hierarchies?$filter=Name eq 'A'&$select=Name".to_string(),
+        format!("Cellsets('{id}')?$expand=Axes($expand=Hierarchies($select=Name))"),
+    ];
+    let counted = || saltydb_core::security::HIERARCHIES_COUNTED.load(Ordering::Relaxed);
+    for path in &paths {
+        let before = counted();
+        for _ in 0..REQUESTS {
+            s.get("u1", path).ok().silent_of("\"c\"");
+        }
+        let n = counted() - before;
+        assert!(n < REQUESTS / 2, "{path}: counted {n} times");
+    }
+    // One tag, by whatever road, whoever reads it and whatever is shown.
+    let tag = s.get(ADMIN, &a).header("ETag").to_string();
+    assert!(!tag.is_empty());
+    for path in [&a, &paths[0], &paths[1], &paths[2]] {
+        assert_eq!(s.get("u1", path).header("ETag"), tag, "{path}");
+    }
+    assert_eq!(s.get("u1", &a).body["@odata.etag"], tag);
+    assert_eq!(s.get("u1", &paths[2]).body["@odata.etag"], tag);
+    // Shown, it is what the user sees.
+    assert_eq!((cardinality(&s, "u1", &a), s.get("u1", &a).body["Cardinality"].clone()), (json!(3), json!(3)));
+    assert_eq!(s.get("u1", &format!("{a}/Cardinality")).body["value"], 3);
+}
+
 #[test]
 fn an_element_under_hidden_parents_alone_is_counted_once() {
     let s = started();

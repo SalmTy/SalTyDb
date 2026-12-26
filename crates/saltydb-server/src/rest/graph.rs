@@ -323,6 +323,17 @@ impl Node {
         self.props_for(model, None)
     }
 
+    /// All the properties, as the entity's tag is of them: a hierarchy's
+    /// `Cardinality` is that of all of its members, whoever asks. (What a
+    /// user sees of them is counted where it is shown alone: with the tag
+    /// of every page of a large dimension's elements, all of them were.)
+    pub(super) fn tag_props(&self, model: &Model) -> Map<String, Value> {
+        match self {
+            Node::Hierarchy(d, h) => hierarchy_props(d, hier(d, h), |_| true, |h| h.instances()),
+            _ => self.props(model),
+        }
+    }
+
     /// The properties, for a request that selects `select` of them (`None`:
     /// all). Properties that cost something to work out and that nothing
     /// else needs (a member's attributes: a read per attribute, for every
@@ -370,26 +381,11 @@ impl Node {
                 }
             }
             Node::Hierarchy(d, h) => {
-                let h = hier(d, h);
-                if keep("Name") {
-                    m.insert("Name".into(), h.name().into());
-                }
-                if keep("UniqueName") {
-                    m.insert("UniqueName".into(), format!("[{}].[{}]", d.name(), h.name()).into());
-                }
-                if keep("Cardinality") {
-                    let seen = principal().seen_in(model, d, h);
-                    m.insert("Cardinality".into(), seen.map_or_else(|| h.instances(), |s| s.places).into());
-                }
-                if keep("Structure") {
-                    m.insert("Structure".into(), h.structure().into());
-                }
-                if keep("Visible") {
-                    m.insert("Visible".into(), true.into());
-                }
-                if keep("Attributes") {
-                    m.insert("Attributes".into(), caption(h.name()));
-                }
+                return hierarchy_props(d, hier(d, h), keep, |h| match wants("Cardinality") {
+                    true => principal().seen_in(model, d, h).map_or_else(|| h.instances(), |s| s.places),
+                    // (For the tag alone: see `tag_props`.)
+                    false => h.instances(),
+                });
             }
             Node::Element(d, h, id) => {
                 let h = hier(d, h);
@@ -656,8 +652,16 @@ impl Node {
             // What the properties do not show is part of the tag too: one
             // changed since it was read must not have the tag it had.
             Node::Hierarchy(d, h) => {
-                let inside = d.fingerprint(hier(d, h));
-                Some(etag(&format!("{}:{inside:x}", self.collection_path()), props))
+                let h = hier(d, h);
+                let seed = format!("{}:{:x}", self.collection_path(), d.fingerprint(h));
+                // (See `tag_props`.)
+                let all = Value::from(h.instances());
+                if props.get("Cardinality").is_none_or(|shown| *shown == all) {
+                    return Some(etag(&seed, props));
+                }
+                let mut props = props.clone();
+                props.insert("Cardinality".into(), all);
+                Some(etag(&seed, &props))
             }
             Node::Subset(_, _, s, _) => Some(etag(&format!("{}:{:?}", self.collection_path(), s.elements), props)),
             Node::View(_, v, _) => match &v.kind {
@@ -1572,7 +1576,12 @@ impl Target for FilterNode<'_> {
                 }
             }
         }
-        let props = self.props.get_or_init(|| self.node.props(self.model));
+        // (A hierarchy's members are counted for its `Cardinality` alone.)
+        let uncounted = matches!(self.node, Node::Hierarchy(..)) && !path[0].eq_ignore_ascii_case("Cardinality");
+        let props = match uncounted {
+            true => &self.node.tag_props(self.model),
+            false => self.props.get_or_init(|| self.node.props(self.model)),
+        };
         let mut v = props
             .get(&path[0])
             .cloned()
@@ -1848,4 +1857,33 @@ fn quoted(s: &str) -> String {
 /// it (`None`: an axis of no cellset).
 fn tuples_path(cs: Option<&Arc<Cellset>>, axis: usize) -> Option<Arc<str>> {
     cs.map(|cs| format!("Cellsets{}/Axes({axis})/Tuples", key(&cs.id)).into())
+}
+
+/// A hierarchy's properties, those `keep` names, `count` its members'.
+fn hierarchy_props(
+    d: &Dimension,
+    h: &saltydb_core::Hierarchy,
+    keep: impl Fn(&str) -> bool,
+    count: impl FnOnce(&saltydb_core::Hierarchy) -> usize,
+) -> Map<String, Value> {
+    let mut m = Map::new();
+    if keep("Name") {
+        m.insert("Name".into(), h.name().into());
+    }
+    if keep("UniqueName") {
+        m.insert("UniqueName".into(), format!("[{}].[{}]", d.name(), h.name()).into());
+    }
+    if keep("Cardinality") {
+        m.insert("Cardinality".into(), count(h).into());
+    }
+    if keep("Structure") {
+        m.insert("Structure".into(), h.structure().into());
+    }
+    if keep("Visible") {
+        m.insert("Visible".into(), true.into());
+    }
+    if keep("Attributes") {
+        m.insert("Attributes".into(), caption(h.name()));
+    }
+    m
 }
