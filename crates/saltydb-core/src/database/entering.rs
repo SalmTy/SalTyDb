@@ -5,7 +5,7 @@
 //! was made stopped at that record, and the database did not open.)
 
 use super::*;
-use crate::security::CLIENTS;
+use crate::security::{CELL_SECURITY_PREFIX, CLIENTS, OVERLAY_PREFIX};
 
 /// Refuses to sort, reorder or replace the structure of a dimension that is
 /// locked, and to delete it, or a cube that is. (`check_dimension_lock`
@@ -174,4 +174,105 @@ pub(super) fn with_users_deleted(model: &Model, ops: Vec<Op>, cache_limit: usize
     }
     out.extend(rest);
     Ok(out)
+}
+
+/// The cubes that restrict the cells of one: its cell security and its
+/// security overlay.
+fn guards(cube: &str) -> [String; 2] {
+    [CELL_SECURITY_PREFIX, OVERLAY_PREFIX].map(|prefix| format!("{prefix}{cube}"))
+}
+
+/// The cubes as operations not staged yet leave them: those of a model,
+/// with those the operations make and delete.
+struct Cubes<'a> {
+    model: &'a Model,
+    changed: rustc_hash::FxHashMap<NameKey, Option<(&'a str, &'a [String])>>,
+}
+
+impl<'a> Cubes<'a> {
+    fn of(model: &'a Model) -> Cubes<'a> {
+        Cubes { model, changed: Default::default() }
+    }
+
+    /// The name and the dimensions of a cube, if there is one.
+    fn get(&self, cube: &str) -> Option<(&'a str, &'a [String])> {
+        match self.changed.get(&NameKey::new(cube)) {
+            Some(changed) => *changed,
+            None => self.model.cube(cube).ok().map(|c| (c.name(), c.dimensions())),
+        }
+    }
+
+    fn then(&mut self, op: &'a Op) {
+        match op {
+            Op::CreateCube { name, dimensions } => {
+                self.changed.insert(NameKey::new(name), Some((name, dimensions)));
+            }
+            Op::DeleteCube { name } => {
+                self.changed.insert(NameKey::new(name), None);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// [`crate::security::keep_shape`] of each operation, on the cubes as those
+/// before it leave them.
+pub(super) fn keep_shapes(model: &Model, ops: &[Op]) -> Result<()> {
+    let mut cubes = Cubes::of(model);
+    for op in ops {
+        crate::security::keep_shape(op, |c| cubes.get(c).map(|(_, dimensions)| dimensions))?;
+        cubes.then(op);
+    }
+    Ok(())
+}
+
+/// The deletions that go with that of `cube`: of its cell security and its
+/// overlay, those of `named` that are there and that `next` (the operations
+/// after it) does not delete as it is.
+pub(super) fn guards_left(cube: &str, named: impl Fn(&str) -> Option<String>, next: &[Op]) -> Vec<Op> {
+    let mut left = Vec::new();
+    for guard in guards(cube) {
+        let said = next
+            .iter()
+            .map_while(|op| match op {
+                Op::DeleteCube { name } => Some(name),
+                _ => None,
+            })
+            .any(|name| names_equal(name, &guard));
+        if let Some(name) = named(&guard).filter(|_| !said) {
+            left.push(Op::DeleteCube { name });
+        }
+    }
+    left
+}
+
+/// The operations with the deletion of a cube's cell security and of its
+/// security overlay after that of the cube, said in the log. (Left, they
+/// held for a cube made later under the name, or, where that had other
+/// dimensions, restricted nothing.) Whoever may delete the cube deletes
+/// them with it: they are asked nothing about these.
+pub(super) fn with_guards_deleted(model: &Model, ops: Vec<Op>) -> Vec<Op> {
+    if !ops.iter().any(|op| matches!(op, Op::DeleteCube { .. })) {
+        return ops;
+    }
+    let mut cubes = Cubes::of(model);
+    let mut added: Vec<(usize, Vec<Op>)> = Vec::new();
+    for (i, op) in ops.iter().enumerate() {
+        if let Op::DeleteCube { name } = op {
+            let left = guards_left(name, |c| cubes.get(c).map(|(name, _)| name.to_string()), &ops[i + 1..]);
+            if !left.is_empty() {
+                added.push((i, left));
+            }
+        }
+        cubes.then(op);
+    }
+    let mut added = added.into_iter().peekable();
+    let mut out = Vec::with_capacity(ops.len() + 2);
+    for (i, op) in ops.into_iter().enumerate() {
+        out.push(op);
+        if let Some((_, left)) = added.next_if(|(at, _)| *at == i) {
+            out.extend(left);
+        }
+    }
+    out
 }

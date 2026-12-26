@@ -503,7 +503,13 @@ security does not reach `DataAdmin` on the reference server, an entry for it inc
 * a spread needs the right to write the total it is written to as well as the leaves it reaches, and
   a relative one (`RP` with a reference) the right to read the reference and every populated leaf
   beneath it (`400`, code 149); a cell hidden from the user among them is not named;
-* rules on the cell security cube work as on any cube.
+* rules on the cell security cube work as on any cube;
+* it is deleted with the cube, in the same change and by whoever may delete the cube, as the
+  cube's [overlay](#security-overlays) is. A cube made later under the name is not restricted
+  by it: write its cell security anew;
+* a cell security cube may be made before its cube, and holds from when the cube is made. A cube
+  that lacks one of its dimensions is refused (`400`): delete the old `}CellSecurity_<cube>`
+  first. The same is asked of an overlay.
 
 What a `NONE` cell hides is its value where it is shown, not everything that follows from it, as
 on the reference server. A total the user may read includes the cells below it that they may
@@ -524,7 +530,8 @@ write them), as on the reference server. Processes maintain it:
   cube's dimensions the mask (`1:0:1`) picks, plus `}SecurityOverlay`;
 * `SecurityOverlayGlobalLockCell(1|0, cube, elements...)` and `SecurityOverlayGlobalLockNode` lock or
   unlock exactly the cell the elements name (a node lock does not reach the node's descendants);
-* `SecurityOverlayDestroyGlobalDefault(cube)` removes it.
+* `SecurityOverlayDestroyGlobalDefault(cube)` removes it, and so does deleting the cube (the
+  reference server keeps it then, for the next cube of the name).
 
 Writes to a locked cell fail with `400`, code 149.
 
@@ -538,8 +545,8 @@ administrators and the lock holder included, and to process writes as well as RE
 * a locked element takes no writes to its cells in any cube (code 149); it can be deleted;
 * a locked dimension takes no structure changes, sorting among them, and is not deleted (code 67);
   its cubes' cells stay writable;
-* what a deletion takes with it counts too: a dimension's attributes, a cube's picklists and drill
-  rules. Unlock first, in the same change set if you like;
+* what a deletion takes with it counts too: a dimension's attributes, a cube's picklists, drill
+  rules, cell security and overlay. Unlock first, in the same change set if you like;
 * locked cells report `Updateable` 268435713.
 
 Locking needs `LOCK` (or `ADMIN`) on the object (`}CubeSecurity`, `}DimensionSecurity`,

@@ -486,3 +486,76 @@ fn a_dimension_locked_meanwhile_is_not_sorted() {
     db.execute(vec![lock(None), sort(), lock(Some("kim"))]).unwrap();
     assert_ne!(order(&db), before);
 }
+
+/// A cube's cell security and overlay are deleted with it in the log, once:
+/// as the node that leads a cluster takes the change, and takes it again.
+#[test]
+fn a_cubes_restrictions_are_deleted_with_it_in_the_log() {
+    let make = |name: &str, dims: &[&str]| Op::CreateCube {
+        name: name.into(),
+        dimensions: dims.iter().map(|d| d.to_string()).collect(),
+    };
+    let gone = |name: &str| Op::DeleteCube { name: name.into() };
+    let (cells, overlay) = ("}CellSecurity_C", "}SecurityOverlayGlobal_C");
+    let db = small();
+    db.execute(vec![
+        Op::CreateGroup { name: "G".into() },
+        Op::CreateDimension { name: "}SecurityOverlay".into() },
+        make(cells, &["A", "}Groups"]),
+        make(overlay, &["A", "}SecurityOverlay"]),
+        make("}CellSecurity_CC", &["A", "}Groups"]),
+    ])
+    .unwrap();
+    let deletions = [gone("c"), gone(cells), gone(overlay)];
+    let ops = db.prepare_catalog(vec![gone("c")]).unwrap();
+    assert_eq!(ops, deletions);
+    assert_eq!(db.prepare_catalog(ops.clone()).unwrap(), ops);
+    // Made again after them over other dimensions, as a transaction sends
+    // it; not where the old one is kept.
+    let mut again = ops.clone();
+    again.push(make("C", &["M", "}Groups"]));
+    again.push(make(cells, &["M", "}Groups"]));
+    assert!(db.prepare_catalog(again).is_ok());
+    assert!(db.prepare_catalog(vec![make("CC", &["M", "}Groups"])]).is_err());
+    db.execute(vec![gone("C")]).unwrap();
+    let left = |db: &Db| ["C", cells, overlay, "}CellSecurity_CC"].map(|c| db.model().cube(c).is_ok());
+    assert_eq!(left(&db), [false, false, false, true]);
+    let db = db.reopen();
+    assert_eq!(left(&db), [false, false, false, true]);
+}
+
+/// A transaction that deletes a cube, or makes one, while another makes the
+/// cell security of that name: it goes with the one, and does not stand
+/// beside the other where it does not fit.
+#[test]
+fn a_cell_security_made_meanwhile_goes_with_its_cube() {
+    let make = |name: &str, dims: &[&str]| Op::CreateCube {
+        name: name.into(),
+        dimensions: dims.iter().map(|d| d.to_string()).collect(),
+    };
+    let there = |db: &Db, cube: &str| db.model().cube(cube).is_ok();
+    let db = small();
+    db.execute(vec![Op::CreateGroup { name: "G".into() }]).unwrap();
+    let mut tx = db.begin();
+    tx.execute(vec![Op::DeleteCube { name: "C".into() }]).unwrap();
+    db.execute(vec![make("}CellSecurity_C", &["A", "}Groups"])]).unwrap();
+    tx.commit().unwrap();
+    assert!(!there(&db, "C") && !there(&db, "}CellSecurity_C"));
+    let db = db.reopen();
+    assert!(!there(&db, "C") && !there(&db, "}CellSecurity_C"));
+    // Locked meanwhile, neither it nor its cube is deleted.
+    db.execute(vec![make("C", &["A", "M"])]).unwrap();
+    let mut tx = db.begin();
+    tx.execute(vec![Op::DeleteCube { name: "C".into() }]).unwrap();
+    let target = saltydb_core::ops::LockTarget::Cube("}CellSecurity_C".into());
+    db.execute(vec![make("}CellSecurity_C", &["A", "}Groups"]), Op::SetLock { target, owner: Some("kim".into()) }])
+        .unwrap();
+    assert!(tx.commit().is_err());
+    assert!(there(&db, "C") && there(&db, "}CellSecurity_C"));
+    // A cube made meanwhile beside one that does not fit it.
+    let mut tx = db.begin();
+    tx.execute(vec![make("K", &["A", "M"])]).unwrap();
+    db.execute(vec![make("}CellSecurity_K", &["}Clients", "}Groups"])]).unwrap();
+    assert!(tx.commit().is_err());
+    assert!(!there(&db, "K"));
+}

@@ -204,7 +204,7 @@ Cube rules: `PATCH Cubes('c') {"Rules": "..."}`, `POST Cubes('c')/tm1.CheckRules
 | `GET Cubes('c')/MeasuresDimension` | The dimension the measures are in: the one the cube's `MEASURES_DIMENSION` property names, else its last |
 | `PATCH Cubes('c') {"MeasuresDimension@odata.bind": "Dimensions('d')"}`, `{"TimeDimension@odata.bind": ...}` | Names one of the cube's dimensions as the one of its measures, or of its time: written to the cube's `MEASURES_DIMENSION` or `TIME_DIMENSION` property in `}CubeProperties` (by whoever may write it). A dimension the cube does not have is `400`; so is the change in a database whose users do not sign in (its cubes have no properties) |
 | `GET Cubes('c')/TimeDimension` | The dimension the cube's `TIME_DIMENSION` property names; `204` when it names none |
-| `DELETE Cubes('c')` | Deletes the cube and its data, with its picklists and drill rules. Fails (`400`, code `146`) while it is locked. |
+| `DELETE Cubes('c')` | Deletes the cube and its data, with its picklists, drill rules, cell security (`}CellSecurity_c`) and security overlay. Fails (`400`, code `146`) while it is locked. |
 
 ### Drill-through
 

@@ -1,11 +1,25 @@
 //! What is deleted with an object and what a lock keeps from it: locked
-//! dimensions and cubes.
+//! dimensions and cubes, the cubes that restrict a cube's cells.
 
 use super::kit::*;
+use saltydb_core::ops::LockTarget;
+use saltydb_core::Op;
 use serde_json::{json, Value};
+
+const CELLS: &str = "}CellSecurity_C";
+const OVERLAY: &str = "}SecurityOverlayGlobal_C";
 
 fn there(s: &Server, at: &str) -> bool {
     s.get(ADMIN, &format!("{at}?$select=Name")).status == 200
+}
+
+fn guards(s: &Server) -> [bool; 2] {
+    [CELLS, OVERLAY].map(|c| there(s, &at_cube(c)))
+}
+
+fn cube_of(name: &str, dims: &[&str]) -> Value {
+    let binds: Vec<String> = dims.iter().map(|d| format!("Dimensions('{d}')")).collect();
+    json!({ "Name": name, "Dimensions@odata.bind": binds })
 }
 
 fn completed(r: &Answer) -> bool {
@@ -29,6 +43,42 @@ fn staffed() -> Server {
     s.user("da", &["DataAdmin", "G2"]);
     s.cube("Side", &["A", "M"]);
     s
+}
+
+/// [`staffed`], cell `a, v` of `C` and of `Side` hidden from `G1` and `b, v`
+/// locked by the overlay of each.
+fn guarded() -> Server {
+    let s = staffed();
+    for c in ["C", "Side"] {
+        s.run(&format!(
+            "CellSecurityCubeCreate('{c}', '1:1'); CellSecurityPut('NONE', '{c}', 'a', 'v', 'G1');
+             SecurityOverlayCreateGlobalDefault('{c}', '1:1'); SecurityOverlayGlobalLockCell(1, '{c}', 'b', 'v');"
+        ));
+    }
+    s.put("Side", &["a", "v"], 7);
+    held(&s, "C");
+    held(&s, "Side");
+    s
+}
+
+/// The two restrictions of [`guarded`] hold.
+#[track_caller]
+fn held(s: &Server, cube: &str) {
+    assert_eq!(s.cell_of("u1", cube, &[("A", "a"), ("M", "v")]), Value::Null, "{cube}");
+    s.write("u1", cube, &["b", "v"], 1).refused(400, "149");
+}
+
+/// None is left: neither cube is there, nor holds for a new `C`.
+#[track_caller]
+fn unguarded(s: &Server) {
+    assert_eq!(guards(s), [false, false]);
+    if !there(s, "Cubes('C')") {
+        s.cube("C", &["A", "M"]);
+    }
+    s.put("C", &["a", "v"], 3);
+    assert_eq!(s.cell_of("u1", "C", &[("A", "a"), ("M", "v")]), json!(3));
+    s.write("u1", "C", &["b", "v"], 1).ok();
+    held(s, "Side");
 }
 
 // ----- locks -----
@@ -85,7 +135,7 @@ fn a_dimension_is_not_deleted_with_its_attributes_locked() {
 
 #[test]
 fn a_locked_cube_is_deleted_by_no_road_until_it_is_unlocked() {
-    let s = staffed();
+    let s = guarded();
     s.admin("POST", &act("Cubes('C')", "Lock"), Value::Null);
     for who in ["da", ADMIN] {
         s.by(who, "DELETE", "Cubes('C')", Value::Null).refused(400, "146");
@@ -93,8 +143,149 @@ fn a_locked_cube_is_deleted_by_no_road_until_it_is_unlocked() {
         s.in_change_set(who, "DELETE", "Cubes('C')", Value::Null).refused(400, "146");
         assert!(there(&s, "Cubes('C')"));
     }
-    assert_eq!(s.cell("a", "v"), 10);
+    assert_eq!((s.cell("a", "v"), guards(&s)), (json!(10), [true, true]));
     s.admin("POST", &act("Cubes('C')", "Unlock"), Value::Null);
+    // Nor with a cube that goes with it locked.
+    s.admin("POST", &act(&at_cube(CELLS), "Lock"), Value::Null);
+    s.by("da", "DELETE", "Cubes('C')", Value::Null).refused(400, "146").silent_of("CellSecurity");
+    assert!(there(&s, "Cubes('C')"));
+    s.admin("POST", &act(&at_cube(CELLS), "Unlock"), Value::Null);
     s.by("da", "DELETE", "Cubes('C')", Value::Null).ok();
-    assert!(!there(&s, "Cubes('C')"));
+    unguarded(&s);
+}
+
+// ----- the cubes that restrict a cube's cells -----
+
+#[test]
+fn a_cubes_restrictions_are_deleted_with_it_by_whoever_deletes_it() {
+    // (The data administrator may delete no security cube by itself.)
+    for road in ["address", "process", "change set"] {
+        let s = guarded();
+        s.by("da", "DELETE", &at_cube(CELLS), Value::Null).refused(400, "63");
+        match road {
+            "address" => assert_eq!(s.by("da", "DELETE", "Cubes('c')", Value::Null).status, 204),
+            "process" => assert!(ran(&s, "da", "CubeDestroy('C');")),
+            _ => assert_eq!(s.in_change_set("da", "DELETE", "Cubes('C')", Value::Null).status, 204),
+        }
+        assert!(!there(&s, "Cubes('C')"), "{road}");
+        let listed = s.names(ADMIN, "Cubes");
+        assert!(listed.iter().all(|c| c != CELLS && c != OVERLAY), "{road}: {listed:?}");
+        assert_eq!(guards(&s), [false, false], "{road}");
+        let s = s.restarted();
+        unguarded(&s);
+    }
+}
+
+#[test]
+fn a_cube_made_again_in_one_change_is_not_restricted_as_the_one_before() {
+    // By a process, and by a change set; over other dimensions too.
+    let s = guarded();
+    s.run("CubeDestroy('C'); CubeCreate('C', 'A', 'M');");
+    unguarded(&s);
+    let s = guarded();
+    s.dim("Y", "y1 y2", "");
+    let cookie = s.session(ADMIN, "pw");
+    let r = s.batch(
+        &cookie,
+        &[("g", "DELETE", "Cubes('C')", Value::Null), ("g", "POST", "Cubes", cube_of("C", &["Y", "M"]))],
+    );
+    assert!(r.iter().all(|(status, _)| *status < 300), "{r:?}");
+    assert_eq!(guards(&s), [false, false]);
+    s.write("u1", "C", &["y1", "v"], 4).ok();
+    // Its cell security is made again in the same run, over the new ones.
+    s.run("CubeDestroy('C'); CubeCreate('C', 'A', 'Y'); CubeCreate('}CellSecurity_C', 'Y', '}Groups');");
+    assert_eq!(guards(&s), [true, false]);
+    held(&s, "Side");
+}
+
+#[test]
+fn a_cubes_deletion_undone_leaves_its_restrictions_as_they_were() {
+    let s = guarded();
+    let cookie = s.session("da", "pw");
+    let r = s.batch(
+        &cookie,
+        &[("g", "DELETE", "Cubes('C')", Value::Null), ("g", "DELETE", "Cubes('Nowhere')", Value::Null)],
+    );
+    assert!(r.iter().any(|(status, _)| *status == 404), "{r:?}");
+    ran(&s, "da", "CubeDestroy('C'); ProcessRollback;");
+    assert_eq!((s.cell("a", "v"), guards(&s)), (json!(10), [true, true]));
+    held(&s, "C");
+    let s = s.restarted();
+    held(&s, "C");
+}
+
+#[test]
+fn the_audit_log_says_that_a_cubes_restrictions_were_deleted() {
+    let s = started_with(|d| d.engine.audit_log = true);
+    s.cells("G1", &[("a", "v", "NONE")]);
+    s.admin("DELETE", "Cubes('C')", Value::Null);
+    let r = s.get(ADMIN, "AuditLogEntries");
+    let deleted = |cube: &str| {
+        let entries = r.body["value"].as_array().unwrap();
+        entries.iter().any(|e| e["ObjectName"] == cube && e["Description"].as_str().unwrap().contains("deleted"))
+    };
+    assert!(deleted("C") && deleted(CELLS) && !deleted("M"), "{}", r.text);
+}
+
+// ----- a cube beside a cell security of before -----
+
+#[test]
+fn a_cube_that_an_old_cell_security_does_not_fit_is_not_made() {
+    let s = staffed();
+    s.dim("Y", "y1 y2", "");
+    for (old, dims) in [("}CellSecurity_K", vec!["Y", "}Groups"]), ("}CellSecurity_L", vec!["A", "Y", "}Groups"])] {
+        s.cube(old, &dims);
+        let cube = &old[14..];
+        let refused = s.by("da", "POST", "Cubes", cube_of(cube, &["A", "M"]));
+        assert_eq!(refused.status, 400, "{}", refused.text);
+        let said = refused.body["error"]["message"].as_str().unwrap();
+        assert!(said.contains(&format!("delete '{old}' first")), "{said}");
+        assert_eq!(s.in_change_set("da", "POST", "Cubes", cube_of(cube, &["A", "M"])).status, 400);
+        assert!(!ran(&s, "da", &format!("CubeCreate('{cube}', 'A', 'M');")));
+        assert!(!there(&s, &format!("Cubes('{cube}')")));
+    }
+    // One that it fits is made, and is restricted by it.
+    s.put("}CellSecurity_K", &["y1", "G1"], "NONE");
+    s.by("da", "POST", "Cubes", cube_of("K", &["A", "Y"])).ok();
+    s.write("u1", "K", &["a", "y1"], 1).refused(400, "149");
+    s.write("u1", "K", &["a", "y2"], 1).ok();
+    // And the other once the old one is deleted, in one change too.
+    let cookie = s.session(ADMIN, "pw");
+    let old = at_cube("}CellSecurity_L");
+    let r = s.batch(&cookie, &[("g", "DELETE", &old, Value::Null), ("g", "POST", "Cubes", cube_of("L", &["A", "M"]))]);
+    assert!(r.iter().all(|(status, _)| *status < 300), "{r:?}");
+    s.write("u1", "L", &["a", "v"], 1).ok();
+}
+
+/// A log of before in which a locked dimension and a locked cube were
+/// deleted, a cube without its cell security, and another cube made beside
+/// that, opens as it was.
+#[test]
+fn a_log_of_deletions_that_are_refused_now_opens() {
+    let s = started();
+    s.dim("D", "x y", "");
+    s.dim("Y", "y1 y2", "");
+    s.cube("Side", &["A", "M"]);
+    s.cells("G1", &[("a", "v", "NONE")]);
+    {
+        let db = s.registry.databases().next().unwrap().clone();
+        let lock = |target| Op::SetLock { target, owner: Some("ann".into()) };
+        let ops = [
+            lock(LockTarget::Dimension("D".into())),
+            lock(LockTarget::Cube("Side".into())),
+            Op::DeleteDimension { name: "D".into() },
+            Op::DeleteCube { name: "Side".into() },
+            Op::DeleteCube { name: "C".into() },
+            Op::CreateCube { name: "C".into(), dimensions: vec!["Y".into(), "M".into()] },
+        ];
+        for op in ops {
+            db.apply_catalog_entry(db.last_lsn() + 1, 1_700_000_000_000_000, &[op]).unwrap().unwrap();
+        }
+    }
+    let s = s.restarted();
+    assert!(!there(&s, "Dimensions('D')") && !there(&s, "Cubes('Side')"));
+    assert!(there(&s, "Cubes('C')") && there(&s, &at_cube(CELLS)));
+    // Deleted now, its cell security goes with it.
+    s.admin("DELETE", "Cubes('C')", Value::Null);
+    assert_eq!(guards(&s), [false, false]);
 }

@@ -453,13 +453,41 @@ pub fn keep_administrators(model: &Model, op: &crate::Op) -> crate::Result<()> {
 /// Rights are read by position: in a `}CubeSecurity` over the groups and
 /// then the cubes, a right written for one group on one cube is another
 /// group's on another cube; and a `}CellSecurity_<cube>` that no cell of
-/// the cube can go by restricted nothing, whatever was written in it.
+/// the cube can go by restricted nothing, whatever was written in it. Nor
+/// is a cube made beside a cell security or an overlay kept from before
+/// that no cell of it can go by.
 ///
-/// Asked where an operation comes in, as `keep_administrators` is. (Of a
+/// Asked where an operation comes in, as `keep_administrators` is.
+/// `cubes` gives the dimensions of the cubes there are. (Of a
 /// cube that is not there yet, its cell security is only asked to end with
 /// the groups.)
-pub fn keep_shape(model: &Model, op: &crate::Op) -> crate::Result<()> {
+pub fn keep_shape<'m>(op: &crate::Op, cubes: impl Fn(&str) -> Option<&'m [String]>) -> crate::Result<()> {
     let crate::Op::CreateCube { name, dimensions } = op else { return Ok(()) };
+    if let Some((wanted, _)) = misshapen(name, dimensions, &cubes) {
+        return Err(crate::Error::invalid(format!("the dimensions of '{name}' are {wanted}")));
+    }
+    for prefix in [CELL_SECURITY_PREFIX, OVERLAY_PREFIX] {
+        let guard = format!("{prefix}{name}");
+        let Some(kept) = cubes(&guard) else { continue };
+        if misshapen(&guard, kept, |c| if names_equal(c, name) { Some(dimensions) } else { cubes(c) }).is_some() {
+            return Err(crate::Error::invalid(format!(
+                "cube '{name}' is not made beside the cube '{guard}' of an earlier one, which is over other \
+                 dimensions and would restrict nothing: delete '{guard}' first"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// What is wrong with the dimensions of a security cube: those it is read
+/// by, and whether its rights are then read by the wrong place (otherwise
+/// it restricts nothing). `None`: nothing, or it is no security cube.
+/// `cubes` gives the dimensions of the cubes there are.
+fn misshapen<'m>(
+    name: &str,
+    dimensions: &[String],
+    cubes: impl Fn(&str) -> Option<&'m [String]>,
+) -> Option<(String, bool)> {
     let fixed: &[(&str, &[&str])] = &[
         (CLIENT_GROUPS, &[CLIENTS, GROUPS]),
         (CLIENT_PROPERTIES, &[CLIENTS, CLIENT_PROPERTIES]),
@@ -473,28 +501,22 @@ pub fn keep_shape(model: &Model, op: &crate::Op) -> crate::Result<()> {
     let same = |wanted: &[&str]| {
         wanted.len() == dimensions.len() && wanted.iter().zip(dimensions).all(|(w, d)| names_equal(w, d))
     };
-    let refused = |wanted: String| Err(crate::Error::invalid(format!("the dimensions of '{name}' are {wanted}")));
     if let Some((_, wanted)) = fixed.iter().find(|(cube, _)| names_equal(cube, name)) {
-        return if same(wanted) { Ok(()) } else { refused(wanted.join(", ")) };
+        return (!same(wanted)).then(|| (wanted.join(", "), true));
     }
     let key = NameKey::new(name);
     let of = |prefix: &str| key.as_str().strip_prefix(NameKey::new(prefix).as_str()).map(str::to_string);
     if let Some(dimension) = of(ELEMENT_SECURITY_PREFIX) {
-        return if same(&[&dimension, GROUPS]) {
-            Ok(())
-        } else {
-            refused(format!("the dimension it is named for and {GROUPS}"))
-        };
+        return (!same(&[&dimension, GROUPS])).then(|| (format!("the dimension it is named for and {GROUPS}"), true));
     }
-    for (prefix, last) in [(CELL_SECURITY_PREFIX, GROUPS), (OVERLAY_PREFIX, OVERLAY_DIMENSION)] {
-        let Some(cube) = of(prefix) else { continue };
-        let fits = dimensions.split_last().is_some_and(|(end, picked)| {
-            names_equal(end, last)
-                && model.cube(&cube).map_or(true, |c| picked.iter().all(|d| c.dimension_position(d).is_some()))
-        });
-        return if fits { Ok(()) } else { refused(format!("some of the cube's, then {last}")) };
-    }
-    Ok(())
+    let (cube, last) = [(CELL_SECURITY_PREFIX, GROUPS), (OVERLAY_PREFIX, OVERLAY_DIMENSION)]
+        .into_iter()
+        .find_map(|(prefix, last)| of(prefix).map(|cube| (cube, last)))?;
+    let fits = dimensions.split_last().is_some_and(|(end, picked)| {
+        names_equal(end, last)
+            && cubes(&cube).is_none_or(|of_cube| picked.iter().all(|d| of_cube.iter().any(|c| names_equal(c, d))))
+    });
+    (!fits).then(|| (format!("some of the cube's, then {last}"), false))
 }
 
 /// Whether a cell of a cube of group rights (`}CubeSecurity`,

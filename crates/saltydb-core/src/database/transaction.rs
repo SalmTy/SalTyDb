@@ -352,6 +352,7 @@ impl Transaction<'_> {
                 "the process has no security access (HasSecurityAccess)",
             ));
         }
+        let ops = super::entering::with_guards_deleted(&self.model, ops);
         super::entering::keep_unlocked(&self.model, &ops)?;
         let cache_limit = self.db.config.engine.consolidation_cache_entries;
         let mut ops = super::entering::with_users_deleted(&self.model, ops, cache_limit, self.now)?;
@@ -518,7 +519,7 @@ impl Transaction<'_> {
                 let mut scratch = self.model.clone();
                 for op in &ops {
                     crate::security::keep_administrators(&scratch, op)?;
-                    crate::security::keep_shape(&scratch, op)?;
+                    crate::security::keep_shape(op, |c| scratch.cube(c).ok().map(|c| c.dimensions()))?;
                     stage(&mut scratch, op, &mut effects, cache_limit, self.now)?;
                 }
                 self.model = scratch;
@@ -1103,6 +1104,22 @@ impl Transaction<'_> {
                     followed.push((i, resolved));
                     continue;
                 }
+                // (Of the cubes as they are now: a cell security another
+                // made meanwhile goes with its cube, or holds for the one
+                // made here.)
+                if let Op::DeleteCube { name } = op {
+                    let named = |c: &str| model.cube(c).ok().map(|c| c.name().to_string());
+                    let guards = super::entering::guards_left(name, named, &ops[i + 1..]);
+                    super::entering::keep_unlocked(&model, &guards)?;
+                    for op in std::iter::once(op).chain(&guards) {
+                        stage(&mut model, op, &mut effects, cache_limit, now)?;
+                    }
+                    if !guards.is_empty() {
+                        followed.push((i, std::iter::once(op.clone()).chain(guards).collect()));
+                    }
+                    continue;
+                }
+                crate::security::keep_shape(op, |c| model.cube(c).ok().map(|c| c.dimensions()))?;
                 match dims.map_or(Followed::Same, |dims| follow(op, dims, &model)) {
                     Followed::Same => stage(&mut model, op, &mut effects, cache_limit, now)?,
                     Followed::Changed(op) => {

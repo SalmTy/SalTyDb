@@ -1075,7 +1075,8 @@ impl Database {
         // (Here, before it is proposed: see `sandbox::check_shares`.)
         crate::sandbox::check_shares(&model, &ops)?;
         ops.iter().try_for_each(|op| crate::security::keep_administrators(&model, op))?;
-        ops.iter().try_for_each(|op| crate::security::keep_shape(&model, op))?;
+        let ops = entering::with_guards_deleted(&model, ops);
+        entering::keep_shapes(&model, &ops)?;
         entering::keep_unlocked(&model, &ops)?;
         let cache_limit = self.config.engine.consolidation_cache_entries;
         let ops = entering::with_users_deleted(&model, ops, cache_limit, now_ms())?;
