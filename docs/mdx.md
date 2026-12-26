@@ -83,7 +83,8 @@ and other `}` dimensions) have a single hierarchy and are exempt, so the common
   row's member of the same hierarchy and meets those of the others, in queries of that cube, of
   another and in set expressions alike: over a row `[Entities].[Entities].[North]`,
   `[Sales].([Entities].[By Size].[Small], ...)` is the cell of the leaves of `Small` under
-  `North`. The rules of the cube that is read apply to the total. (An attribute is its element's
+  `North`. The rules of the cube that is read apply to the total, whichever node of a cluster
+  holds the cube. (An attribute is its element's
   own: `[}ElementAttributes_Entities].([Entities].[By Size].[Small], ...)` reads that of `Small`
   over every row.) For the query's
   own cube the tuple may hold calculated members of the query (named, or as a current
@@ -254,7 +255,7 @@ tuples that are not every combination of their members, a set with a
 calculated member in it, an aggregate beside a calculated member that is no
 aggregate, `Aggregate(<set>, <expression>)`, a set over a hierarchy outside
 the cube, a user who may not read every cell (each cell is read as the user
-may read it), and a cube whose cells another node of a cluster holds.
+may read it).
 
 `NON EMPTY` keeps an aggregate by its cells, like any other member, and gives
 the same rows and columns on every run.

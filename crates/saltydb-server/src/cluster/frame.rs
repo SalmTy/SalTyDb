@@ -16,6 +16,7 @@ impl Msg {
     pub(super) fn most_cells(&self) -> usize {
         match self {
             Msg::ReadCells { coords, .. } => coords.len(),
+            Msg::ReadTotal { .. } => 1,
             Msg::CubeCells { limit, .. } => usize::try_from(*limit).unwrap_or(usize::MAX).max(1),
             _ => usize::MAX,
         }

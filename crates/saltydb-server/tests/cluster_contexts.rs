@@ -616,3 +616,93 @@ fn members_of_a_cellset_of_the_other_databases_cube_are_its_own_on_every_node() 
         assert_eq!(read(n, &id), want, "node {} after east's attribute changed", IDS[i]);
     }
 }
+
+/// A cell of a cube led by another node where members of two hierarchies
+/// meet, and an aggregate a rule reads there: that cube's rules apply to the
+/// total, as on one node. (The leaves' ruled cells were added up, or this
+/// node's own copy of the cube, which holds nothing, was read.) So the same
+/// query answers alike on every node, wherever the cubes are.
+#[test]
+fn totals_made_for_a_query_in_a_cube_led_by_another_node() {
+    let cl = Cluster::start(false);
+    let nodes = &cl.nodes;
+    // P: T(X(a b) Y(c d)) and, in hierarchy Alt, N(a b c d).
+    let hierarchy = |name: &str, totals: &[(&str, &[&str])]| {
+        let leaves = ["a", "b", "c", "d"].map(|l| json!({ "Name": l }));
+        let above = totals.iter().map(|(t, _)| json!({ "Name": t, "Type": "Consolidated" }));
+        let edge = |t: &str, c: &str| json!({ "ParentName": t, "ComponentName": c });
+        let edges: Vec<Value> = totals.iter().flat_map(|(t, kids)| kids.iter().map(|k| edge(t, k))).collect();
+        json!({ "Name": name, "Elements": above.chain(leaves).collect::<Vec<_>>(), "Edges": edges })
+    };
+    let p = hierarchy("P", &[("T", &["X", "Y"]), ("X", &["a", "b"]), ("Y", &["c", "d"])]);
+    let alt = hierarchy("Alt", &[("N", &["a", "b", "c", "d"])]);
+    nodes[0].ok(E, "POST", "Dimensions", json!({ "Name": "P", "Hierarchies": [p, alt] }));
+    nodes[0].ok(E, "POST", "Dimensions", dimension("K", &["p", "q", "r", "z"]));
+    // E reads R; R has a ratio; U is as R and has no rules.
+    for name in ["E", "R", "U"] {
+        let of = json!({ "Name": name, "Dimensions@odata.bind": ["Dimensions('P')", "Dimensions('K')"] });
+        nodes[0].ok(E, "POST", "Cubes", of);
+    }
+    nodes[0].ok(E, "PATCH", "Cubes('R')", json!({ "Rules": "['r'] = ['p'] \\ ['q'];" }));
+    nodes[0].ok(
+        E,
+        "PATCH",
+        "Cubes('E')",
+        json!({ "Rules": "['z'] = C: DB('R', !P, 'r');\n['p'] = C: DB('U', !P, 'p');" }),
+    );
+    let cell = |p: &str, k: &str, v: f64| json!({ "Tuple@odata.bind": [format!("Dimensions('P')/Hierarchies('P')/Elements('{p}')"), format!("Dimensions('K')/Hierarchies('K')/Elements('{k}')")], "Value": v });
+    let mut updates = Vec::new();
+    for (e, p, q) in [("a", 1.0, 1.0), ("b", 5.0, 2.0), ("c", 9.0, 3.0), ("d", 6.0, 1.0)] {
+        updates.extend([cell(e, "p", p), cell(e, "q", q)]);
+    }
+    for name in ["R", "U"] {
+        let path = format!("Cubes('{name}')/{}.UpdateCells", SCHEMA_ALIAS);
+        nodes[0].ok(E, "POST", &path, json!({ "Updates": updates }));
+    }
+    // E on another shard than the two it reads.
+    let shard = |c: &str| nodes[0].registry.get(E).unwrap().model().cube(c).unwrap().shard();
+    let e = shard("E");
+    let other = (e + 1) % nodes[0].registry.get(E).unwrap().shard_count();
+    for name in ["R", "U"] {
+        if shard(name) == e {
+            nodes[0].ok(E, "POST", &format!("Cubes('{name}')/saltydb.MoveToShard"), json!({ "Shard": other }));
+        }
+    }
+    retry("the cubes on other shards in every catalog", || {
+        let there = |n: &Node| {
+            let model = n.registry.get(E).unwrap().model();
+            ["R", "U"].iter().all(|c| model.cube(c).is_ok_and(|c| c.shard() != e))
+        };
+        nodes.iter().all(there).then_some(()).ok_or_else(|| "moving".into())
+    });
+    cl.settle();
+    // X and N: 6 to 3 (the leaves' ratios add up to 3.5); Y and N: 15 to 4
+    // (to 9).
+    let rows = "{([P].[P].[X],[P].[Alt].[N]),([P].[P].[Y],[P].[Alt].[N])}";
+    for n in nodes {
+        for (x, want) in [
+            ("[R].([K].[K].[r])", [json!(2), json!(3.75)]),
+            ("[U].([K].[K].[p])", [json!(6), json!(15)]),
+            ("[K].[K].[z] + 0", [json!(2), json!(3.75)]),
+            ("[K].[K].[p] + 0", [json!(6), json!(15)]),
+        ] {
+            let q = format!("WITH MEMBER [K].[K].[x] AS {x} SELECT {{[K].[K].[x]}} ON 0, {rows} ON 1 FROM [E]");
+            assert_eq!(n.values(E, "", &q), want, "{} {q}", n.origin);
+        }
+        let own = format!("SELECT {{[K].[K].[r]}} ON 0, {rows} ON 1 FROM [R]");
+        assert_eq!(n.values(E, "", &own), [json!(2), json!(3.75)], "{}", n.origin);
+        // An aggregate made for the query, read by E's rule.
+        let q = "WITH MEMBER [P].[P].[both] AS Aggregate({[P].[P].[a],[P].[P].[b]}) SELECT {[K].[K].[z]} ON 0, {[P].[P].[both]} ON 1 FROM [E]";
+        assert_eq!(n.values(E, "", q), [json!(2)], "{}", n.origin);
+        // By itself, on a node that may lead none of them.
+        let set = "Filter({[P].[P].[X],[P].[P].[Y]}, [R].([P].[Alt].[N],[K].[K].[r]) = 2)";
+        let v = n.ok(
+            E,
+            "POST",
+            "ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
+            json!({ "MDX": set }),
+        );
+        let names: Vec<&Value> = v["Tuples"].as_array().unwrap().iter().map(|t| &t["Members"][0]["Name"]).collect();
+        assert_eq!(names, ["X"], "{}", n.origin);
+    }
+}

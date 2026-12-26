@@ -103,16 +103,15 @@ pub trait CellSource: Sync {
     /// another node).
     fn read_cells(&self, model: &Model, cube: &Cube, coords: crate::places::Places) -> Result<Vec<CellValue>>;
 
-    /// A cell at totals made for the query (see `rules::read_total`), or
-    /// `None` where the source cannot work it out here (the cube's cells
-    /// are another node's): the totals' members are then summed.
+    /// A cell at totals made for the query (see `rules::read_total`), from
+    /// the node that has the cube's cells.
     fn read_total(
         &self,
         model: &Model,
         cube: &Cube,
         coords: &[ElementId],
         totals: &crate::rules::Totals,
-    ) -> Result<Option<CellValue>>;
+    ) -> Result<CellValue>;
 
     /// [`Self::read_cells`] over borrowed addresses (a source that reads
     /// locally needs no copy of them).

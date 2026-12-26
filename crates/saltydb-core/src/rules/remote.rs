@@ -12,6 +12,8 @@ pub trait CellRouter: Sync {
     fn read_many(&self, model: &Model, cube: &Cube, coords: crate::places::Places) -> Result<Vec<CellValue>> {
         coords.rows().map(|c| self.read(model, cube, c)).collect()
     }
+    /// A cell at totals made for a query (see `read_total`).
+    fn read_total(&self, model: &Model, cube: &Cube, coords: &[ElementId], totals: &Totals) -> Result<CellValue>;
     /// Whether this node holds the current data of a cube (its changes are
     /// visible to the consolidation cache).
     fn local(&self, cube: &Cube) -> bool;
@@ -226,6 +228,22 @@ pub(super) fn routed_read(r: &dyn CellRouter, model: &Model, cube: &Cube, coords
         }
     });
     Ok(v)
+}
+
+/// Reads a cell at totals made for a query through the router. (One of
+/// another node is read when it is come to: while the cells to read ahead
+/// are noted it is none of them, and what is worked out then is not kept.)
+pub(super) fn routed_total(
+    r: &dyn CellRouter,
+    model: &Model,
+    cube: &Cube,
+    coords: &[ElementId],
+    totals: &Totals,
+) -> Result<CellValue> {
+    if !r.local(cube) && COLLECTING.with(|c| c.borrow().is_some()) {
+        return Ok(CellValue::Number(0.0));
+    }
+    r.read_total(model, cube, coords, totals)
 }
 
 /// How often the rules of one cube read cells of another that is led by

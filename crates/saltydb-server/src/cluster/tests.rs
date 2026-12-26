@@ -1900,6 +1900,14 @@ fn an_answer_holds_no_more_cells_than_were_asked_for() {
     let page = |limit: u64| Msg::CubeCells { db: "P".into(), cube: "C".into(), start: 0, limit };
     assert_eq!((read(4).most_cells(), read(0).most_cells()), (4, 0));
     assert_eq!((page(4).most_cells(), page(0).most_cells(), page(u64::MAX).most_cells()), (4, 1, usize::MAX));
+    let total = Msg::ReadTotal {
+        db: "P".into(),
+        cube: "C".into(),
+        coords: vec![0, 1],
+        totals: vec![Some(vec![0, 1]), None],
+        catalog: 0,
+    };
+    assert_eq!(total.most_cells(), 1);
     assert_eq!(Msg::Ok.most_cells(), usize::MAX);
     assert_eq!(
         Msg::LeafCells { db: "P".into(), cube: "C".into(), under: vec![0], catalog: 0 }.most_cells(),

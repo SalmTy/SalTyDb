@@ -15,7 +15,7 @@
 //!   shard: cell writes). A node that is not the leader answers `NotLeader`
 //!   with the leader it knows; callers follow the hint (and wait out
 //!   elections).
-//! * `ReadCells`, `ExecuteMdx`: served by the leader of the shard (MDX
+//! * `ReadCells`, `ReadTotal`, `ExecuteMdx`: served by the leader of the shard (MDX
 //!   pushdown: the cellset is materialized next to the cells).
 
 use std::collections::{BTreeSet, HashMap};
@@ -190,6 +190,18 @@ enum Msg {
         cube: String,
         coords: Places,
         sandbox: Option<(String, String, u64)>,
+        /// The catalog position of the node asking: the node answering
+        /// waits until its own catalog has reached it (0: not given).
+        catalog: u64,
+    },
+    /// A cell at totals made for a query: the members each total stands for
+    /// at its position (see `rules::read_total`). Answered `CellsAt`, the
+    /// one cell.
+    ReadTotal {
+        db: String,
+        cube: String,
+        coords: Vec<ElementId>,
+        totals: Vec<Option<Vec<ElementId>>>,
         /// The catalog position of the node asking: the node answering
         /// waits until its own catalog has reached it (0: not given).
         catalog: u64,
@@ -2002,6 +2014,31 @@ impl Remote for Cluster {
 
     fn read_cells(&self, database: &str, shard: u32, cube: &str, coords: Places) -> Result<Vec<CellValue>> {
         self.read_cells_from(database, shard, cube, coords, None)
+    }
+
+    fn read_total(
+        &self,
+        database: &str,
+        shard: u32,
+        cube: &str,
+        coords: &[ElementId],
+        totals: &saltydb_core::rules::Totals,
+    ) -> Result<CellValue> {
+        let catalog = self.catalog_seen(database);
+        let msg = || Msg::ReadTotal {
+            db: database.into(),
+            cube: cube.into(),
+            coords: coords.to_vec(),
+            totals: totals.iter().map(|t| t.as_ref().map(|t| t.to_vec())).collect(),
+            catalog,
+        };
+        self.route(database, Some(shard), true, &msg(), msg, |m| match m {
+            Msg::CellsAt { mut cells, positions } if cells.len() == 1 => {
+                self.saw_positions(database, &positions);
+                cells.pop()
+            }
+            _ => None,
+        })
     }
 
     fn read_cells_in_sandbox(

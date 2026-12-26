@@ -861,7 +861,18 @@ pub(super) fn eval_node(ctx: &Ctx<'_>, e: &CExpr) -> Result<RV> {
             }
             if !far.is_empty() {
                 far.resize(k.len(), None);
-                return Ok(cell_rv(read_total(ctx.model, target, &k, &far)?));
+                // (Another node's cube is read there, as its other cells
+                // are: this node's copy of it holds nothing.)
+                return Ok(cell_rv(routed(|r| match r {
+                    Some(r) => {
+                        if !r.local(target) {
+                            note_cross_read(ctx.cube, target);
+                        }
+                        routed_total(r, ctx.model, target, &k, &far)
+                    }
+                    None if reads_blind() => Err(unrouted(target)),
+                    None => read_total(ctx.model, target, &k, &far),
+                })?));
             }
             cell_rv(routed(|r| match r {
                 Some(r) => {
@@ -873,18 +884,22 @@ pub(super) fn eval_node(ctx: &Ctx<'_>, e: &CExpr) -> Result<RV> {
                 // (Work handed to this thread by one with a router that
                 // was not asked whether the cubes are here: this node's
                 // copy of the cube may not be the cube.)
-                None if reads_blind() => {
-                    debug_assert!(false, "DB() of {} on a thread without its work's router", target.name());
-                    Err(Error::invalid(format!(
-                        "internal: cube '{}' read by a rule on a thread that does not know which node holds it",
-                        target.name()
-                    )))
-                }
+                None if reads_blind() => Err(unrouted(target)),
                 None => snapshot_read(ctx.model, target, &k),
             })?)
         }
         CExpr::Call(f, args) => call(ctx, *f, args)?,
     })
+}
+
+/// What a rule's read of another cube on a thread without its work's
+/// router is answered with.
+fn unrouted(target: &Cube) -> Error {
+    debug_assert!(false, "DB() of {} on a thread without its work's router", target.name());
+    Error::invalid(format!(
+        "internal: cube '{}' read by a rule on a thread that does not know which node holds it",
+        target.name()
+    ))
 }
 
 /// Whether a reference's element is met with the cell's own total.

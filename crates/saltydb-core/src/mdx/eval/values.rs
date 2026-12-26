@@ -296,9 +296,9 @@ impl<'a> Evaluator<'a> {
         }
         let value = match self.source {
             Some(s) => s.read_total(self.model, cube, &ids, &totals)?,
-            None => Some(crate::rules::read_total(self.model, cube, &ids, &totals)?),
+            None => crate::rules::read_total(self.model, cube, &ids, &totals)?,
         };
-        Ok(value.map(V::from))
+        Ok(Some(V::from(value)))
     }
 
     /// The members of a set per cube position, for `aggregate_cell`: the
