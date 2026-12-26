@@ -613,6 +613,10 @@ pub fn expand(
         if matches!(cmd.code, Code::EqualLeaves | Code::RelativeProportional | Code::RepeatLeaves) {
             return Err(spread_failed());
         }
+        let kept = || crate::security::kept_when_cleared(model, cube.name()).is_some_and(|kept| kept(&coords));
+        if matches!(cmd.code, Code::Clear) && kept() {
+            return Ok(Expansion::default());
+        }
         if src.ruled(cube, &coords)? {
             return match cmd.code {
                 Code::Clear => Ok(Expansion::default()),
@@ -775,6 +779,11 @@ pub fn expand_grid(
             writes.extend(ctx.consolidated(c, spread)?);
         } else {
             writes.extend(ctx.leaf(c.clone(), t.unwrap_or(0.0))?);
+        }
+    }
+    if cmd.code == Code::Clear {
+        if let Some(kept) = crate::security::kept_when_cleared(model, cube.name()) {
+            writes.retain(|c: &CellWrite| !kept(&c.coords));
         }
     }
     Ok(Expansion { totals, ..Expansion::writes(writes) })
@@ -940,7 +949,11 @@ impl Ctx<'_> {
             list.iter().map(|(k, v)| CellWrite { coords: k.clone(), value: CellValue::Number(f(*v)) }).collect()
         };
         match spread {
-            Spread::Clear => Ok(write(&free, &|_| 0.0)),
+            // (Users are neither enabled nor let write by a clear.)
+            Spread::Clear => match crate::security::kept_when_cleared(self.model, self.cube.name()) {
+                Some(kept) => Ok(write(&free, &|_| 0.0).into_iter().filter(|c| !kept(&c.coords)).collect()),
+                None => Ok(write(&free, &|_| 0.0)),
+            },
             Spread::Repeat(n, m) => Ok(write(&free, &|v| match m {
                 1 => v + n,
                 -1 => v - n,

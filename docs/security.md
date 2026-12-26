@@ -560,6 +560,12 @@ names and default members) is described in [mdx.md](mdx.md#level-names-and-defau
   disabled user cannot log in (`401`), and one enabled again either way is in use from then
   (`MaxInactiveDays`);
 * `PasswordLastTimeUpdated` is set when a password is set (`yyyymmddhhmmss`, UTC);
+* a clear of the cube leaves these three as they are, and with them who is disabled: by a process
+  (`CubeClearData`, `ViewZeroOut` of all or some of it, `CubeSliceCopy` with `Clear`) or by the
+  spreading code `C` on a cell, a total or a range. `IsDisabled` and `PasswordLastTimeUpdated` show
+  what is kept with the user, and `ReadOnlyUser` is itself what keeps the user from writing. Written, a cell of them
+  changes as any does (`0` in `IsDisabled` enables the user). (On the reference server a view
+  cleared enables the users in it and lets them write.) The other properties are cleared;
 * the other properties are stored only (`PASSWORD` stays empty: passwords are kept as hashes
   elsewhere).
 

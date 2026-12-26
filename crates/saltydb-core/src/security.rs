@@ -344,6 +344,63 @@ pub fn enabled_by(model: &Model, cube: &str, cells: &[crate::ops::CellWrite]) ->
         .collect()
 }
 
+/// The properties of users that clearing `}ClientProperties` leaves as they
+/// are: what the server keeps with the user itself and shows here (whether
+/// they are disabled, when their password was set), and what it refuses
+/// them by this cell alone (`ReadOnlyUser`). Cleared, the first two were not
+/// as the user is, and the third let a read-only user write.
+const KEPT_WHEN_CLEARED: [&str; 3] = ["ReadOnlyUser", "PasswordLastTimeUpdated", "IsDisabled"];
+
+/// Whether a cell is one that a clear leaves as it is (see
+/// `KEPT_WHEN_CLEARED`): asked of many cells of one cube, so worked out
+/// once. `None`: every cell of the cube is cleared.
+pub fn kept_when_cleared(model: &Model, cube: &str) -> Option<impl Fn(&[ElementId]) -> bool> {
+    if !names_equal(cube, CLIENT_PROPERTIES) {
+        return None;
+    }
+    let kept: Vec<ElementId> =
+        KEPT_WHEN_CLEARED.iter().filter_map(|p| model.control_id(CLIENT_PROPERTIES, p)).collect();
+    Some(move |cell: &[ElementId]| cell.get(1).is_some_and(|p| kept.contains(p)))
+}
+
+/// The cells of `}ClientProperties` to write again after a clear of it
+/// (see `KEPT_WHEN_CLEARED`): of a disabled user `IsDisabled` whatever the
+/// cell said, so that no clear enables one, but where the transaction has
+/// written the cell (`written`), whose users follow as it commits. (One a
+/// rule gives is not written: it is as it was.)
+pub(crate) fn cells_kept(
+    model: &Model,
+    written: impl Fn(&[ElementId]) -> bool,
+) -> crate::Result<Vec<crate::ops::CellWrite>> {
+    let cube = model.cube(CLIENT_PROPERTIES)?;
+    let clients = model.dimension(CLIENTS)?;
+    let mut out = Vec::new();
+    for u in clients.default_hierarchy().into_iter().flat_map(|h| h.members()) {
+        let disabled = model.user(clients.element_name(u)).map(|user| !user.enabled);
+        for property in KEPT_WHEN_CLEARED {
+            let Some(p) = model.control_id(CLIENT_PROPERTIES, property) else { continue };
+            let coords = vec![u, p];
+            if model.rule_applies(cube, &coords)? {
+                continue;
+            }
+            let value = match (model.read_cell(cube, &coords)?, property) {
+                (CellValue::Number(n), "IsDisabled")
+                    if disabled.is_some_and(|d| d != (n != 0.0)) && !written(&coords) =>
+                {
+                    CellValue::Number(f64::from(n == 0.0))
+                }
+                (value, _) => value,
+            };
+            let empty = matches!(&value, CellValue::Number(n) if *n == 0.0)
+                || matches!(&value, CellValue::String(t) if t.is_empty());
+            if !empty {
+                out.push(crate::ops::CellWrite { coords, value });
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Refuses an operation that would take a built-in group out of the groups
 /// or the configured administrator out of the users as an element of
 /// `}Groups` or `}Clients` (deleted, taken out, left out of what replaces

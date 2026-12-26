@@ -38,6 +38,37 @@ pub(super) fn keep_unlocked(model: &Model, ops: &[Op]) -> Result<()> {
     Ok(())
 }
 
+/// The operations with the cells a clear of `}ClientProperties` leaves as
+/// they are written again after it (see `security::cells_kept`), read of
+/// `model` as the operations find it, after `before` in its transaction.
+/// (`Op::ClearCube` itself clears them
+/// all, as the logs written before have it.)
+pub(super) fn with_accounts_kept(model: &Model, before: &[Op], ops: Vec<Op>) -> Result<Vec<Op>> {
+    let written: rustc_hash::FxHashSet<&[ElementId]> = before
+        .iter()
+        .filter_map(|op| op.cell_writes())
+        .filter(|(cube, _)| names_equal(cube, crate::security::CLIENT_PROPERTIES))
+        .flat_map(|(_, cells)| cells.iter().map(|c| &c.coords[..]))
+        .collect();
+    let mut out = Vec::with_capacity(ops.len());
+    for op in ops {
+        let clears = clears_accounts(&op);
+        out.push(op);
+        if clears {
+            let cells = crate::security::cells_kept(model, |cell| written.contains(cell))?;
+            if !cells.is_empty() {
+                out.push(Op::WriteCells { cube: crate::security::CLIENT_PROPERTIES.into(), cells });
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Whether an operation clears `}ClientProperties`.
+pub(super) fn clears_accounts(op: &Op) -> bool {
+    matches!(op, Op::ClearCube { cube } if names_equal(cube, crate::security::CLIENT_PROPERTIES))
+}
+
 /// The operations with a `DeleteUser` after each that deletes the element
 /// of a user in `}Clients`: a user deleted as that element is gone as one
 /// deleted as a user is, with its tokens, sandboxes and locks. (It stayed

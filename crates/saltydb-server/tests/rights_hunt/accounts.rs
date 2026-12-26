@@ -422,3 +422,116 @@ fn a_process_without_security_access_makes_no_security_cube_and_no_users_attribu
         assert!(run(step, true), "{step}");
     }
 }
+
+// ----- clearing the users' properties -----
+
+/// `u1` disabled, `u2` read-only and with other properties, `u3` neither.
+fn with_properties() -> Server {
+    let s = started();
+    for user in ["u2", "u3"] {
+        s.user(user, &["G1"]);
+    }
+    s.admin("PATCH", "Users('u1')", json!({ "Enabled": false }));
+    s.put("}ClientProperties", &["u2", "ReadOnlyUser"], 1);
+    s.put("}ClientProperties", &["u2", "MaximumPorts"], 7);
+    s.put("}ClientProperties", &["u2", "STATUS"], "away");
+    s
+}
+
+fn property(s: &Server, user: &str, name: &str) -> Value {
+    s.cell_of(ADMIN, "}ClientProperties", &[("}Clients", user), ("}ClientProperties", name)])
+}
+
+/// The accounts are as they were.
+#[track_caller]
+fn kept(s: &Server, road: &str) {
+    for (user, on) in [("u1", false), ("u2", true), ("u3", true)] {
+        assert_eq!(enabled(s, user), on, "{road}: {user}");
+        assert_eq!(property(s, user, "IsDisabled") == 1, !on, "{road}: {user}");
+        assert_eq!(s.sign_in(user, "pw").status, if on { 200 } else { 401 }, "{road}: {user}");
+        assert_ne!(property(s, user, "PasswordLastTimeUpdated"), "", "{road}: {user}");
+    }
+    assert_eq!(property(s, "u2", "ReadOnlyUser"), 1, "{road}");
+    s.write("u2", "C", &["a", "w"], 1).refused(400, "179");
+    s.write("u3", "C", &["a", "w"], 1).ok();
+}
+
+#[test]
+fn a_clear_of_the_users_properties_enables_nobody() {
+    let some = "SubsetCreate('}ClientProperties', 'p'); SubsetElementInsert('}ClientProperties', 'p', 'IsDisabled', 1);
+        SubsetElementInsert('}ClientProperties', 'p', 'MaximumPorts', 2);
+        SubsetElementInsert('}ClientProperties', 'p', 'STATUS', 3);
+        SubsetElementInsert('}ClientProperties', 'p', 'ReadOnlyUser', 4);
+        ViewCreate('}ClientProperties', 'w'); ViewSubsetAssign('}ClientProperties', 'w', '}ClientProperties', 'p');
+        ViewZeroOut('}ClientProperties', 'w');";
+    let roads = [
+        ("the cube", "CubeClearData('}ClientProperties');"),
+        ("the cube, spelled otherwise", "CubeClearData('} client properties');"),
+        ("a view of all of it", "ViewCreate('}ClientProperties', 'v'); ViewZeroOut('}ClientProperties', 'v');"),
+        ("a view of some of it", some),
+    ];
+    for (road, code) in roads {
+        let s = with_properties();
+        s.run(code);
+        kept(&s, road);
+        assert_eq!(property(&s, "u2", "MaximumPorts"), Value::Null, "{road}");
+        assert_ne!(property(&s, "u2", "STATUS"), "away", "{road}");
+        // So it is in the log; and the cell written enables a user.
+        let s = s.restarted();
+        kept(&s, road);
+        s.put("}ClientProperties", &["u1", "IsDisabled"], 0);
+        assert_eq!(enabled(&s, "u1"), true);
+    }
+}
+
+#[test]
+fn a_clear_in_a_run_leaves_accounts_as_the_run_had_them() {
+    let s = with_properties();
+    s.run(
+        "CellPutN(1, '}ClientProperties', 'u3', 'IsDisabled'); CellPutN(0, '}ClientProperties', 'u1', 'IsDisabled');
+         CellPutN(0, '}ClientProperties', 'u2', 'ReadOnlyUser'); CubeClearData('}ClientProperties');",
+    );
+    assert_eq!([enabled(&s, "u1"), enabled(&s, "u2"), enabled(&s, "u3")], [json!(true), json!(true), json!(false)]);
+    assert_eq!(property(&s, "u3", "IsDisabled"), 1);
+    s.write("u2", "C", &["a", "w"], 1).ok();
+}
+
+#[test]
+fn a_spread_that_clears_enables_nobody() {
+    let s = with_properties();
+    // Everyone beneath one total.
+    let everyone = json!({ "Name": "Everyone", "Type": "Consolidated" });
+    s.admin("POST", &format!("{}/Elements", hier("}Clients")), everyone);
+    for u in ["u1", "u2", "u3"] {
+        let edge = json!({ "ParentName": "Everyone", "ComponentName": u, "Weight": 1 });
+        s.admin("POST", &format!("{}/Edges", hier("}Clients")), edge);
+    }
+    let clear = |at: &str, property: &str| {
+        s.write(ADMIN, "}ClientProperties", &[at, property], "C").ok();
+    };
+    for (at, property) in [("Everyone", "IsDisabled"), ("Everyone", "ReadOnlyUser"), ("u1", "IsDisabled")] {
+        clear(at, property);
+        kept(&s, at);
+    }
+    clear("Everyone", "MaximumPorts");
+    assert_eq!(property(&s, "u2", "MaximumPorts"), Value::Null);
+    // Along a row of cells.
+    s.put("}ClientProperties", &["u1", "MaximumPorts"], 4);
+    let of = |p: &str| format!("[}}ClientProperties].[}}ClientProperties].[{p}]");
+    let q = format!(
+        "SELECT {{{}, {}}} ON 0, {{[}}Clients].[}}Clients].[u1]}} ON 1 FROM [}}ClientProperties]",
+        of("MaximumPorts"),
+        of("IsDisabled")
+    );
+    let id = s.cellset(ADMIN, &q);
+    s.admin("PATCH", &format!("Cellsets('{id}')/Cells"), json!([{ "Ordinal": 0, "Value": "C>" }]));
+    kept(&s, "a range");
+    assert_eq!(property(&s, "u1", "MaximumPorts"), Value::Null);
+}
+
+#[test]
+fn a_slice_cleared_to_be_copied_into_enables_nobody() {
+    let s = with_properties();
+    s.run("CubeSliceCopy('}ClientProperties', '}ClientProperties', 'Clear', '}Clients', 'u3', 'u1');");
+    kept(&s, "a slice");
+}

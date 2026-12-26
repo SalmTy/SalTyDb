@@ -230,6 +230,8 @@ Behaviors worth knowing:
   sandbox, with no lock and `Engine.LogOldValues` off, empties the cube at once as
   `CubeClearData` does, and is logged as a cube clear: like `CubeClearData`, it shows no
   entry in `TransactionLogEntries` (any other `ViewZeroOut` shows one per cell it emptied).
+  Of `}ClientProperties` neither clears whether a user is disabled or read-only, nor when their
+  password was set (see [security](security.md#object-security)).
   `ViewDestroy` of a view that does not exist is not an error.
 * **ODBC** (see below).
 

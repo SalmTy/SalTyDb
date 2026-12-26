@@ -448,9 +448,18 @@ impl<'db> Run<'db, '_> {
         };
         if clear {
             let (there, at) = (target.clone_store(), region(true));
-            there.for_each_number_in(&at, |k, _| self.copy_put(&mut job, k.to_vec(), CellValue::Number(0.0)));
+            // (See `zero_out`.)
+            let kept = saltydb_core::security::kept_when_cleared(&model, target.name());
+            let cleared = |k: &[ElementId]| kept.as_ref().is_none_or(|kept| !kept(k));
+            there.for_each_number_in(&at, |k, _| {
+                if cleared(k) {
+                    self.copy_put(&mut job, k.to_vec(), CellValue::Number(0.0));
+                }
+            });
             there.for_each_text(|k, _| {
-                if k.iter().zip(&at).all(|(e, ids)| ids.as_ref().is_none_or(|ids| ids.binary_search(e).is_ok())) {
+                if cleared(k)
+                    && k.iter().zip(&at).all(|(e, ids)| ids.as_ref().is_none_or(|ids| ids.binary_search(e).is_ok()))
+                {
                     self.copy_put(&mut job, k.to_vec(), CellValue::String(String::new()));
                 }
             });

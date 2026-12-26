@@ -354,7 +354,13 @@ impl Transaction<'_> {
         }
         super::entering::keep_unlocked(&self.model, &ops)?;
         let cache_limit = self.db.config.engine.consolidation_cache_entries;
-        let ops = super::entering::with_users_deleted(&self.model, ops, cache_limit, self.now)?;
+        let mut ops = super::entering::with_users_deleted(&self.model, ops, cache_limit, self.now)?;
+        if ops.iter().any(super::entering::clears_accounts) {
+            // (Owned first: what is read is what is cleared.)
+            self.own_written(&ops)?;
+            self.materialize_all();
+            ops = super::entering::with_accounts_kept(&self.model(), &self.ops, ops)?;
+        }
         self.execute_entered(ops)
     }
 
