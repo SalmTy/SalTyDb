@@ -533,10 +533,13 @@ Writes to a locked cell fail with `400`, code 149.
 `Cubes('c')/tm1.Lock`, `Dimensions('d')/tm1.Lock` and `.../Elements('e')/tm1.Lock` lock an object
 for the caller until `tm1.Unlock`, as on the reference server. Locks apply to everyone,
 administrators and the lock holder included, and to process writes as well as REST writes:
-* a locked cube takes no cell writes (`400`, code 146; in a process, a minor error);
-* a locked element takes no writes to its cells in any cube (code 149);
-* a locked dimension takes no structure changes, sorting among them (code 67); its cubes' cells
-  stay writable;
+* a locked cube takes no cell writes and is not deleted (`400`, code 146; in a process, a minor
+  error); its rules and views can be changed;
+* a locked element takes no writes to its cells in any cube (code 149); it can be deleted;
+* a locked dimension takes no structure changes, sorting among them, and is not deleted (code 67);
+  its cubes' cells stay writable;
+* what a deletion takes with it counts too: a dimension's attributes, a cube's picklists and drill
+  rules. Unlock first, in the same change set if you like;
 * locked cells report `Updateable` 268435713.
 
 Locking needs `LOCK` (or `ADMIN`) on the object (`}CubeSecurity`, `}DimensionSecurity`,
@@ -544,7 +547,7 @@ Locking needs `LOCK` (or `ADMIN`) on the object (`}CubeSecurity`, `}DimensionSec
 An element is locked in its dimension's own hierarchy: a consolidation of another hierarchy is not
 locked (`400`). Only the holder or an
 administrator unlocks (others: code 63); unlocking an unlocked object answers code 248. Locks are
-logged, checkpointed and replicated with the catalog, and go away with their object and with
+logged, checkpointed and replicated with the catalog, and go away with a deleted element and with
 the user who holds them, on every node of a cluster (the reference server keeps a deleted user's
 locks, for a user made later under the name to unlock, given `LOCK` on the object). `RESERVE`
 grants what `WRITE` does. The holder of a cube or dimension lock shows in the `LOCK` cell of `}CubeProperties` /

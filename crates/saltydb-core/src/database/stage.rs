@@ -1816,18 +1816,15 @@ pub(super) fn check_dimension_lock(model: &Model, op: &Op) -> Result<()> {
         | Op::DeleteAttribute { dimension, .. } => dimension,
         _ => return Ok(()),
     };
-    refuse_locked(model, dim)
+    match model.lock_owner(&LockTarget::Dimension(dim.to_string())) {
+        Some(_) => Err(dimension_locked(dim)),
+        None => Ok(()),
+    }
 }
 
-/// Refuses a change of the structure of a dimension that is locked.
-pub(super) fn refuse_locked(model: &Model, dim: &str) -> Result<()> {
-    if model.lock_owner(&LockTarget::Dimension(dim.to_string())).is_some() {
-        return Err(Error::denied_as(
-            Denial::NoWrite,
-            format!("Dimension '{dim}' is locked: its structure cannot be changed."),
-        ));
-    }
-    Ok(())
+/// The refusal to change the structure of a dimension that is locked.
+pub(super) fn dimension_locked(dim: &str) -> Error {
+    Error::denied_as(Denial::NoWrite, format!("Dimension '{dim}' is locked: its structure cannot be changed."))
 }
 
 /// Cell writes to a locked cube (code 146) or to cells of a locked element

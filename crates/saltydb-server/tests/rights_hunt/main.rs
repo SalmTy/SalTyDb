@@ -6,6 +6,7 @@
 mod accounts;
 mod change;
 mod credentials;
+mod deleted;
 mod elsewhere;
 mod groups;
 mod hidden;

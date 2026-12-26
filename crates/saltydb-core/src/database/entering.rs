@@ -8,34 +8,78 @@ use super::*;
 use crate::security::CLIENTS;
 
 /// Refuses to sort, reorder or replace the structure of a dimension that is
-/// locked. (`check_dimension_lock` refuses the changes of single elements.
+/// locked, and to delete it, or a cube that is. (`check_dimension_lock`
+/// refuses the changes of single elements.
 /// These are not among them: they are in the logs of databases whose
-/// dimensions were locked.) A lock the operations take away before counts
-/// no more, and one they set themselves does not yet: what a commit sorts
-/// was changed before it.
+/// dimensions and cubes were locked.) What a deletion takes with it (the
+/// attributes of a dimension, the picklists and drill rules of a cube) is
+/// asked about as well. A lock the operations take away before counts
+/// no more, nor that of a user they delete, and one they set themselves does
+/// not yet: what a commit sorts was changed before it.
 pub(super) fn keep_unlocked(model: &Model, ops: &[Op]) -> Result<()> {
     if !model.has_locks() {
         return Ok(());
     }
-    let mut unlocked: Vec<&str> = Vec::new();
+    let mut locks = Locks { model, dimensions: Vec::new(), cubes: Vec::new(), holders: Vec::new() };
     for op in ops {
         match op {
-            Op::SetLock { target: LockTarget::Dimension(d), owner: None } | Op::DeleteDimension { name: d } => {
-                unlocked.push(d)
+            Op::SetLock { target: LockTarget::Dimension(d), owner: None } => locks.dimensions.push(d),
+            Op::SetLock { target: LockTarget::Cube(c), owner: None } => locks.cubes.push(c),
+            Op::DeleteUser { name } => locks.holders.push(name),
+            Op::DeleteDimension { name } => {
+                let attributes = format!("{ATTRIBUTES_PREFIX}{name}");
+                locks.dimension_open(name)?;
+                locks.dimension_open(&attributes)?;
+                locks.cube_open(&attributes)?;
+                locks.dimensions.push(name);
+            }
+            Op::DeleteCube { name } => {
+                locks.cube_open(name)?;
+                locks.cube_open(&crate::picklist::control_cube(name))?;
+                locks.cube_open(&crate::drill::rules_cube(name))?;
+                locks.cubes.push(name);
             }
             Op::ReplaceHierarchy { dimension, .. }
             | Op::SortDimension { dimension, .. }
             | Op::ReorderElements { dimension, .. }
             | Op::PlaceElements { dimension, .. }
-            | Op::SetHierarchyProperties { dimension, .. }
-                if !unlocked.iter().any(|d| names_equal(d, dimension)) =>
-            {
-                refuse_locked(model, dimension)?
-            }
+            | Op::SetHierarchyProperties { dimension, .. } => locks.dimension_open(dimension)?,
             _ => {}
         }
     }
     Ok(())
+}
+
+/// The locks of a model, but for those that earlier operations took away:
+/// of what they unlocked or deleted, and of the holders they deleted.
+struct Locks<'a> {
+    model: &'a Model,
+    dimensions: Vec<&'a str>,
+    cubes: Vec<&'a str>,
+    holders: Vec<&'a str>,
+}
+
+impl Locks<'_> {
+    fn holds(&self, target: LockTarget) -> bool {
+        self.model.lock_owner(&target).is_some_and(|by| !self.holders.iter().any(|u| names_equal(u, by)))
+    }
+
+    fn dimension_open(&self, name: &str) -> Result<()> {
+        if !self.dimensions.iter().any(|d| names_equal(d, name)) && self.holds(LockTarget::Dimension(name.into())) {
+            return Err(dimension_locked(name));
+        }
+        Ok(())
+    }
+
+    fn cube_open(&self, name: &str) -> Result<()> {
+        if !self.cubes.iter().any(|c| names_equal(c, name)) && self.holds(LockTarget::Cube(name.into())) {
+            return Err(Error::denied_as(
+                crate::Denial::CubeLocked,
+                "The cube, or one that is deleted with it, is locked: it cannot be deleted.",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// The operations with the cells a clear of `}ClientProperties` leaves as
