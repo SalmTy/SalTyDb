@@ -830,9 +830,10 @@ fn a_group_waiting_for_an_install_refuses_messages_and_stops_quietly() {
         cluster.stop_logs();
     }
     assert!(!held.load(Ordering::Acquire), "a group that refused what it held still refuses messages");
-    let name = group_name("P", Some(mine));
-    wait_for(|| serve::WATCHED.lock().iter().any(|(n, _)| *n == name));
-    assert!(serve::WATCHED.lock().iter().all(|(n, told)| *n != name || !told), "a group stopped at a stop was told");
+    let of = crate::raft::group_dir(&db, Some(mine));
+    wait_for(|| serve::WATCHED.lock().iter().any(|(dir, _)| *dir == of));
+    let told = |dir: &std::path::Path, told: &Option<String>| dir == of && told.is_some();
+    assert!(!serve::WATCHED.lock().iter().any(|(dir, t)| told(dir, t)), "a group stopped at a stop was told");
     // No group is started once it stops.
     let dir_of = crate::raft::group_dir(&db, Some(1 - mine));
     assert!(start_group(&cluster, &db, Some(1 - mine), None).is_err());

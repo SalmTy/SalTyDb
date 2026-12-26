@@ -6,18 +6,25 @@ use super::*;
 /// `Cluster::learn_leaving`).
 const LEAVING_ASK: Duration = Duration::from_secs(1);
 
-/// The groups as a change of the membership left them.
-#[derive(Default)]
-pub(super) struct Settled {
-    /// Every group with the entry of its log that made its members the ones
-    /// the membership gives it.
-    pub(super) groups: Vec<(String, Group, LogId)>,
-    /// Whether a catalog or a group had others.
-    pub(super) changed: bool,
+/// The last number a node can have: a transaction's id has room for no
+/// higher one.
+const LAST_NUMBER: NodeId = 65_535;
+
+/// Where `Cluster::add_node` stands before it goes on (see
+/// `Cluster::hold_adding`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(feature = "test-support"), allow(dead_code))]
+pub enum AddStep {
+    /// Before a number is reserved.
+    Reserve,
+    /// Before the node is told its number.
+    Push,
+    /// Before the cluster is recorded with the node.
+    Record,
 }
 
 /// A membership with a node more, which takes over its share of the shards.
-fn with_node(m: &ClusterMembership, node: MemberNode, config: &ClusterConfig) -> ClusterMembership {
+pub(super) fn with_node(m: &ClusterMembership, node: MemberNode, config: &ClusterConfig) -> ClusterMembership {
     let mut m = raised(m);
     let id = node.id;
     m.nodes.push(node);
@@ -48,7 +55,7 @@ fn with_node(m: &ClusterMembership, node: MemberNode, config: &ClusterConfig) ->
 }
 
 /// A membership without one of its nodes, whose shards get another replica.
-fn without_node(m: &ClusterMembership, id: NodeId) -> ClusterMembership {
+pub(super) fn without_node(m: &ClusterMembership, id: NodeId) -> ClusterMembership {
     let mut m = raised(m);
     m.nodes.retain(|n| n.id != id);
     for s in m.shards.iter_mut().filter(|s| s.contains(&id)) {
@@ -60,7 +67,7 @@ fn without_node(m: &ClusterMembership, id: NodeId) -> ClusterMembership {
 }
 
 /// A membership as the change after it begins: with a higher counter.
-fn raised(m: &ClusterMembership) -> ClusterMembership {
+pub(super) fn raised(m: &ClusterMembership) -> ClusterMembership {
     ClusterMembership { next: m.next + 1, ..m.clone() }
 }
 
@@ -133,7 +140,9 @@ impl Cluster {
     /// fills shards below the replica count. The node must be running at
     /// `address`, with empty data folders and a configuration naming this
     /// cluster's nodes, and is given its number first. Asked for
-    /// again after it failed halfway, the change is finished.
+    /// again after it failed halfway, the change is finished; asked for a
+    /// node that is one of the cluster's at another address, that is the
+    /// node's from then on.
     pub fn add_node(&self, name: &str, address: &str) -> Result<()> {
         // (As at the start: no node on another machine without TLS, unless
         // `Cluster.AllowUnencrypted` asked for it.)
@@ -145,37 +154,84 @@ impl Cluster {
         let _one = self.reshaping.lock();
         loop {
             let m = self.recorded()?;
-            if let Some(there) = m.nodes.iter().find(|n| n.name == name) {
-                if there.address == address && self.settle(&m)?.1.changed {
-                    return Ok(());
-                }
-                return Err(Error::invalid(format!("node '{name}' is in the cluster already")));
+            let done = match m.nodes.iter().find(|n| n.name == name) {
+                Some(there) => self.add_member(&m, there, address)?,
+                None => self.add_new(&m, name, address)?,
+            };
+            // (Else changed through another node since it was read: begun
+            // again on what it is.)
+            if done {
+                return Ok(());
             }
-            // (A change that failed halfway first: nothing else works at it,
-            // and the groups it did not reach count a node removed for good.)
-            let (m, settled) = self.settle(&m)?;
-            let id = m.next;
-            // (A node removed before had the number: see `forgotten`.)
-            if let Some(behind) = self.forgotten(id, &m, &settled) {
-                return Err(io_err(format!(
-                    "{behind} has yet to take the members the group has now, and may still count node {id}, a number that was a removed node's. Add the node once it has caught up"
-                )));
+        }
+    }
+
+    /// Adds a node that is none of the recorded membership's: `false` where
+    /// that was changed meanwhile.
+    ///
+    /// Its number is reserved before the node is told it: a number is told
+    /// to one node, once, as the catalog takes one change with a counter
+    /// only. (Told first, a node cut off from the others gave out a number
+    /// they had given to a node added, removed and emptied since: a member
+    /// that had missed the removal got that number's vote for the second
+    /// time, and led without what they had committed.)
+    fn add_new(&self, m: &ClusterMembership, name: &str, address: &str) -> Result<bool> {
+        let node = MemberNode { id: m.next, name: name.into(), address: address.into() };
+        if node.id > LAST_NUMBER {
+            return Err(Error::invalid(format!(
+                "no node is added: the cluster has given out its numbers, {LAST_NUMBER} in all"
+            )));
+        }
+        // (Asked first: no number is spent on a node that is not there, or
+        // has one for good, however often it is tried.)
+        if let Some(number) = self.number_at(&node)?.used {
+            return Err(Error::invalid(format!(
+                "what runs at {address} is number {number} of a cluster already: a folder has one number for good. Stop it, empty all its data folders, start it and add it again"
+            )));
+        }
+        self.stand_at(AddStep::Reserve);
+        let Some(reserved) = self.reserve(m)? else { return Ok(false) };
+        self.stand_at(AddStep::Push);
+        let joined = with_node(&reserved, node.clone(), &self.config);
+        self.give_number(&node, &joined)?;
+        self.stand_at(AddStep::Record);
+        if self.record(&joined)?.is_none() {
+            return Ok(false);
+        }
+        self.change_groups(&joined).map(|_| true)
+    }
+
+    /// Finishes the adding of a node that is one of the recorded membership's
+    /// already, and records its address where it has another: `false` as
+    /// `add_new` has it. Never gives it a number: what runs there without the
+    /// one it is known by has lost what it voted under that.
+    fn add_member(&self, m: &ClusterMembership, there: &MemberNode, address: &str) -> Result<bool> {
+        let at = MemberNode { address: address.into(), ..there.clone() };
+        let told = self.number_at(&at)?;
+        let lacks = |db: &Arc<Database>| told.without.iter().any(|w| w.eq_ignore_ascii_case(db.name()));
+        let known = Numbered { cluster: m.cluster, number: there.id };
+        if told.held != known || self.databases()?.iter().any(lacks) {
+            return Err(Error::invalid(format!(
+                "node '{}' is number {} of the cluster, and what runs at {address} does not hold it: remove the node (RemoveNode), empty all its data folders, start it and add it again (AddNode)",
+                there.name, there.id
+            )));
+        }
+        let mut m = m.clone();
+        if there.address != address {
+            m = raised(&m);
+            m.nodes.iter_mut().filter(|n| n.id == at.id).for_each(|n| n.address.clone_from(&at.address));
+            if self.record(&m)?.is_none() {
+                return Ok(false);
             }
-            let node = MemberNode { id, name: name.into(), address: address.into() };
-            let joined = with_node(&m, node.clone(), &self.config);
-            self.give_number(&node, &joined)?;
-            #[cfg(feature = "test-support")]
-            while self.adding_held.load(Ordering::Acquire) && !self.stop.load(Ordering::Acquire) {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            match self.record(&joined) {
-                Ok(_) => return self.change_groups(&joined).map(drop),
-                // (Changed through another node since it was read: the
-                // catalog refuses the change made to what it was. Begun
-                // again on what it is.)
-                Err(e) if self.recorded()? == m => return Err(e),
-                Err(_) => {}
-            }
+        }
+        self.settle(&m).map(|_| true)
+    }
+
+    /// What the node at an address says of its number.
+    fn number_at(&self, node: &MemberNode) -> Result<NumberTold> {
+        match self.ask_unnumbered(node, &Msg::Number)? {
+            Msg::NumberIs(told) => Ok(told),
+            other => Err(io_err(format!("unexpected reply {}", other.kind()))),
         }
     }
 
@@ -197,96 +253,33 @@ impl Cluster {
         loop {
             let m = self.recorded()?;
             let Some(id) = m.id_of(name) else {
-                let known = self.leaving().into_iter().find(|n| n.name == name).map(|n| n.id);
-                let Some(id) = known.or_else(|| self.learn_leaving(name)) else {
-                    return Err(Error::not_found("Node", name));
+                let known = self.leaving().iter().any(|n| n.name == name) || self.learn_leaving(name).is_some();
+                return match self.settle(&m)? && known {
+                    true => Ok(()),
+                    false => Err(Error::not_found("Node", name)),
                 };
-                let (m, settled) = self.settle(&m)?;
-                self.left(id, name, &m, &settled);
-                return Ok(());
             };
             if m.nodes.len() < 2 {
                 return Err(Error::invalid("the last node cannot leave"));
             }
             let left = without_node(&m, id);
-            match self.record(&left) {
-                Ok(_) => {
-                    let settled = self.change_groups(&left)?;
-                    self.left(id, name, &left, &settled);
-                    return Ok(());
-                }
-                // (As in `add_node`.)
-                Err(e) if self.recorded()? == m => return Err(e),
-                Err(_) => {}
+            // (Not taken: as in `add_node`.)
+            if self.record(&left)?.is_some() {
+                return self.change_groups(&left).map(drop);
             }
         }
     }
 
-    /// A node removed: every group is changed. Waits for the members to have
-    /// heard so.
-    fn left(&self, id: NodeId, name: &str, m: &ClusterMembership, settled: &Settled) {
-        match self.forgotten(id, m, settled) {
-            Some(behind) => tracing::warn!(node = %name, "{behind} has yet to hear that the node was removed"),
-            None => self.gone_for_good(id),
+    /// `add_node` comes to a step of its (tests: see `hold_adding`).
+    #[cfg(feature = "test-support")]
+    fn stand_at(&self, step: AddStep) {
+        while *self.adding_held.lock() == Some(step) && !self.stop.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 
-    /// Waits until every member of a group that can be reached has applied
-    /// the members its group was brought to (`settled`), which do not have
-    /// node `id`; the first that has not when the time is over. A node added
-    /// gets the number of one removed before, and starts with empty logs: a
-    /// member that was behind when that one was removed asks it for its vote
-    /// as one of the members it knows, and has a majority of them with its
-    /// own. (It led the group against the members that had gone on: entries
-    /// they had committed were gone, and their groups stopped on finding
-    /// them gone.) A member that has not applied the members it has (it
-    /// installs a snapshot, say, of before the removal) has not heard of it
-    /// either, nor one that names members of before the removed node was
-    /// added, which do not have it: it has yet to hear of both.
-    ///
-    /// Each node is asked on a thread of its own: one that accepts
-    /// connections and does not answer costs its own time only, once.
-    pub(super) fn forgotten(&self, id: NodeId, m: &ClusterMembership, settled: &Settled) -> Option<String> {
-        let deadline = Instant::now() + WRITE_TIMEOUT;
-        let on = |n: NodeId, group: Group| match group {
-            None => m.node(n).is_some(),
-            Some(s) => m.shards.get(s as usize).is_some_and(|on| on.contains(&n)),
-        };
-        let behind = |n: NodeId| {
-            // (One that cannot be reached is not waited for: since when.)
-            let mut out_of_reach: Option<Instant> = None;
-            for (db, group, at) in settled.groups.iter().filter(|(_, group, _)| on(n, *group)) {
-                loop {
-                    let asked = Instant::now();
-                    match self.members_told(n, db, *group) {
-                        Ok(Some((told, voters))) if told >= *at && !voters.contains(&id) => {
-                            out_of_reach = None;
-                            break;
-                        }
-                        // (Nothing reached it. One that was asked and gave no
-                        // answer in time is up, and busy.)
-                        Err(Error::Cluster { sent: false, .. }) => {
-                            if out_of_reach.get_or_insert(asked).elapsed() >= CATALOG_ASK {
-                                return None;
-                            }
-                        }
-                        _ => out_of_reach = None,
-                    }
-                    if Instant::now() >= deadline || self.stop.load(Ordering::Acquire) {
-                        let node = self.node_name(n).unwrap_or_else(|| n.to_string());
-                        return Some(format!("the member of {} on node {node}", group_name(db, *group)));
-                    }
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-            }
-            None
-        };
-        std::thread::scope(|s| {
-            let asking: Vec<_> = m.nodes.iter().map(|n| s.spawn(|| behind(n.id))).collect();
-            let told: Vec<Option<String>> = asking.into_iter().filter_map(|a| a.join().ok()).collect();
-            told.into_iter().flatten().next()
-        })
-    }
+    #[cfg(not(feature = "test-support"))]
+    fn stand_at(&self, _: AddStep) {}
 
     /// The members of a group as the member on node `n` last applied them
     /// (see `Msg::GroupMembers`).
@@ -303,44 +296,89 @@ impl Cluster {
 
     /// The membership the catalogs have, once this node's have caught up
     /// with their leaders (see `newest`: a change may not have reached all
-    /// of them).
-    fn recorded(&self) -> Result<ClusterMembership> {
+    /// of them): what the next change is made to. Not on a node that has yet
+    /// to get the model, nor on one the catalog does not have: what it was
+    /// told as it took its number may never have been recorded. (Two nodes
+    /// were given one number, one of them by a node that was not added in
+    /// the end.)
+    pub(super) fn recorded(&self) -> Result<ClusterMembership> {
         if self.stop.load(Ordering::Acquire) {
             return Err(io_err("the node stops"));
         }
         let databases = self.databases()?;
         for db in &databases {
+            if let Some(why) = self.closed(db) {
+                return Err(io_err(format!("the cluster's nodes are not changed through this node: {why}")));
+            }
             self.catch_up_catalog(db);
         }
-        Ok(newest(databases).unwrap_or_else(|| self.membership()))
+        let (m, me) = (newest(databases).unwrap_or_else(|| self.membership()), &self.config.node_id);
+        if m.node(self.me()).is_none_or(|n| n.name != *me) {
+            return Err(io_err(format!(
+                "the cluster's nodes are not changed through node {me}, which is none of them any more: send the request to another node"
+            )));
+        }
+        Ok(m)
     }
 
-    /// The databases the cluster is founded in. (One that is not yet has no
+    /// The databases the cluster is founded in, by name: two nodes that
+    /// change the cluster's nodes at once go through them in one order. (One
+    /// that is not founded yet has no
     /// leader, and no node could be removed for it, though it may be the one
     /// that keeps it from being founded.)
-    fn databases(&self) -> Result<Vec<Arc<Database>>> {
+    pub(super) fn databases(&self) -> Result<Vec<Arc<Database>>> {
         let registry = self.serving().ok_or_else(|| io_err("not serving"))?;
-        let databases: Vec<_> = registry.databases().filter(|db| self.has_place(db.name())).cloned().collect();
+        let mut databases: Vec<_> = registry.databases().filter(|db| self.has_place(db.name())).cloned().collect();
+        databases.sort_by_key(|db| db.name().to_ascii_lowercase());
         match databases.is_empty() {
             true => Err(io_err(self.waiting())),
             false => Ok(databases),
         }
     }
 
+    /// Reserves the number `m.next` for this node to give: the membership is
+    /// recorded with a higher counter in every database (`None`: another
+    /// change came first). In every one, whatever it has: another node that
+    /// has one of them only reserves in that one. And proposed in every one,
+    /// though it has this very membership already, which is then another
+    /// node's reservation.
+    pub(super) fn reserve(&self, m: &ClusterMembership) -> Result<Option<ClusterMembership>> {
+        let reserved = raised(m);
+        for db in self.databases()? {
+            if !self.propose_nodes(&db, &reserved)? {
+                return Ok(None);
+            }
+        }
+        Ok(Some(reserved))
+    }
+
     /// Records a membership in the catalog of every database that has
-    /// another: whether one had. Every node learns it so (the leader of a
-    /// group needs a new node's address to add it). A catalog refuses one
-    /// whose counter is not above that of the one it has (see
-    /// `ClusterMembership::may_follow`).
-    fn record(&self, m: &ClusterMembership) -> Result<bool> {
+    /// another: whether one had (`None`: another change came first). Every
+    /// node learns it so (the leader of a group needs a new node's address to
+    /// add it).
+    fn record(&self, m: &ClusterMembership) -> Result<Option<bool>> {
         let mut changed = false;
         for db in self.databases()? {
             if db.model().cluster.as_ref() != Some(m) {
-                db.execute(vec![Op::SetClusterMembership { membership: m.clone() }])?;
+                if !self.propose_nodes(&db, m)? {
+                    return Ok(None);
+                }
                 changed = true;
             }
         }
-        Ok(changed)
+        Ok(Some(changed))
+    }
+
+    /// Records a membership in one database's catalog: whether that took it.
+    /// It refuses one whose counter is not above that of the one it has (see
+    /// `ClusterMembership::may_follow`).
+    pub(super) fn propose_nodes(&self, db: &Database, m: &ClusterMembership) -> Result<bool> {
+        match db.execute(vec![Op::SetClusterMembership { membership: m.clone() }]) {
+            Ok(_) => Ok(true),
+            Err(e) if is_transport(&e) => Err(e),
+            Err(_) if self.recorded()?.next >= m.next => Ok(false),
+            Err(e) => Err(io_err(e)),
+        }
     }
 
     /// Brings the catalogs a change did not reach to the recorded membership
@@ -355,17 +393,18 @@ impl Cluster {
             return Ok((m.clone(), false));
         }
         let m = if there.iter().any(|t| t != m && t.next >= m.next) { raised(m) } else { m.clone() };
-        let changed = self.record(&m)?;
+        let changed = self.record(&m)?.ok_or_else(|| {
+            io_err("the cluster's nodes were changed through another node meanwhile: send the request again")
+        })?;
         Ok((m, changed))
     }
 
-    /// Finishes a change to the membership `m` that was left halfway, if
-    /// there is one: every catalog has it and every group its members.
-    pub(super) fn settle(&self, m: &ClusterMembership) -> Result<(ClusterMembership, Settled)> {
+    /// Finishes a change to the membership `m` that was left halfway:
+    /// every catalog has it and every group its members. Whether there was
+    /// one.
+    fn settle(&self, m: &ClusterMembership) -> Result<bool> {
         let (m, recorded) = self.level(m)?;
-        let mut settled = self.change_groups(&m)?;
-        settled.changed |= recorded;
-        Ok((m, settled))
+        Ok(self.change_groups(&m)? || recorded)
     }
 
     /// Brings every consensus group to the members a recorded membership
@@ -376,28 +415,23 @@ impl Cluster {
     /// lead a shard's group still, and are told by the catalog what that
     /// group's members are to be. (Changed once, last where a node left: a
     /// node whose adding had failed halfway had no catalog, refused its
-    /// shards, and no other node could be removed.)
-    fn change_groups(&self, m: &ClusterMembership) -> Result<Settled> {
-        let mut settled = Settled::default();
+    /// shards, and no other node could be removed.) Whether any had others.
+    fn change_groups(&self, m: &ClusterMembership) -> Result<bool> {
+        let mut changed = false;
         for db in self.databases()? {
-            let (_, joined) = self.change_group(db.name(), None, m.nodes.clone(), true)?;
-            settled.changed |= joined;
+            changed |= self.change_group(db.name(), None, m.nodes.clone(), true)?;
             for (s, on) in m.shards.iter().enumerate() {
                 let on = on.iter().filter_map(|id| m.node(*id).cloned()).collect();
-                let (at, changed) = self.change_group(db.name(), Some(s as u32), on, false)?;
-                settled.changed |= changed;
-                settled.groups.push((db.name().to_string(), Some(s as u32), at));
+                changed |= self.change_group(db.name(), Some(s as u32), on, false)?;
             }
             let leaving: Vec<NodeId> = self.raft(db.name(), None).map_or(Vec::new(), |raft| {
                 let now = raft.metrics().borrow_watched().membership_config.clone();
                 now.membership().voter_ids().filter(|v| m.node(*v).is_none()).collect()
             });
             leaving.iter().for_each(|n| self.told_to_leave(&db, *n));
-            let (at, changed) = self.change_group(db.name(), None, m.nodes.clone(), false)?;
-            settled.changed |= changed;
-            settled.groups.push((db.name().to_string(), None, at));
+            changed |= self.change_group(db.name(), None, m.nodes.clone(), false)?;
         }
-        Ok(settled)
+        Ok(changed)
     }
 
     /// Waits, before a node is left out of the catalog's group, for its
@@ -561,20 +595,19 @@ impl Cluster {
         }
     }
 
-    /// Changes a group's members at its leader: the entry of the group's log
-    /// that made them so, and whether they were others before. `joining`:
-    /// the voters it has that are to leave stay for now.
-    fn change_group(
+    /// Changes a group's members at its leader: whether they were others
+    /// before. `joining`: the voters it has that are to leave stay for now.
+    pub(super) fn change_group(
         &self,
         database: &str,
         group: Group,
         members: Vec<MemberNode>,
         joining: bool,
-    ) -> Result<(LogId, bool)> {
+    ) -> Result<bool> {
         let catalog = self.catalog_seen(database);
         let msg = || Msg::ChangeGroup { db: database.into(), group, members: members.clone(), joining, catalog };
         self.route(database, group, true, &msg(), msg, |m| match m {
-            Msg::Members { at, changed } => Some((at, changed)),
+            Msg::Members { changed } => Some(changed),
             _ => None,
         })
     }
@@ -614,33 +647,34 @@ impl Cluster {
         if joining {
             wanted.extend(raft.metrics().borrow_watched().membership_config.membership().voter_ids());
         }
-        // (The members it has, and the entry that made them so: not joint
+        // (The members it has, whether they are those wanted, and whether it
+        // has applied them: not joint
         // ones on the way, whose voters may be the same, nor with a learner
         // left by a node added that did not catch up, and removed since.)
         let has = || {
             let m = raft.metrics();
             let m = m.borrow_watched();
-            let (config, members) = (&m.membership_config, m.membership_config.membership());
+            let members = m.membership_config.membership();
             let current: BTreeSet<NodeId> = members.voter_ids().collect();
             let same = current == wanted
                 && members.get_joint_config().len() == 1
                 && members.nodes().all(|(id, _)| wanted.contains(id));
-            (current, same, (*config.log_id()).filter(|_| members_applied(&m)))
+            (current, same, members_applied(&m))
         };
         // (Made a moment ago, they may have yet to be seen as applied.)
         let until = Instant::now() + CATALOG_ASK;
         let (current, made) = loop {
             match has() {
-                (_, true, None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(5)),
-                (current, same, at) => break (current, at.filter(|_| same)),
+                (_, true, false) if Instant::now() < until => std::thread::sleep(Duration::from_millis(5)),
+                (current, same, applied) => break (current, same && applied),
             }
         };
-        if let Some(at) = made {
+        if made {
             // (Of a leader that a majority acknowledges: one deposed without
             // knowing it may have the same members from before others that
             // came and went.)
             return Ok(match self.leads_now(&raft, database, group) {
-                true => Msg::Members { at, changed: false },
+                true => Msg::Members { changed: false },
                 false => Msg::NotLeader { leader: None },
             });
         }
@@ -693,7 +727,7 @@ impl Cluster {
             let changed =
                 self.run(async move { tokio::time::timeout(WRITE_TIMEOUT, r.change_membership(change, false)).await })?;
             return match changed {
-                Ok(Ok(made)) => Ok(Msg::Members { at: made.log_id, changed: true }),
+                Ok(Ok(_)) => Ok(Msg::Members { changed: true }),
                 Ok(Err(RaftError::APIError(ClientWriteError::ForwardToLeader(f)))) => {
                     Ok(Msg::NotLeader { leader: f.leader_id })
                 }

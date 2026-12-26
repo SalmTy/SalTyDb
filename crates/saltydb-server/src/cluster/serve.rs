@@ -221,7 +221,7 @@ pub(super) fn start_group(
         first => first,
     };
     #[cfg(test)]
-    STARTED.lock().push(dir);
+    STARTED.lock().push(dir.clone());
     let sized = (cfg.snapshot_every_entries == 0).then(|| (log.clone(), cfg.snapshot_after_log_bytes()));
     let sm = StateMachine { db: Arc::downgrade(db), group, log: log.clone(), working };
     let log_of_group = log.clone();
@@ -279,12 +279,12 @@ pub(super) fn start_group(
                 // are refused, and the group ends with a storage error.)
                 Err(_) if stopping.upgrade().is_none_or(|c| c.stop.load(Ordering::Acquire)) => {
                     #[cfg(test)]
-                    WATCHED.lock().push((name, false));
+                    WATCHED.lock().push((dir, None));
                     return;
                 }
                 Err(e) => {
                     #[cfg(test)]
-                    WATCHED.lock().push((name.clone(), true));
+                    WATCHED.lock().push((dir, Some(format!("{name}: {e}"))));
                     tracing::error!(group = %name, error = %e, "a consensus group stopped on this node: it serves and votes no more until the server restarts");
                     return;
                 }
@@ -301,10 +301,10 @@ pub(super) fn start_group(
 #[cfg(test)]
 pub(super) static STARTED: Mutex<Vec<std::path::PathBuf>> = Mutex::new(Vec::new());
 
-/// The groups that stopped with an error, and whether that was told
-/// (tests).
+/// The directories of the groups that stopped with an error, and what was
+/// told of it, if it was (tests).
 #[cfg(test)]
-pub(super) static WATCHED: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
+pub(super) static WATCHED: Mutex<Vec<(std::path::PathBuf, Option<String>)>> = Mutex::new(Vec::new());
 
 #[cfg(test)]
 pub(super) fn started_at(dir: &std::path::Path) -> usize {

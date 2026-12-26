@@ -24,8 +24,7 @@ use super::*;
 ///   position a cell before).
 /// * 4: the members of a group with the entry that made them so (its
 ///   voters alone before), a group's change of members with the asking
-///   node's catalog position, answered with that entry, the nodes on
-///   their way out, a node asked for its number and given one, and in the
+///   node's catalog position, the nodes on their way out, a node asked for its number and given one, and in the
 ///   handshake the number of which cluster the connection is for.
 pub(super) const WIRE_VERSION: u32 = 4;
 

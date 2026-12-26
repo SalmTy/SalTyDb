@@ -145,10 +145,10 @@ impl Cluster {
         let mut m = if used { self.membership() } else { self.listed(0) };
         let mut above = self.held().cluster;
         for told in self.each_other(&m, |_| Msg::Number)? {
-            let Msg::NumberIs { held, .. } = told else {
+            let Msg::NumberIs(told) = told else {
                 return Err(io_err(format!("unexpected reply {}", told.kind())));
             };
-            above = above.max(held.cluster);
+            above = above.max(told.held.cluster);
         }
         if !used {
             m.cluster = new_cluster(above);
@@ -223,12 +223,12 @@ impl Cluster {
 
     /// What this node answers `Msg::Number`.
     pub(super) fn number_is(&self) -> Msg {
-        let without = self.serving().map_or(Vec::new(), |registry| {
-            let places = self.places.lock();
-            let names = registry.databases().map(|db| db.name().to_string());
-            names.filter(|name| !places.contains_key(name)).collect()
-        });
-        Msg::NumberIs { held: self.held(), next: self.membership.read().next, without }
+        let registry = self.serving();
+        let names = registry.iter().flat_map(|r| r.databases()).map(|db| db.name().to_string());
+        let places = self.places.lock();
+        let used = places.values().find(|p| p.used()).map(|p| p.number);
+        let without = names.filter(|name| !places.contains_key(name)).collect();
+        Msg::NumberIs(NumberTold { held: self.held(), used, without })
     }
 
     /// Takes the number another node gives this one in these databases (see

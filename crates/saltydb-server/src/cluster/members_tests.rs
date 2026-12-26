@@ -1,6 +1,5 @@
 //! Nodes added and removed: what is asked of the other nodes, and what is answered to them.
 
-use super::members::Settled;
 use super::tests::*;
 use super::*;
 
@@ -15,98 +14,6 @@ fn with_b_at(cluster: &Cluster, address: &str) -> ClusterMembership {
     m.nodes.iter_mut().find(|n| n.name == "b").unwrap().address = address.into();
     cluster.apply_membership(&m);
     m
-}
-
-/// The groups of the shards node b holds, changed last by entry `index`.
-fn settled_on_b(cluster: &Cluster, index: u64) -> Settled {
-    let at = LogId { leader_id: crate::raft::leader(1, 2), index };
-    let on_b = cluster.membership().shards_of(2);
-    Settled { groups: on_b.into_iter().map(|s| ("P".to_string(), Some(s), at)).collect(), changed: false }
-}
-
-/// A node is added only once every member of a group has applied the
-/// members the group has now, without the node removed before, whose number
-/// the new one gets: a member that was behind made it vote for it, with its
-/// empty log, and led the group without what the others had committed. A
-/// member has not, that counts the node removed; that has members it has not
-/// applied yet (a snapshot of before the removal being installed: passed
-/// over after 15 seconds); that names members of before the node was added,
-/// which do not have it either (taken for one that knew of the removal);
-/// or that is asked and gives no answer in time (taken for one that is
-/// down). One that cannot be reached is not waited for.
-#[test]
-fn a_node_is_added_once_the_one_removed_before_it_is_forgotten() {
-    let dir = tempfile::tempdir().unwrap();
-    let (registry, cluster) = registry(dir.path(), 2, &["a", "b"], WIRE_SECRET);
-    let mine = cluster.config().local_shards()[0];
-    start_group(&cluster, registry.get("P").unwrap(), Some(mine), None).unwrap();
-    let says = Arc::new(Mutex::new("heard"));
-    let told = says.clone();
-    let answering = node_b_answering(move |asked| {
-        let says = *told.lock();
-        match (asked, says) {
-            (Msg::GroupMembers { .. }, "counts it") => members_at(9, &[1, 2, 3]),
-            (Msg::GroupMembers { .. }, "has not applied") => Msg::MembersAt(None),
-            (Msg::GroupMembers { .. }, "of before") => members_at(3, &[1, 2]),
-            (Msg::GroupMembers { .. }, "is busy") => {
-                std::thread::sleep(Duration::from_millis(3000));
-                members_at(9, &[1, 2, 3])
-            }
-            (Msg::GroupMembers { .. }, _) => members_at(9, &[1, 2]),
-            (Msg::ChangeGroup { .. }, _) => {
-                let at = LogId { leader_id: crate::raft::leader(1, 2), index: 9 };
-                Msg::Members { at, changed: false }
-            }
-            _ => Msg::Ok,
-        }
-    });
-    let m = with_b_at(&cluster, &answering.peers.read().get(&2).unwrap().address.clone());
-    let settled = settled_on_b(&cluster, 9);
-    assert_eq!(settled.groups.len(), 1);
-    assert_eq!(cluster.forgotten(3, &m, &settled), None);
-    for behind in ["counts it", "has not applied", "of before", "is busy"] {
-        *says.lock() = behind;
-        std::thread::scope(|s| {
-            let waiting = s.spawn(|| cluster.forgotten(3, &m, &settled));
-            std::thread::sleep(Duration::from_millis(if behind == "is busy" { 5500 } else { 700 }));
-            assert!(!waiting.is_finished(), "not waited for: a member that {behind}");
-            *says.lock() = "heard";
-            assert_eq!(waiting.join().unwrap(), None, "{behind}");
-        });
-    }
-    // One that does not come to know: said, and the node is not added.
-    *says.lock() = "has not applied";
-    let behind = cluster.forgotten(3, &m, &settled).expect("passed over");
-    assert!(behind.contains("on node b"), "{behind}");
-    let e = cluster.add_node("d", "127.0.0.1:3").unwrap_err().to_string();
-    assert!(e.contains("may still count node 3"), "{e}");
-    assert_eq!(cluster.membership().nodes.len(), 2);
-    // One that is down is passed over.
-    let m = with_b_at(&cluster, "127.0.0.1:1");
-    let began = Instant::now();
-    assert_eq!(cluster.forgotten(3, &m, &settled), None);
-    assert!(began.elapsed() < Duration::from_secs(8), "waited {:?}", began.elapsed());
-    drop(registry);
-}
-
-/// A node that accepts connections and does not answer (its machine
-/// suspended) costs a change of the cluster's nodes one wait, however many
-/// groups it is a member of. (Each was a wait of three seconds for the
-/// handshake: a minute and a half with 32 groups, where 15 seconds are the
-/// most said.)
-#[test]
-fn a_frozen_node_is_waited_for_once_and_not_for_each_of_its_groups() {
-    let dir = tempfile::tempdir().unwrap();
-    let (registry, cluster) = registry(dir.path(), 16, &["a", "b"], WIRE_SECRET);
-    // (Connections are taken by the system and never by a program.)
-    let frozen = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let m = with_b_at(&cluster, &frozen.local_addr().unwrap().to_string());
-    let settled = settled_on_b(&cluster, 9);
-    assert_eq!(settled.groups.len(), 8);
-    let began = Instant::now();
-    assert_eq!(cluster.forgotten(3, &m, &settled), None);
-    assert!(began.elapsed() < Duration::from_secs(10), "waited {:?}", began.elapsed());
-    drop(registry);
 }
 
 /// Connects to `reached` as node `name`, which knows the secret: whether it
@@ -207,16 +114,15 @@ fn a_databases_shards_are_the_memberships() {
 /// no others: a change asked for by a node whose membership was replaced
 /// meanwhile would put the members of before back (a node removed since,
 /// and stopped, was a voter of the group again). Asked for the members the
-/// group has, it answers with the entry that made them so.
+/// group has, it says that nothing was changed.
 #[test]
 fn a_groups_members_are_changed_to_what_the_catalog_has_only() {
     let dir = tempfile::tempdir().unwrap();
     let (registry, cluster, db) = one_node_with_a_cube(dir.path());
     let m = cluster.membership();
     let raft = cluster.raft("P", Some(0)).unwrap();
-    let at = raft.metrics().borrow_watched().membership_config.log_id().unwrap();
     let same = cluster.change_group_local("P", Some(0), &m.nodes, false, db.last_lsn()).unwrap();
-    assert!(matches!(same, Msg::Members { at: told, changed: false } if told == at), "{same:?}");
+    assert!(matches!(same, Msg::Members { changed: false }), "{same:?}");
     let mut before = m.nodes.clone();
     before.push(MemberNode { id: 2, name: "gone".into(), address: "127.0.0.1:2".into() });
     let e = cluster.change_group_local("P", Some(0), &before, false, db.last_lsn()).unwrap_err().to_string();
@@ -229,10 +135,10 @@ fn a_groups_members_are_changed_to_what_the_catalog_has_only() {
     cluster.run(async move { r.add_learner(9, BasicNode::default(), false).await }).unwrap().unwrap();
     assert_eq!(nodes(), 2);
     let made = cluster.change_group_local("P", Some(0), &m.nodes, false, db.last_lsn()).unwrap();
-    let Msg::Members { at: later, changed: true } = made else { panic!("{made:?}") };
-    assert!(later > at && nodes() == 1);
+    assert!(matches!(made, Msg::Members { changed: true }), "{made:?}");
+    wait_for(|| nodes() == 1);
     let same = cluster.change_group_local("P", Some(0), &m.nodes, false, db.last_lsn()).unwrap();
-    assert!(matches!(same, Msg::Members { at: told, changed: false } if told == later), "{same:?}");
+    assert!(matches!(same, Msg::Members { changed: false }), "{same:?}");
     drop(registry);
 }
 

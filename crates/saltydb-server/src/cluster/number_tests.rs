@@ -60,8 +60,19 @@ pub(super) fn started(cfg: &Config) -> Arc<Registry> {
 }
 
 /// Stops a server, and waits until nothing of it is left that writes to its
-/// folders (tasks of the consensus runtime end after it has stopped).
+/// folders (tasks of the consensus runtime end after it has stopped). No
+/// group of it may have stopped by itself while it ran.
 pub(super) fn stopped(registry: Arc<Registry>) {
+    for db in registry.databases() {
+        let folder = &db.config().storage.data_directory;
+        let told: Vec<String> = serve::WATCHED
+            .lock()
+            .iter()
+            .filter(|(dir, _)| dir.starts_with(folder))
+            .filter_map(|w| w.1.clone())
+            .collect();
+        assert!(told.is_empty(), "{told:?}");
+    }
     registry.shutdown();
     let databases: Vec<_> = registry.databases().map(Arc::downgrade).collect();
     let cluster = registry.cluster().map(Arc::downgrade);

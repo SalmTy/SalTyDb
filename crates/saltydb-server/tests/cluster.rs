@@ -25,6 +25,7 @@ fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
     HEAVY.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+use saltydb_server::cluster::AddStep;
 use saltydb_server::testkit::free_port;
 
 struct Node {
@@ -1242,7 +1243,8 @@ fn a_node_added_and_removed_again_and_again() {
     for c in ["C0", "C1", "C2"] {
         nodes[0].ok_again("POST", "/Cubes", cube(c));
     }
-    for i in 0..5 {
+    let mut last = 3;
+    for i in 0..10 {
         let d = cl.start(3, dir.path());
         let address = format!("127.0.0.1:{}", cl.peer_ports[3]);
         for (action, body) in
@@ -1257,6 +1259,10 @@ fn a_node_added_and_removed_again_and_again() {
                 reports(std::slice::from_ref(&d))
             );
         }
+        // (No number is given twice, so nobody has to have forgotten it.)
+        let number = d.registry.cluster().unwrap().held().number;
+        assert!(number > last, "number {number} after {last}");
+        last = number;
         d.stop();
         // (A file just closed may still be held for a moment.)
         let folder = dir.path().join("d");
@@ -1383,7 +1389,7 @@ fn a_node_that_died_as_it_was_added_leaves_no_trace_once_removed() {
     nodes[0].ok_again("POST", "/Dimensions", dim("Region", &["North"]));
     let counted = || reports(&nodes).contains("4: BasicNode");
     let (a, d) = (nodes[0].registry.cluster().unwrap().clone(), cl.start(3, dir.path()));
-    a.hold_adding(true);
+    a.hold_adding(Some(AddStep::Record));
     let (s, body) = std::thread::scope(|s| {
         let adding = s.spawn(|| nodes[0].call("POST", "/saltydb.AddNode", Some(fourth(&cl))));
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -1391,7 +1397,7 @@ fn a_node_that_died_as_it_was_added_leaves_no_trace_once_removed() {
             std::thread::sleep(Duration::from_millis(10));
         }
         d.stop();
-        a.hold_adding(false);
+        a.hold_adding(None);
         adding.join().unwrap()
     });
     assert_eq!(s, 503, "{body}");
@@ -1537,14 +1543,14 @@ fn a_node_removed_while_another_is_added_stays_removed() {
     let mut nodes: Vec<Node> = (0..4).map(|i| cl.start(i, dir.path())).collect();
     nodes[0].ok_again("POST", "/Dimensions", dim("Region", &["North", "South"]));
     let a = nodes[0].registry.cluster().unwrap().clone();
-    a.hold_adding(true);
+    a.hold_adding(Some(AddStep::Record));
     std::thread::scope(|s| {
         let adding = s.spawn(|| nodes[0].call("POST", "/saltydb.AddNode", Some(fourth(&cl))));
         std::thread::sleep(Duration::from_millis(1500));
         let (s, body) = nodes[2].call("POST", "/saltydb.RemoveNode", Some(json!({ "Id": "b" })));
         let held = !adding.is_finished();
         // (Before anything is asserted: held on, the test never ended.)
-        a.hold_adding(false);
+        a.hold_adding(None);
         assert_eq!(s, 204, "{body}");
         assert!(held, "nothing was added meanwhile");
         let (s, body) = adding.join().unwrap();

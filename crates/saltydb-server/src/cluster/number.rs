@@ -16,6 +16,17 @@ pub struct Numbered {
 /// is for that is only to talk about numbers.
 pub(super) const NO_NUMBER: Numbered = Numbered { cluster: 0, number: 0 };
 
+/// What a node says of its number (see `Msg::Number`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(super) struct NumberTold {
+    /// The number it has (`NO_NUMBER`: none).
+    pub(super) held: Numbered,
+    /// That number, where it is the node's for good (see `Place::used`).
+    pub(super) used: Option<NodeId>,
+    /// Its databases that have none.
+    pub(super) without: Vec<String>,
+}
+
 /// The file of a database's folder `raft` that says which node it is of.
 const NODE_FILE: &str = "node";
 

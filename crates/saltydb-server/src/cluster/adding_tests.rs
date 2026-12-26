@@ -1,0 +1,551 @@
+//! Nodes added and removed while the cluster runs: which number each gets, and what comes of a change that another one, or a stop, came between.
+
+use super::founding_tests::*;
+use super::members::{raised, with_node, without_node};
+use super::number_tests::{started, stopped};
+use super::*;
+
+type Node = Arc<Registry>;
+
+/// The nodes `names`, each three copies of each shard, those of `list`
+/// founded and led, with cubes K0 to K2 (7 in each).
+fn founded(names: &[&'static str], list: &[&str]) -> (Nodes, Vec<Node>) {
+    let nodes = Nodes::new(names, 3);
+    let running: Vec<Node> = list.iter().map(|me| nodes.start(me, list)).collect();
+    wait_led(&running.iter().collect::<Vec<_>>());
+    model(&running[0], "P", 3);
+    (nodes, running)
+}
+
+fn address(nodes: &Nodes, me: &str) -> String {
+    format!("127.0.0.1:{}", nodes.ports[me])
+}
+
+/// Adds node `me`, asked again while the cluster is busy.
+fn add(nodes: &Nodes, through: &Node, me: &str) {
+    again(|| cluster(through).add_node(me, &address(nodes, me)));
+}
+
+fn remove(through: &Node, me: &str) {
+    again(|| match cluster(through).remove_node(me) {
+        // (Made before, though it was not answered so.)
+        Err(Error::NotFound { .. }) => Ok(()),
+        other => other,
+    });
+}
+
+/// Stops a node and starts it with its folder emptied.
+fn emptied(nodes: &Nodes, node: Node, me: &str, list: &[&str]) -> Node {
+    stopped(node);
+    std::fs::remove_dir_all(nodes.folder(me, "P")).unwrap();
+    nodes.start(me, list)
+}
+
+fn number(node: &Node) -> NodeId {
+    cluster(node).held().number
+}
+
+/// The counter of the membership a node's catalog has.
+fn next(node: &Node) -> u64 {
+    cluster(node).membership().next
+}
+
+/// Waits until each node's own copy of the cube has the value.
+fn wait_cell(nodes: &[&Node], cube: &str, value: f64) {
+    let has = || nodes.iter().all(|n| own_cell(n, "P", cube) == Some(CellValue::Number(value)));
+    wait_long(&format!("{value} in {cube} on every node"), has, || said(nodes));
+}
+
+/// Makes `leader` lead the catalog, the others standing still meanwhile.
+fn lead_catalog(leader: &Node, others: &[&Node]) {
+    let hold = |held| others.iter().for_each(|n| cluster(n).hold("P", None, held).unwrap());
+    hold(true);
+    let all: Vec<&Node> = others.iter().copied().chain([leader]).collect();
+    let leads = || cluster(leader).raft("P", None).is_some_and(|r| cluster(leader).leads_now(&r, "P", None));
+    wait_long("the chosen node to lead the catalog", leads, || said(&all));
+    hold(false);
+}
+
+/// A node whose list no longer has one that was removed gets a number no
+/// node had. (It was its place in that list: the third, which was another
+/// node's, and two nodes voted as one.)
+#[test]
+fn a_node_with_a_shorter_list_gets_a_number_of_its_own() {
+    let (nodes, mut running) = founded(&["a", "b", "c", "d"], &["a", "b", "c"]);
+    remove(&running[0], "b");
+    stopped(running.remove(1));
+    let d = nodes.start("d", &["a", "c", "d"]);
+    add(&nodes, &running[1], "d");
+    assert_eq!(number(&d), 5, "4 was the counter's as node b was removed");
+    let all = [&running[0], &running[1], &d];
+    let named = [(1, "a".to_string()), (3, "c".to_string()), (5, "d".to_string())];
+    wait_long("the members on every node", || all.iter().all(|n| numbering(n) == named), || said(&all));
+    wait_cell(&all, "K0", 7.0);
+    running.into_iter().chain([d]).for_each(stopped);
+}
+
+/// A member that was away while a node was added, and another removed,
+/// emptied and given its new number, counts that one under its number of
+/// before. The node, whose log is empty, gives it no vote for it: the member
+/// leads nothing, and nothing the others had committed is lost. (With that
+/// vote it had a majority of the three nodes it knew, and led without what
+/// the others had committed since.)
+#[test]
+fn an_emptied_node_gives_no_vote_for_the_number_it_had() {
+    let nodes = Nodes::new(&["a", "b", "c", "d"], 4);
+    let (three, four) = (["a", "b", "c"], ["a", "b", "c", "d"]);
+    let (a, b, c) = (nodes.start("a", &three), nodes.start("b", &three), nodes.start("c", &four));
+    wait_led(&[&a, &b, &c]);
+    model(&a, "P", 3);
+    wait_cell(&[&a, &b, &c], "K2", 7.0);
+    stopped(b);
+    let d = nodes.start("d", &four);
+    // (By node c, whose list has four: a copy of each shard on every node.)
+    add(&nodes, &c, "d");
+    remove(&a, "c");
+    let c = emptied(&nodes, c, "c", &four);
+    for k in ["K0", "K1", "K2"] {
+        write(&a, "P", k, 9.0);
+    }
+    wait_cell(&[&a, &d], "K2", 9.0);
+    // Its number is told and not recorded.
+    let adding = cluster(&d).clone();
+    adding.hold_adding(Some(AddStep::Record));
+    let at = address(&nodes, "c");
+    let asked = std::thread::spawn(move || drop(adding.add_node("c", &at)));
+    wait_long("the number told", || number(&c) != 0, || said(&[&a, &c, &d]));
+    assert_eq!(number(&c), 7);
+    a.shutdown();
+    d.shutdown();
+    asked.join().unwrap();
+    [a, d].into_iter().for_each(stopped);
+    let b = nodes.start("b", &three);
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_secs(4) {
+        for group in [None, Some(0), Some(1), Some(2)] {
+            let raft = cluster(&b).raft("P", group);
+            assert!(raft.is_some_and(|r| !cluster(&b).is_leader(&r)), "{}", said(&[&b, &c]));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(cluster(&c).raft("P", None).is_none(), "a group under a number that was not recorded");
+    let (a, d) = (nodes.start("a", &three), nodes.start("d", &four));
+    add(&nodes, &d, "c");
+    let all = [&a, &b, &c, &d];
+    wait_led(&all);
+    wait_cell(&all, "K0", 9.0);
+    write(&b, "P", "K1", 10.0);
+    wait_cell(&all, "K1", 10.0);
+    [a, b, c, d].into_iter().for_each(stopped);
+}
+
+/// A member that was away while a node was removed and added again under
+/// another number takes the catalog of that node, which leads it by now and
+/// is a stranger to it under that number, and learns of it so.
+#[test]
+fn a_node_added_again_brings_one_that_was_away_up_to_date() {
+    let nodes = Nodes::new(&["a", "b", "c", "d"], 4);
+    let (three, four) = (["a", "b", "c"], ["a", "b", "c", "d"]);
+    let (a, b, c) = (nodes.start("a", &three), nodes.start("b", &three), nodes.start("c", &four));
+    wait_led(&[&a, &b, &c]);
+    model(&a, "P", 3);
+    stopped(b);
+    let d = nodes.start("d", &four);
+    add(&nodes, &c, "d");
+    remove(&a, "c");
+    let c = emptied(&nodes, c, "c", &four);
+    add(&nodes, &d, "c");
+    wait_led(&[&a, &c, &d]);
+    lead_catalog(&c, &[&a, &d]);
+    let hold = |held| [&a, &d].iter().for_each(|n| cluster(n).hold("P", None, held).unwrap());
+    // (No other node leads the catalog before b has it.)
+    hold(true);
+    let b = nodes.start("b", &three);
+    let all = [&a, &b, &c, &d];
+    wait_long("the members on node b", || numbering(&b) == numbering(&c), || said(&all));
+    assert!(numbering(&b).contains(&(number(&c), "c".to_string())));
+    hold(false);
+    write(&a, "P", "K0", 9.0);
+    wait_cell(&all, "K0", 9.0);
+    [a, b, c, d].into_iter().for_each(stopped);
+}
+
+/// A number is told only once the catalog has it reserved. A node cut off
+/// from the majority can reserve none and tells none. One held up between
+/// the two, while the node it was to add is added, removed and emptied
+/// through another one, tells it a number that nobody ever counted, starts no
+/// group with it, and gives it another: the catalog refuses the first.
+#[test]
+fn a_number_is_told_once_it_is_reserved() {
+    let (nodes, mut running) = founded(&["a", "b", "c", "d"], &["a", "b", "c"]);
+    let list = ["a", "b", "c", "d"];
+    let d = nodes.start("d", &list);
+    let through = cluster(&running[2]).clone();
+    through.hold_adding(Some(AddStep::Push));
+    let (late, at) = (through.clone(), address(&nodes, "d"));
+    let asked = std::thread::spawn(move || late.add_node("d", &at));
+    wait_long("the number reserved", || next(&running[2]) == 5, || said(&running.iter().collect::<Vec<_>>()));
+    assert_eq!(number(&d), 0);
+    add(&nodes, &running[0], "d");
+    assert_eq!(number(&d), 5);
+    remove(&running[0], "d");
+    let d = emptied(&nodes, d, "d", &list);
+    through.hold_adding(Some(AddStep::Record));
+    wait_long("the late number", || number(&d) == 4, || said(&[&d]));
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(cluster(&d).raft("P", None).is_none() && !groups_in(&nodes.folder("d", "P")));
+    through.hold_adding(None);
+    let added = asked.join().unwrap();
+    // (On a busy machine a group may answer that it was not made in time.)
+    if let Err(e) = added {
+        assert!(is_transport(&e), "{e}");
+        add(&nodes, &running[2], "d");
+    }
+    assert!(number(&d) > 5, "number {} for a second folder", number(&d));
+    wait_cell(&[&d, &running[0]], "K0", 7.0);
+
+    remove(&running[0], "d");
+    let d = emptied(&nodes, d, "d", &list);
+    running.drain(..2).for_each(stopped);
+    let e = through.add_node("d", &address(&nodes, "d")).expect_err("a number of no majority");
+    assert!(is_transport(&e), "{e}");
+    assert_eq!((number(&d), nodes.folder("d", "P").join("raft").join("node").exists()), (0, false), "{e}");
+    drop(through);
+    running.into_iter().chain([d]).for_each(stopped);
+}
+
+/// Two nodes added at once through two nodes get two numbers, and both are
+/// members in the end. A node that was told a number and is not recorded
+/// changes nothing: neither with the membership it was told, which nobody
+/// committed, nor after it was removed.
+#[test]
+fn two_nodes_added_at_once_get_two_numbers() {
+    let (nodes, running) = founded(&["a", "b", "c", "d", "e"], &["a", "b", "c"]);
+    let list = ["a", "b", "c", "d", "e"];
+    let (d, e) = (nodes.start("d", &list), nodes.start("e", &list));
+    // Told, and not recorded.
+    let mut told = cluster(&running[0]).membership();
+    told.nodes.push(MemberNode { id: told.next, name: "d".into(), address: address(&nodes, "d") });
+    told.next += 1;
+    again(|| cluster(&running[0]).give_number(told.nodes.last().unwrap(), &told));
+    for change in [cluster(&d).add_node("e", &address(&nodes, "e")), cluster(&d).remove_node("c")] {
+        let refused = change.expect_err("changed by a node that is none of the cluster's");
+        assert!(is_transport(&refused), "{refused}");
+    }
+    assert_eq!(number(&e), 0, "a number of a membership nobody recorded");
+
+    std::thread::scope(|s| {
+        s.spawn(|| add(&nodes, &running[0], "d"));
+        s.spawn(|| add(&nodes, &running[1], "e"));
+    });
+    let all: Vec<&Node> = running.iter().chain([&d, &e]).collect();
+    wait_long("five members", || all.iter().all(|n| numbering(n).len() == 5), || said(&all));
+    let there = numbering(all[0]);
+    for (node, name) in [(&d, "d"), (&e, "e")] {
+        assert!(there.contains(&(number(node), name.to_string())), "{} is not in {there:?}", number(node));
+    }
+    assert_ne!(number(&d), number(&e));
+    remove(&running[0], "e");
+    wait_long("the removal on node e", || numbering(&e).len() == 4, || said(&all));
+    let refused = cluster(&e).remove_node("a").expect_err("changed by a node that was removed");
+    assert!(refused.to_string().contains("none of them any more"), "{refused}");
+    drop(all);
+    running.into_iter().chain([d, e]).for_each(stopped);
+}
+
+/// A number is reserved in every database the cluster is founded in, so of
+/// two nodes that share one of them only one reserves it, whichever others
+/// each has. And it is one node's: the other, which proposes the very same
+/// membership, is refused, on every node alike.
+#[test]
+fn a_number_is_reserved_in_every_database_by_one_node() {
+    let nodes = Nodes::new(&["a", "b", "c"], 3);
+    let list = ["a", "b", "c"];
+    let start = |me: &str, databases: &[&str]| started(&nodes.listing(me, &list, "a", databases));
+    // (Each has them in an order of its own.)
+    let order = |me: &str| if me == "c" { ["Q", "P"] } else { ["P", "Q"] };
+    let mut running: Vec<Node> = list.iter().map(|me| start(me, &order(me))).collect();
+    let founded = |running: &[Node]| {
+        let all: Vec<&Node> = running.iter().collect();
+        for db in ["P", "Q"] {
+            wait_long("a leader of every group", || led(&all, db), || said(&all));
+        }
+    };
+    founded(&running);
+    // (Node a no longer has P configured.)
+    stopped(running.remove(0));
+    running.insert(0, start("a", &["Q"]));
+    founded(&running);
+    let [a, b, c] = [0, 1, 2].map(|i| cluster(&running[i]).clone());
+    for node in [&b, &c] {
+        let names: Vec<String> = node.databases().unwrap().iter().map(|db| db.name().to_string()).collect();
+        assert_eq!(names, ["P", "Q"], "two nodes that go through them at once in two orders stop each other");
+    }
+    let m = again(|| a.recorded());
+    assert_eq!(b.recorded().unwrap(), m);
+    let reserved = again(|| a.reserve(&m)).expect("nobody else reserved it");
+    assert_eq!((m.next, reserved.next), (4, 5));
+    assert_eq!(again(|| b.reserve(&m)), None, "one number reserved by two nodes that share database Q");
+    let m = again(|| b.recorded());
+    assert_eq!(m.next, 5);
+    assert!(again(|| b.reserve(&m)).is_some());
+    let at = |db: &str| running[1..].iter().map(|n| n.get(db).unwrap().visible_catalog()).collect::<Vec<_>>();
+    assert_eq!(again(|| c.reserve(&m)), None, "one membership reserved by two nodes");
+    wait_long("the same catalog on both", || at("P")[0] == at("P")[1], || format!("{:?}", at("P")));
+    let has = |n: &Node| n.get("P").unwrap().model().cluster.clone().map(|m| m.next);
+    assert_eq!(running[1..].iter().map(has).collect::<Vec<_>>(), [Some(6), Some(6)]);
+    model(&running[2], "P", 1);
+    drop((a, b, c));
+    running.into_iter().for_each(stopped);
+}
+
+/// The numbers only rise: a number once given is given to no other folder,
+/// though its node is gone and the entry that gave it is in no log any more,
+/// and after a start of all nodes, on their folders or on a copy of them all.
+#[test]
+fn a_number_given_is_not_given_again() {
+    let (nodes, mut running) = founded(&["a", "b", "c", "d"], &["a", "b", "c"]);
+    let list = ["a", "b", "c", "d"];
+    let mut given = vec![3];
+    let round = |running: &[Node], given: &mut Vec<NodeId>| {
+        let d = nodes.start("d", &list);
+        add(&nodes, &running[given.len() % 3], "d");
+        assert!(number(&d) > *given.last().unwrap(), "number {} after {given:?}", number(&d));
+        given.push(number(&d));
+        remove(&running[0], "d");
+        stopped(d);
+        std::fs::remove_dir_all(nodes.folder("d", "P")).unwrap();
+    };
+    round(&running, &mut given);
+    round(&running, &mut given);
+    // The log's entries of the changes go.
+    let upto = running[0].get("P").unwrap().visible_catalog();
+    for node in &running {
+        let raft = cluster(node).raft("P", None).unwrap();
+        wait_long("the last change", || node.get("P").unwrap().visible_catalog() >= upto, || said(&[node]));
+        let r = raft.clone();
+        cluster(node).run(async move { r.trigger().snapshot().await }).unwrap().unwrap();
+        let snapped = || raft.metrics().borrow_watched().snapshot.is_some_and(|at| at.index >= upto);
+        wait_long("a snapshot", snapped, || said(&[node]));
+        let r = raft.clone();
+        cluster(node).run(async move { r.trigger().purge_log(upto).await }).unwrap().unwrap();
+        let purged = || raft.metrics().borrow_watched().purged.is_some_and(|at| at.index >= upto);
+        wait_long("the log cut", purged, || said(&[node]));
+    }
+    round(&running, &mut given);
+    let restart = |running: &mut Vec<Node>, between: &dyn Fn()| {
+        running.drain(..).for_each(stopped);
+        between();
+        running.extend(list[..3].iter().map(|me| nodes.start(me, &list[..3])));
+        wait_led(&running.iter().collect::<Vec<_>>());
+    };
+    let copies = tempfile::tempdir().unwrap();
+    restart(&mut running, &|| {
+        list[..3].iter().for_each(|me| copied(&nodes.folder(me, "P"), &copies.path().join(me)));
+    });
+    let at_the_copy = given.clone();
+    round(&running, &mut given);
+    restart(&mut running, &|| {
+        for me in &list[..3] {
+            std::fs::remove_dir_all(nodes.folder(me, "P")).unwrap();
+            copied(&copies.path().join(me), &nodes.folder(me, "P"));
+        }
+    });
+    given = at_the_copy;
+    round(&running, &mut given);
+    wait_cell(&running.iter().collect::<Vec<_>>(), "K0", 7.0);
+    // (A transaction's id has 16 bits for the number.)
+    let a = cluster(&running[0]).clone();
+    let last = |next| ClusterMembership { next, ..again(|| a.recorded()) };
+    assert!(again(|| a.propose_nodes(running[0].get("P").unwrap(), &last(65_536))));
+    let e = a.add_node("d", &address(&nodes, "d")).unwrap_err();
+    assert!(matches!(e, Error::Invalid { .. }) && e.to_string().contains("65535 in all"), "{e}");
+    drop(a);
+    running.into_iter().for_each(stopped);
+}
+
+/// A folder and all in it copied.
+pub(super) fn copied(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap().flatten() {
+        match e.path().is_dir() {
+            true => copied(&e.path(), &to.join(e.file_name())),
+            false => drop(std::fs::copy(e.path(), to.join(e.file_name())).unwrap()),
+        }
+    }
+}
+
+/// The numbers a group's member on a node counts.
+fn counted(node: &Node, db: &str, group: Group) -> Vec<NodeId> {
+    cluster(node).committed_members(db, group).map_or(Vec::new(), |(_, m)| m)
+}
+
+/// Whatever step an adding or a removal stopped after, the same request
+/// again, through another node, finishes it: the node is a member under the
+/// number it holds, in every database, or of no group any more.
+#[test]
+fn a_change_that_stopped_anywhere_is_finished_by_asking_again() {
+    let nodes = Nodes::new(&["a", "b", "c", "d"], 3);
+    let list = ["a", "b", "c", "d"];
+    let start = |me: &str, list: &[&str]| started(&nodes.listing(me, list, "a", &["P", "Q"]));
+    let running: Vec<Node> = list[..3].iter().map(|me| start(me, &list[..3])).collect();
+    let all: Vec<&Node> = running.iter().collect();
+    for db in ["P", "Q"] {
+        wait_long("a leader of every group", || led(&all, db), || said(&all));
+    }
+    let a = cluster(&running[0]).clone();
+    let dbs = ["P", "Q"].map(|db| running[0].get(db).unwrap().clone());
+    let groups = |db| [(db, None), (db, Some(0)), (db, Some(1)), (db, Some(2))];
+    let steps =
+        ["reserved", "told", "in one catalog", "in both", "overtaken", "the catalog's group", "one shard's group"];
+    for (i, stops_after) in steps.into_iter().enumerate() {
+        let d = start("d", &list);
+        let node = |id| MemberNode { id, name: "d".into(), address: address(&nodes, "d") };
+        let m = again(|| a.recorded());
+        if stops_after == "overtaken" {
+            // (Another change got into the second catalog first: no group of
+            // the first database may have the node by then.)
+            a.hold_adding(Some(AddStep::Record));
+            let (adding, at) = (a.clone(), address(&nodes, "d"));
+            let asked = std::thread::spawn(move || adding.add_node("d", &at));
+            wait_long("the number told", || number(&d) != 0, || said(&all));
+            let other = raised(&raised(&raised(&raised(&m))));
+            assert!(again(|| a.propose_nodes(&dbs[1], &other)));
+            a.hold_adding(None);
+            if let Err(e) = asked.join().unwrap() {
+                assert!(is_transport(&e), "{e}");
+            }
+        }
+        let m = again(|| a.recorded());
+        let reserved = again(|| a.reserve(&m)).unwrap();
+        let joined = with_node(&reserved, node(m.next), a.config());
+        let by_hand = stops_after != "overtaken";
+        if i > 0 && by_hand {
+            again(|| a.give_number(&node(m.next), &joined));
+        }
+        if i > 1 && by_hand {
+            assert!(again(|| a.propose_nodes(&dbs[0], &joined)));
+        }
+        match stops_after {
+            _ if i > 2 && by_hand => assert!(again(|| a.propose_nodes(&dbs[1], &joined))),
+            _ => {}
+        }
+        if i > 4 {
+            again(|| a.change_group("P", None, joined.nodes.clone(), true));
+        }
+        if i > 5 {
+            let on = joined.shards[0].iter().filter_map(|n| joined.node(*n).cloned()).collect::<Vec<_>>();
+            again(|| a.change_group("P", Some(0), on.clone(), false));
+        }
+        std::thread::scope(|s| {
+            let adding = s.spawn(|| add(&nodes, &running[1], "d"));
+            // (No group has the node before every catalog has it.)
+            while !adding.is_finished() {
+                let id = number(&d);
+                let has = [None, Some(0), Some(1), Some(2)].iter().any(|g| counted(&running[1], "P", *g).contains(&id));
+                let recorded = running[1].get("Q").unwrap().model().cluster.clone();
+                let named = recorded.is_some_and(|m| m.node(id).is_some());
+                assert!(!has || named, "number {id} in a group of P and not in the catalog of Q");
+            }
+            adding.join().unwrap();
+        });
+        let id = number(&d);
+        let m = again(|| cluster(&running[1]).recorded());
+        assert_eq!(m.id_of("d"), Some(id), "stopped after {stops_after}");
+        let there: Vec<&Node> = running.iter().chain([&d]).collect();
+        for (db, group) in groups("P").into_iter().chain(groups("Q")) {
+            let mut wanted = m.nodes.iter().map(|n| n.id).collect::<Vec<_>>();
+            if let Some(s) = group {
+                wanted.clone_from(&m.shards[s as usize]);
+                wanted.sort_unstable();
+            }
+            let has = |n: &&&Node| wanted.contains(&number(n));
+            let made = || there.iter().filter(has).all(|n| counted(n, db, group) == wanted);
+            wait_long(&format!("{wanted:?} in {db} {group:?}, stopped after {stops_after}"), made, || said(&there));
+        }
+
+        // Removed again, that stopped between two groups half of the times.
+        let left = without_node(&m, id);
+        dbs.iter().for_each(|db| assert!(again(|| a.propose_nodes(db, &left))));
+        if i % 2 == 0 {
+            let on = left.shards[0].iter().filter_map(|n| left.node(*n).cloned()).collect::<Vec<_>>();
+            again(|| a.change_group("P", Some(0), on.clone(), false));
+        }
+        remove(&running[2], "d");
+        for (db, group) in groups("P").into_iter().chain(groups("Q")) {
+            let gone = || running.iter().all(|n| !counted(n, db, group).contains(&id));
+            wait_long(&format!("{id} gone from {db} {group:?}"), gone, || said(&all));
+        }
+        stopped(d);
+        ["P", "Q"].iter().for_each(|db| std::fs::remove_dir_all(nodes.folder("d", db)).unwrap());
+    }
+    drop((all, a, dbs));
+    running.into_iter().for_each(stopped);
+}
+
+/// A node that was removed and is started on its old folder leads nothing and
+/// gets no vote, whether it had heard that it was removed or not, and is
+/// added again only once its folder was emptied: its number is that folder's
+/// for good.
+#[test]
+fn a_removed_node_is_not_added_with_its_old_folder() {
+    for knows in [true, false] {
+        let (nodes, running) = founded(&["a", "b", "c", "d"], &["a", "b", "c"]);
+        let list = ["a", "b", "c", "d"];
+        let d = nodes.start("d", &list);
+        add(&nodes, &running[0], "d");
+        let first = number(&d);
+        if knows {
+            remove(&running[1], "d");
+            wait_long("its removal", || numbering(&d).len() == 3, || said(&[&d]));
+            stopped(d);
+        } else {
+            stopped(d);
+            remove(&running[1], "d");
+        }
+        let d = nodes.start("d", &list);
+        let began = Instant::now();
+        while began.elapsed() < Duration::from_secs(3) {
+            for group in [None, Some(0), Some(1), Some(2)] {
+                assert!(!cluster(&d).raft("P", group).is_some_and(|r| cluster(&d).is_leader(&r)), "{}", said(&[&d]));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let before = next(&running[0]);
+        let e = again(|| match cluster(&running[2]).add_node("d", &address(&nodes, "d")) {
+            Err(e) if !is_transport(&e) => Ok(e.to_string()),
+            other => other.map(|()| panic!("added with the folder of number {first}")),
+        });
+        assert!(e.contains(&format!("is number {first} of a cluster already")) && e.contains("empty all"), "{e}");
+        assert_eq!(next(&running[0]), before, "a number spent on a folder that has one");
+        let d = emptied(&nodes, d, "d", &list);
+        add(&nodes, &running[2], "d");
+        assert!(number(&d) > first);
+        wait_cell(&[&d], "K1", 7.0);
+        write(&d, "P", "K1", 9.0);
+        // (A node of the cluster asked for again: nothing is to be done.)
+        add(&nodes, &running[1], "d");
+        let there = number(&d);
+        let d = emptied(&nodes, d, "d", &list);
+        let e = again(|| match cluster(&running[2]).add_node("d", &address(&nodes, "d")) {
+            Err(e) if !is_transport(&e) => Ok(e.to_string()),
+            other => other.map(|()| panic!("a member's number given to an empty folder")),
+        });
+        let says = e.contains(&format!("node 'd' is number {there} of the cluster, and what runs at"));
+        assert!(says && e.contains("RemoveNode"), "{e}");
+        assert_eq!(number(&d), 0);
+        // (Nor is any other number it holds the one it is known by.)
+        let through = cluster(&running[2]);
+        let m = again(|| through.recorded());
+        let node = MemberNode { id: m.next, name: "d".into(), address: address(&nodes, "d") };
+        let other = with_node(&raised(&without_node(&m, there)), node.clone(), through.config());
+        again(|| through.give_number(&node, &other));
+        assert_eq!(number(&d), m.next);
+        let e = again(|| match through.add_node("d", &node.address) {
+            Err(e) if !is_transport(&e) => Ok(e.to_string()),
+            other => other.map(|()| panic!("a member's number held by nobody")),
+        });
+        assert!(e.contains(&format!("node 'd' is number {there} of the cluster, and what runs at")), "{e}");
+        running.into_iter().chain([d]).for_each(stopped);
+    }
+}

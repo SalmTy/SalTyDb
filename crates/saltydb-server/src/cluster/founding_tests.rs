@@ -11,24 +11,24 @@ use saltydb_core::ElementType;
 use std::path::{Path, PathBuf};
 
 /// Nodes on this machine with one list of them each.
-struct Nodes {
-    dir: tempfile::TempDir,
-    ports: HashMap<&'static str, u16>,
-    replicas: u32,
+pub(super) struct Nodes {
+    pub(super) dir: tempfile::TempDir,
+    pub(super) ports: HashMap<&'static str, u16>,
+    pub(super) replicas: u32,
 }
 
 impl Nodes {
-    fn new(names: &[&'static str], replicas: u32) -> Nodes {
+    pub(super) fn new(names: &[&'static str], replicas: u32) -> Nodes {
         let ports = names.iter().map(|n| (*n, free_port())).collect();
         Nodes { dir: tempfile::tempdir().unwrap(), ports, replicas }
     }
 
-    fn folder(&self, me: &str, db: &str) -> PathBuf {
+    pub(super) fn folder(&self, me: &str, db: &str) -> PathBuf {
         self.dir.path().join(me).join(db)
     }
 
     /// Node `me` with this list of nodes, its databases' folders its own.
-    fn listing(&self, me: &str, list: &[&str], catalog: &str, databases: &[&str]) -> Config {
+    pub(super) fn listing(&self, me: &str, list: &[&str], catalog: &str, databases: &[&str]) -> Config {
         let list: Vec<String> =
             list.iter().map(|n| format!(r#"{{"Id":"{n}","Address":"127.0.0.1:{}"}}"#, self.ports[n])).collect();
         let of = |db: &&str| {
@@ -45,18 +45,18 @@ impl Nodes {
         .unwrap()
     }
 
-    fn start(&self, me: &str, list: &[&str]) -> Arc<Registry> {
+    pub(super) fn start(&self, me: &str, list: &[&str]) -> Arc<Registry> {
         started(&self.listing(me, list, "a", &["P"]))
     }
 }
 
-fn cluster(node: &Arc<Registry>) -> &Arc<Cluster> {
+pub(super) fn cluster(node: &Arc<Registry>) -> &Arc<Cluster> {
     node.cluster().unwrap()
 }
 
 /// Whether each group of a database has a leader among these nodes that has
 /// applied an entry of its own.
-fn led(nodes: &[&Arc<Registry>], db: &str) -> bool {
+pub(super) fn led(nodes: &[&Arc<Registry>], db: &str) -> bool {
     let shards = nodes.iter().map(|n| cluster(n).membership().shards.len()).max().unwrap_or(0) as u32;
     let leads = |n: &&Arc<Registry>, group: Group| {
         cluster(n).raft(db, group).is_some_and(|r| cluster(n).is_leader(&r) && cluster(n).leads_now(&r, db, group))
@@ -65,7 +65,7 @@ fn led(nodes: &[&Arc<Registry>], db: &str) -> bool {
 }
 
 /// Waits longer than `wait_for`: several nodes and their elections.
-fn wait_long(what: &str, f: impl Fn() -> bool, seen: impl Fn() -> String) {
+pub(super) fn wait_long(what: &str, f: impl Fn() -> bool, seen: impl Fn() -> String) {
     let deadline = Instant::now() + Duration::from_secs(60);
     while !f() {
         assert!(Instant::now() < deadline, "not in time: {what}\n{}", seen());
@@ -74,7 +74,7 @@ fn wait_long(what: &str, f: impl Fn() -> bool, seen: impl Fn() -> String) {
 }
 
 /// What nodes say of themselves where a wait runs out.
-fn said(nodes: &[&Arc<Registry>]) -> String {
+pub(super) fn said(nodes: &[&Arc<Registry>]) -> String {
     let of = |n: &&Arc<Registry>| {
         let c = cluster(n);
         format!("{} {:?} {:?}\n{}", c.config().node_id, c.held(), c.waits.lock(), c.consensus_report("P"))
@@ -83,12 +83,12 @@ fn said(nodes: &[&Arc<Registry>]) -> String {
 }
 
 /// Waits until every group of database P is led by one of these nodes.
-fn wait_led(nodes: &[&Arc<Registry>]) {
+pub(super) fn wait_led(nodes: &[&Arc<Registry>]) {
     wait_long("a leader of every group", || led(nodes, "P"), || said(nodes));
 }
 
 /// Dimensions D and M and cubes K0.. with 7 in the cell of each.
-fn model(node: &Arc<Registry>, db: &str, cubes: usize) {
+pub(super) fn model(node: &Arc<Registry>, db: &str, cubes: usize) {
     let db = node.get(db).unwrap();
     for d in ["D", "M"] {
         let element = Op::AddElement {
@@ -108,14 +108,14 @@ fn model(node: &Arc<Registry>, db: &str, cubes: usize) {
 
 /// Sets the cell of a cube, again where its shard changed its leader
 /// meanwhile (a busy machine).
-fn write(node: &Arc<Registry>, db: &str, cube: &str, value: f64) {
+pub(super) fn write(node: &Arc<Registry>, db: &str, cube: &str, value: f64) {
     let db = node.get(db).unwrap();
     again(|| db.write_cell(cube, &["x".into(), "x".into()], value));
 }
 
 /// Asks a node for something until it is done: on a busy machine one may not
 /// answer in time.
-fn again<T>(f: impl Fn() -> Result<T>) -> T {
+pub(super) fn again<T>(f: impl Fn() -> Result<T>) -> T {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         match f() {
@@ -127,19 +127,19 @@ fn again<T>(f: impl Fn() -> Result<T>) -> T {
 }
 
 /// The cell of a cube as this node's own copy has it.
-fn own_cell(node: &Arc<Registry>, db: &str, cube: &str) -> Option<CellValue> {
+pub(super) fn own_cell(node: &Arc<Registry>, db: &str, cube: &str) -> Option<CellValue> {
     let model = node.get(db)?.model();
     let c = model.cube(cube).ok()?;
     model.read_many(c, &[&[0, 0]]).ok()?.pop()
 }
 
 /// Whether anything of a consensus group is in a node's folder.
-fn groups_in(folder: &Path) -> bool {
+pub(super) fn groups_in(folder: &Path) -> bool {
     std::fs::read_dir(folder.join("raft")).is_ok_and(|d| d.flatten().any(|e| e.path().is_dir()))
 }
 
 /// The nodes that are there as a node's cluster numbers them.
-fn numbering(node: &Arc<Registry>) -> Vec<(u64, String)> {
+pub(super) fn numbering(node: &Arc<Registry>) -> Vec<(u64, String)> {
     cluster(node).membership().nodes.into_iter().map(|n| (n.id, n.name)).collect()
 }
 
@@ -274,7 +274,8 @@ fn takes_its_number_and_dies(nodes: &Nodes, me: &str, list: &[&str]) {
         s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         match read_msg(&mut s) {
             Ok(Msg::Number) => {
-                let _ = write_msg(&mut s, &Msg::NumberIs { held: NO_NUMBER, next: 0, without: Vec::new() });
+                let _ =
+                    write_msg(&mut s, &Msg::NumberIs(NumberTold { held: NO_NUMBER, used: None, without: Vec::new() }));
             }
             Ok(Msg::TakeNumber { .. }) => {
                 let _ = write_msg(&mut s, &Msg::Ok);
@@ -367,7 +368,7 @@ fn a_shards_first_entry_is_the_same_on_each_of_its_nodes() {
 }
 
 /// Whether a database's folder keeps that its node had the model.
-fn has_model(folder: &Path) -> bool {
+pub(super) fn has_model(folder: &Path) -> bool {
     let place: Option<Place> = crate::raft::read_kept(&folder.join("raft").join("node")).unwrap();
     place.is_some_and(|p| p.caught_up)
 }
@@ -416,7 +417,7 @@ fn stopped_with(registry: Arc<Registry>, cluster: Arc<Cluster>) {
 
 /// Node b of a cluster of a and b with databases P and Q, served and not
 /// started, and the cluster 10 it is to be founded in.
-fn node_b(dir: &Path) -> (Arc<Registry>, ClusterMembership) {
+pub(super) fn node_b(dir: &Path) -> (Arc<Registry>, ClusterMembership) {
     let of = |db: &str| {
         let dir = dir.join(db).to_string_lossy().replace('\\', "/");
         format!(r#"{{"Name":"{db}","Storage":{{"DataDirectory":"{dir}","SyncMode":"Never"}}}}"#)
@@ -434,7 +435,7 @@ fn node_b(dir: &Path) -> (Arc<Registry>, ClusterMembership) {
 }
 
 /// The number node b's folder of a database keeps, read as at a start.
-fn kept(dir: &Path, db: &str) -> Option<Numbered> {
+pub(super) fn kept(dir: &Path, db: &str) -> Option<Numbered> {
     let place: Option<Place> = crate::raft::read_kept(&dir.join(db).join("raft").join("node")).unwrap();
     place.map(|p| p.held())
 }
@@ -684,7 +685,7 @@ fn a_database_configured_later_is_founded_with_the_nodes_of_now() {
 }
 
 /// A node's database, open or not as `Cluster::closed` has it.
-fn closed(node: &Arc<Registry>, db: &str) -> Option<String> {
+pub(super) fn closed(node: &Arc<Registry>, db: &str) -> Option<String> {
     cluster(node).closed(node.get(db).unwrap())
 }
 
@@ -779,6 +780,9 @@ fn the_word_of_a_leader_just_elected_opens_no_database() {
     append(vec![members, blank(id(1, 1)), blank(id(1, 2))], None, id(1, 1));
     std::thread::sleep(Duration::from_millis(50));
     assert!(b.closed(db).is_some(), "open, and change 2 may be committed");
+    // (Nor is the cluster changed through it.)
+    let e = b.recorded().unwrap_err().to_string();
+    assert!(e.contains("not changed through this node") && e.contains("has yet to get the model"), "{e}");
     append(vec![blank(id(5, 3))], Some(id(1, 2)), id(5, 3));
     wait_for(|| b.closed(db).is_none());
     stopped(registry);

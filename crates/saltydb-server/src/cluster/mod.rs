@@ -185,10 +185,8 @@ enum Msg {
         /// to what that catalog says only.
         catalog: u64,
     },
-    /// The group has these members: the entry of its log that made them so,
-    /// and whether it had others before.
+    /// The group has these members: whether it had others before.
     Members {
-        at: LogId,
         changed: bool,
     },
     NotLeader {
@@ -279,15 +277,10 @@ enum Msg {
     /// (see `Cluster::leaving`).
     Leaving,
     LeavingNodes(Vec<MemberNode>),
-    /// Which number the node asked has (`NO_NUMBER`: none), the counter of
-    /// the membership it knows, and its databases that have none. Asked, as
-    /// `TakeNumber` is, over a connection for no number.
+    /// Which number the node asked has. Asked, as `TakeNumber` is, over a
+    /// connection for no number.
     Number,
-    NumberIs {
-        held: Numbered,
-        next: u64,
-        without: Vec<String>,
-    },
+    NumberIs(NumberTold),
     /// The node asked is `number` of the cluster in these databases from
     /// now on (see `Cluster::take_number`). `founding`: one of those the
     /// cluster begins with.
@@ -309,10 +302,12 @@ mod serve;
 mod version;
 mod wire;
 use frame::*;
+#[cfg(feature = "test-support")]
+pub use members::AddStep;
 pub use net::{Net, NetFactory};
 pub(crate) use number::check_folders;
 pub use number::Numbered;
-use number::{keep_one, refuse_data, Place, NO_NUMBER};
+use number::{keep_one, refuse_data, NumberTold, Place, NO_NUMBER};
 pub use serve::start;
 use serve::*;
 #[cfg(feature = "test-support")]
@@ -647,10 +642,10 @@ pub struct Cluster {
     reshaping: Mutex<()>,
     /// Held, per group led here, while its members are changed.
     changing: Mutex<HashMap<(String, Group), Arc<Mutex<()>>>>,
-    /// `add_node` stands still before it records the node, until let go
-    /// (see `hold_adding`).
+    /// The step `add_node` stands still before, until let go (see
+    /// `hold_adding`).
     #[cfg(feature = "test-support")]
-    adding_held: AtomicBool,
+    adding_held: Mutex<Option<members::AddStep>>,
     /// Per group this node follows: when the leader last wrote to it, and
     /// the log position the leader had committed then.
     contact: Mutex<HashMap<(String, Group), (Instant, u64)>>,
@@ -781,7 +776,7 @@ impl Cluster {
             reshaping: Mutex::new(()),
             changing: Mutex::new(HashMap::new()),
             #[cfg(feature = "test-support")]
-            adding_held: AtomicBool::new(false),
+            adding_held: Mutex::new(None),
             contact: Mutex::new(HashMap::new()),
             tls: std::sync::OnceLock::new(),
             #[cfg(feature = "test-support")]
@@ -865,11 +860,11 @@ impl Cluster {
         self.retire_held.store(held, Ordering::Release);
     }
 
-    /// Holds (or lets go) `add_node` between what it read of the cluster
-    /// and the change it records (tests: another change made meanwhile).
+    /// Holds `add_node` before a step, or lets it go (tests: another change
+    /// made meanwhile, a node that dies there).
     #[cfg(feature = "test-support")]
-    pub fn hold_adding(&self, held: bool) {
-        self.adding_held.store(held, Ordering::Release);
+    pub fn hold_adding(&self, before: Option<members::AddStep>) {
+        *self.adding_held.lock() = before;
     }
 
     /// What this node's member of each group is at, a line each: its state,
@@ -2156,6 +2151,8 @@ pub fn send_cellset(result: CellsetResult, model: &Model) -> Result<CellsetResul
     }
 }
 
+#[cfg(test)]
+mod adding_tests;
 #[cfg(test)]
 mod founding_tests;
 #[cfg(test)]

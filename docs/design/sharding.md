@@ -497,14 +497,28 @@ node left on another release stays out of the cluster until it runs the same one
   configuration names it; a node that started meanwhile, and finds the leaving one neither in its
   configuration nor in the catalog, refuses it, asks the others for the nodes on their way out
   (`Leaving`), and lets it in as it tries again.
-  Both wait (about 15 seconds at most) until every member of a group that can be reached
-  has applied the entry that made the group's members what they are now, and
-  `AddNode` is refused (`503`) where one has not. A member that cannot be reached for two
-  seconds is passed over.
-  A change is recorded in the catalog of every database first, one that a catalog has yet to get
-  from the change before it included, and made in each group after. One that failed
-  halfway is finished by asking for it again, and by the next `AddNode`, which brings every
-  group to what the catalog records before it begins. A membership says which cluster it is and
+  **AddNode** first asks the node at the address for its number: one that does not answer, or whose
+  folder is a node's already, is refused before anything is changed. Then it reserves the next
+  number: the membership is recorded with a higher counter and nothing else changed, in the
+  catalog of every database the cluster is founded in, by name. Only then is the node told the
+  number (`TakeNumber`), with the membership it will be one of, and only once every catalog has
+  recorded that one are the groups changed. So a number is told to one node, once: a node cut off
+  from the others can reserve none, one held up after it reserved one tells a number that nobody
+  counts and that the catalogs refuse, and of two that reserve at once one is refused and begins
+  again. A number whose adding failed is not used. (Told before it was reserved, a number could be
+  given out by a node that had missed that it was in use before; its second holder, with an empty
+  log, gave its vote for the second time.) Numbers end at 65,535, as a transaction's id has 16 bits
+  for them: `AddNode` uses two, `RemoveNode` one, any other change of the nodes one.
+  A node that is one of the cluster's already is told no number: where it holds the one the cluster
+  knows it by, what is left of its adding is finished, and else it is refused (`400`): remove it,
+  empty its data folders, add it again.
+  A change is worked out from what the catalog records, by a node that has the whole catalog and is
+  named in it: what a node was told as it took its number may never have been recorded.
+  One that failed halfway is finished by asking for it again, through any node: every catalog is
+  brought to the newest membership recorded, one that has yet to get the change before it
+  included, and every group to its members. The next change of the nodes does so too. Databases
+  that are not founded yet are left out.
+  A membership says which cluster it is and
   the next number to give (`cluster`, `next`), and every change raises that counter. The catalog
   takes a membership of its own cluster with a higher counter only, and no number goes from one
   node to another: of two changes made at once through two nodes, the later is refused and worked
