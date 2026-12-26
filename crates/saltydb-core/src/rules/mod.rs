@@ -179,6 +179,11 @@ pub mod stats {
         pub pred_evals: u64,
         /// Dense cells per (cube, rule line).
         pub dense_by_rule: std::collections::BTreeMap<(String, usize), u64>,
+        /// Totals gone through for a right, to tell whether a cell under
+        /// them has no value, and the leaves worked out for it (see
+        /// `undefined`).
+        pub undefined_asked: u64,
+        pub undefined_leaves: u64,
         /// Region shapes scanned with their trailing pinned positions open,
         /// and scans answered from them.
         pub open_scans: u64,
@@ -238,7 +243,8 @@ type Memo = FxHashMap<usize, FxHashMap<kernel::MemoKey, (f64, bool, Rests)>>;
 enum Rests {
     OnValues,
     OnUndefined,
-    /// Not known: worked out in a block, whose kernels do not tell.
+    /// Not known: worked out in a block, whose kernels do not tell, or from
+    /// a figure (see `figure`).
     Unknown,
 }
 
@@ -281,18 +287,27 @@ pub(crate) fn for_a_right<R>(f: impl FnOnce() -> R) -> R {
 }
 
 /// Works out a figure over many cells (a total, a `Consolidated...`
-/// function): it is what its value says, and has none where that is NaN. A
-/// cell without a value under it that does not show in it (a leaf's
-/// condition over a circular cell) counts for nothing: figures are worked
-/// out in blocks and kept for every reader, and neither tells. (It counted
-/// for the first who asked, whose right was none, and not for the next, who
-/// found the figure kept.)
-fn figure<R>(f: impl FnOnce() -> R) -> R {
+/// function). It is worked out in blocks and kept for every reader, and
+/// neither tells whether a cell under it has no value where the figure does
+/// not show it (a leaf's condition over a circular cell): for a right
+/// `rests` is asked, and for all else it is not known. (What was met on the
+/// way counts for nothing: it did for the first who asked, whose right was
+/// none, and not for the next, who found the figure kept.)
+fn figure<R>(rests: impl FnOnce(&R) -> Result<bool>, f: impl FnOnce() -> Result<R>) -> Result<R> {
     let (undefined, untold) = rests_from();
     let out = crate::scoped(&FOR_A_RIGHT, false, f);
     UNDEFINED.with(|n| n.set(undefined));
+    // (Nor while the cells of other nodes are only noted.)
+    if !FOR_A_RIGHT.with(Cell::get) || collecting() {
+        UNTOLD.with(|n| n.set(untold + 1));
+        return out;
+    }
     UNTOLD.with(|n| n.set(untold));
-    out
+    let out = out?;
+    if rests(&out)? {
+        note_undefined();
+    }
+    Ok(out)
 }
 
 /// What the evaluation in progress on a thread has worked out so far.
@@ -615,6 +630,9 @@ pub mod tuning {
         }
     }
 }
+
+mod undefined;
+use undefined::*;
 
 mod kernel;
 pub use kernel::kernel_kept_cells;

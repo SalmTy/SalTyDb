@@ -395,7 +395,13 @@ pub(super) fn read_total_inner(model: &Model, cube: &Cube, coords: &[ElementId],
     }
     // (Members summed together may count a leaf twice: looked at here.)
     let unit = weights.iter().all(|w| w.values().all(|x| *x == 1.0));
-    let sum = figure(|| weighted_leaves(model, cube, compiled, &dims, &weights, unit, coords))?;
+    let sum = figure(
+        |_| {
+            let under: Region = weights.iter().map(|w| Some(Arc::new(w.keys().copied().collect()))).collect();
+            rests_beneath(model, cube, compiled, &dims, Under::Leaves(&under), false)
+        },
+        || weighted_leaves(model, cube, compiled, &dims, &weights, unit, coords),
+    )?;
     Ok(CellValue::Number(sum.value()))
 }
 
@@ -627,7 +633,7 @@ pub(super) fn snapshot_read(model: &Model, cube: &Cube, coords: &[ElementId]) ->
 pub(super) fn cell_rv(v: CellValue) -> RV {
     match v {
         CellValue::Number(n) => {
-            if n.is_nan() {
+            if !n.is_finite() {
                 note_undefined();
             }
             RV::Num(n)
@@ -1082,14 +1088,31 @@ pub(super) fn consolidated(ctx: &Ctx<'_>, kind: ConsKind, args: &[CExpr]) -> Res
     }
     // (Without a value where it is NaN: a cell under it has none, or what
     // it names is not there.)
-    Ok(match figure(|| consolidated_figure(ctx, kind, args, &vals))? {
-        RV::Num(v) => cell_rv(CellValue::Number(v)),
-        other => other,
-    })
+    let v = figure(
+        |(_, read): &(f64, Option<(&Cube, Region)>)| {
+            let Some((target, region)) = read else { return Ok(false) };
+            let compiled = ctx.model.compiled_rules(target);
+            let Some(rules) = compiled.as_deref().and_then(|c| c.as_ref().ok()) else { return Ok(false) };
+            let dims = ctx.model.cube_dimensions(target)?;
+            rests_beneath(ctx.model, target, rules, &dims, Under::Leaves(region), true)
+        },
+        || {
+            let mut read = None;
+            Ok((consolidated_figure(ctx, kind, args, &vals, &mut read)?, read))
+        },
+    )?;
+    Ok(cell_rv(CellValue::Number(v.0)))
 }
 
-/// The figure of `consolidated`, its arguments worked out.
-fn consolidated_figure(ctx: &Ctx<'_>, kind: ConsKind, args: &[CExpr], vals: &[RV]) -> Result<RV> {
+/// The figure of `consolidated`, its arguments worked out. `read` is given
+/// the cube and leaves it reads (none where it reads no cell).
+fn consolidated_figure<'m>(
+    ctx: &Ctx<'m>,
+    kind: ConsKind,
+    args: &[CExpr],
+    vals: &[RV],
+    read: &mut Option<(&'m Cube, Region)>,
+) -> Result<f64> {
     let head = if kind == ConsKind::CountUnique { 3 } else { 2 };
     if vals.len() < head {
         return Err(Error::invalid("a Consolidated function needs a flag and a cube name"));
@@ -1102,7 +1125,7 @@ fn consolidated_figure(ctx: &Ctx<'_>, kind: ConsKind, args: &[CExpr], vals: &[RV
     let name = if own { ctx.cube.name().to_string() } else { name };
     // A cube or element that is not there makes an error cell (unlike DB,
     // which reads it as empty), as on the reference server.
-    let Ok(target) = ctx.model.cube(&name) else { return Ok(RV::Num(f64::NAN)) };
+    let Ok(target) = ctx.model.cube(&name) else { return Ok(f64::NAN) };
     let dims = ctx.model.cube_dimensions(target)?;
     let elements = &vals[head..];
     if elements.len() != dims.len() {
@@ -1140,7 +1163,7 @@ fn consolidated_figure(ctx: &Ctx<'_>, kind: ConsKind, args: &[CExpr], vals: &[RV
             _ if own => lookup_leaf(d, &v.as_text()),
             _ => lookup(d, &v.as_text()),
         };
-        let Some(e) = found else { return Ok(RV::Num(f64::NAN)) };
+        let Some(e) = found else { return Ok(f64::NAN) };
         named.push(e);
         // (A leaf under the element with weight 0 is not counted, as
         // on the reference server: the average of a total weighting
@@ -1155,17 +1178,18 @@ fn consolidated_figure(ctx: &Ctx<'_>, kind: ConsKind, args: &[CExpr], vals: &[RV
     // (Nothing to consolidate where every element is a leaf: empty, as on
     // the reference server.)
     if named.iter().zip(dims.iter()).all(|(e, d)| d.element_type(*e) != ElementType::Consolidated) {
-        return Ok(RV::Num(0.0));
+        return Ok(0.0);
     }
     // The elements counted whatever their cells hold: no cell is read for
     // them. (Each was, and its candidates listed: the meters under each
     // of 1,507 totals took 2 s to count.)
     if kind == ConsKind::CountUnique && !skip_empty {
-        return Ok(RV::Num(leaves_counted as f64));
+        return Ok(leaves_counted as f64);
     }
     let total = weights.iter().fold(1.0f64, |a, w| a * w.len() as f64);
     let region: Region =
         weights.iter().map(|w| Some(Arc::new(w.keys().copied().collect::<FxHashSet<ElementId>>()))).collect();
+    *read = Some((target, region.clone()));
     let compiled = ctx.model.compiled_rules(target);
     let rules = compiled.as_deref().and_then(|c| c.as_ref().ok());
     // Kept while the target's cells, what its rules read and the
@@ -1186,7 +1210,7 @@ fn consolidated_figure(ctx: &Ctx<'_>, kind: ConsKind, args: &[CExpr], vals: &[RV
     });
     if let Some(k) = &kept_key {
         if let Some(Some(v)) = CONSOLIDATED_KEPT.read(&k.elements, |m| m.get(k).copied()) {
-            return Ok(RV::Num(v));
+            return Ok(v);
         }
     }
     let parts = region_parts(&region);
@@ -1303,7 +1327,7 @@ fn consolidated_figure(ctx: &Ctx<'_>, kind: ConsKind, args: &[CExpr], vals: &[RV
             kept.insert(k, value);
         });
     }
-    Ok(RV::Num(value))
+    Ok(value)
 }
 
 /// Cells a `Consolidated...` function reads at a time.
@@ -1435,7 +1459,7 @@ pub(super) fn call(ctx: &Ctx<'_>, f: Func, args: &[CExpr]) -> Result<RV> {
             Some((d, e)) => {
                 let attr = text(2)?;
                 match ctx.model.attribute(&d, &attr, e)?.map(std::borrow::Cow::into_owned) {
-                    Some(AttrValue::Number(n)) => RV::Num(n),
+                    Some(AttrValue::Number(n)) => cell_rv(CellValue::Number(n)),
                     Some(AttrValue::Text(t)) => RV::Str(t),
                     None if d.attribute(&attr).is_some_and(|a| a.kind != AttributeKind::Numeric) => {
                         RV::Str(String::new())
@@ -1449,7 +1473,7 @@ pub(super) fn call(ctx: &Ctx<'_>, f: Func, args: &[CExpr]) -> Result<RV> {
             Some((d, e)) => {
                 let attr = text(2)?;
                 match (ctx.model.attribute(&d, &attr, e)?.as_deref(), number) {
-                    (Some(AttrValue::Number(n)), true) => RV::Num(*n),
+                    (Some(AttrValue::Number(n)), true) => cell_rv(CellValue::Number(*n)),
                     (Some(AttrValue::Text(t)), true) => RV::Num(t.trim().parse().unwrap_or(0.0)),
                     // (A number is no text, as on the reference server.)
                     (Some(AttrValue::Number(_)), false) => RV::Str(String::new()),

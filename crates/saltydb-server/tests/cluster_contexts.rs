@@ -709,3 +709,92 @@ fn cell_security_that_reads_another_node_asks_it_once_for_a_grid() {
     let trips = trips() - before;
     assert!((1..=6).contains(&trips), "{trips} round trips for a grid of 301 cells");
 }
+
+/// Rights that read a cube the other node leads where a cell without a
+/// value is beneath what they read, though a number is shown: a leaf worked
+/// out from a circular cell, a total over one, a total of another cube over
+/// that. None at every node, asked first or later, in a grid and one by
+/// one; the right that reads beside them is as its number says.
+#[test]
+fn rights_that_rest_on_a_circular_cell_of_another_node_are_none_at_every_node() {
+    let cl = model_of(true);
+    let a = cl.n(0);
+    let post = |path: &str, body: Value| a.ok(E, "POST", path, body);
+    post(
+        "Dimensions",
+        json!({ "Name": "P", "Hierarchies": [{ "Name": "P",
+            "Elements": [
+                { "Name": "All", "Type": "Consolidated" }, { "Name": "Rest", "Type": "Consolidated" },
+                { "Name": "p1", "Type": "Numeric" }, { "Name": "p2", "Type": "Numeric" }, { "Name": "p3", "Type": "Numeric" }],
+            "Edges": [
+                { "ParentName": "All", "ComponentName": "p1", "Weight": 1 }, { "ParentName": "All", "ComponentName": "p2", "Weight": 1 },
+                { "ParentName": "Rest", "ComponentName": "p2", "Weight": 1 }, { "ParentName": "Rest", "ComponentName": "p3", "Weight": 1 }] }] }),
+    );
+    post("Dimensions", dimension("K", &["loop", "hide", "far", "near"]));
+    for cube in ["F0", "F1"] {
+        post("Cubes", json!({ "Name": cube, "Dimensions@odata.bind": ["Dimensions('P')", "Dimensions('K')"] }));
+    }
+    let shard = |cube: &str| a.registry.get(E).unwrap().model().cube(cube).unwrap().shard();
+    if shard("F0") == shard("F1") {
+        post("Cubes('F1')/saltydb.MoveToShard", json!({ "Shard": 1 - shard("F0") }));
+        let staging = format!("{}F1", saltydb_core::MOVING_PREFIX);
+        retry("the move", || {
+            let moving = cl.nodes.iter().any(|n| n.registry.get(E).unwrap().model().cube(&staging).is_ok());
+            if moving {
+                Err("moving".into())
+            } else {
+                Ok(())
+            }
+        });
+    }
+    // (Each reads its own cells, and totals of the other's. One of C0 and
+    // C1 is led by the node that leads F0, the other is not.)
+    for (cube, other) in [("F0", "F1"), ("F1", "F0")] {
+        let text = format!(
+            "['p1', 'loop'] = N: ['loop'] + 1; ['hide'] = N: IF(['loop'] > 0, 9, 5); \
+             ['far'] = N: DB('{other}', 'All', 'hide'); ['near'] = N: DB('{other}', 'Rest', 'hide');"
+        );
+        a.ok(E, "PATCH", &format!("Cubes('{cube}')"), json!({ "Rules": text }));
+    }
+    post("Groups", json!({ "Name": "G" }));
+    post("Users", json!({ "Name": "u", "Password": "pw", "Groups@odata.bind": ["Groups('G')"] }));
+    for cube in ["C0", "C1"] {
+        let sec = format!("}}CellSecurity_{cube}");
+        post("Cubes", json!({ "Name": sec, "Dimensions@odata.bind": ["Dimensions('R')", "Dimensions('}Groups')"] }));
+    }
+    cl.settle();
+    let set = |i: usize, user: &str, pw: &str| *cl.n(i).as_user.lock().unwrap() = Some((user.into(), pw.into()));
+    let grid = |cube: &str| {
+        format!("SELECT {{[M].[M].[v]}} ON 0, {{[R].[R].[r1], [R].[R].[r2], [R].[R].[r3]}} ON 1 FROM [{cube}]")
+    };
+    for (closed, open) in [
+        (("p1", "hide"), ("p2", "hide")),
+        (("All", "hide"), ("Rest", "hide")),
+        (("Rest", "far"), ("All", "near")),
+        (("p3", "far"), ("p1", "near")),
+    ] {
+        set(0, "admin", ADMIN_PASSWORD);
+        let right = |(p, k): (&str, &str)| format!("S: IF(DB('F0', '{p}', '{k}') > 100, 'NONE', 'WRITE');");
+        for cube in ["C0", "C1"] {
+            let text = format!("['r1'] = {0} ['r2'] = {0} ['r3'] = {1}", right(closed), right(open));
+            a.ok(E, "PATCH", &format!("Cubes('%7DCellSecurity_{cube}')"), json!({ "Rules": text }));
+        }
+        cl.settle();
+        set(0, "u", "pw");
+        set(1, "u", "pw");
+        for asked in 0..2 {
+            for (cube, plus) in [("C0", 0), ("C1", 10)] {
+                for i in 0..2 {
+                    let at = format!("{closed:?}: {cube} at node {}, asked {asked}", IDS[i]);
+                    let n = cl.n(i);
+                    let want = [Value::Null, Value::Null, json!(3 + plus)];
+                    assert_eq!(n.values(E, "", &grid(cube)), want, "{at}");
+                    let (r, status) = [("r1", 400), ("r3", 204)][asked];
+                    let body = json!({ "Cells": [{ "Tuple": [r, "v"] }], "Value": 3 + plus });
+                    let (s, v) = n.call(E, "POST", &format!("Cubes('{cube}')/{SCHEMA_ALIAS}.Update"), body);
+                    assert_eq!(s, status, "{at}: {r}: {v}");
+                }
+            }
+        }
+    }
+}

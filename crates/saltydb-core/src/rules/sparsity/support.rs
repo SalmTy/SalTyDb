@@ -369,8 +369,10 @@ fn source_texts(
     let rules: Vec<&CStmt> = compiled
         .map(|c| c.statements.iter().filter(|s| matches!(s.qualifier, Qualifier::Str)).collect())
         .unwrap_or_default();
+    // (Text that may rest on a cell without a value is not followed: see
+    // `undefined`.)
     let stored = cube.holds_text();
-    if !stored && rules.is_empty() {
+    if !stored && rules.is_empty() || doubting() {
         return Ok(Some(Vec::new()));
     }
     // (The element of the last dimension says whether a cell is text.)

@@ -483,10 +483,11 @@ enum Said {
 
 /// Reads a cell of a security cube, and whether a rule gives it. `None`
 /// where it cannot be told, which is logged: its read fails, or its rule
-/// goes round in a circle or reads a cell that has no value (the text it
-/// gives then is as if that cell were empty).
+/// goes round in a circle or reads a cell that has no value, itself or
+/// beneath a total it reads (the text it gives then is as if that cell were
+/// empty).
 fn read_right(model: &Model, cube: &Cube, key: &[ElementId]) -> Option<(CellValue, bool)> {
-    const UNDEFINED: &str = "its rule is circular or reads a cell that has no value";
+    const UNDEFINED: &str = "its rule is circular or reads a cell that has no value, itself or beneath a total";
     let (before, _) = crate::rules::undefined_read();
     let read = crate::rules::for_a_right(|| model.read_cell_ex(cube, key));
     match read {
@@ -495,7 +496,7 @@ fn read_right(model: &Model, cube: &Cube, key: &[ElementId]) -> Option<(CellValu
             tell_failed(model, cube, key, &e.to_string());
             None
         }
-        Ok((CellValue::Number(n), _)) if n.is_nan() => {
+        Ok((CellValue::Number(n), _)) if !n.is_finite() => {
             tell_failed(model, cube, key, UNDEFINED);
             None
         }

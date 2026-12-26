@@ -209,39 +209,129 @@ fn a_right_that_rests_on_a_circular_cell_is_none_each_time() {
     assert_eq!(got, [Value::Null, Value::Null, Value::Null, Value::Null, json!(5), json!(3)]);
 }
 
-/// A right that rests on a total is what the total's value says, whoever
-/// asked for the total before: a total that shows a number is that number,
-/// one that has none (a circular cell under it) gives no right.
+/// Cube Flags as `flags` makes it, with the total Rest of b and c beside
+/// Tot: nothing beneath Rest goes round.
+fn flags_and_totals(s: &Server) {
+    flags(s);
+    let rest = |path: &str, body: Value| admin(s, "POST", &format!("Dimensions('A')/Hierarchies('A')/{path}"), body);
+    rest("Elements", json!({ "Name": "Rest", "Type": "Consolidated" }));
+    for child in ["b", "c"] {
+        rest("Edges", json!({ "ParentName": "Rest", "ComponentName": child, "Weight": 1 }));
+    }
+}
+
+/// The figures of Flags under a total that a security rule may read.
+const FIGURES: [&str; 5] = [
+    "DB('Flags', '{}', 'hide')",
+    "DB('Flags', '{}', 'loop')",
+    "ConsolidatedMax(0, 'Flags', '{}', 'hide')",
+    "ConsolidatedAvg(0, 'Flags', '{}', 'hide')",
+    "ConsolidatedMax(0, 'Flags', '{}', 'loop')",
+];
+
+/// A right that reads a total with a cell without a value beneath it (a
+/// circular one) is none, though the total shows a number, in a grid and
+/// one by one, whoever asked for the total before; beside it one that reads
+/// a total without such a cell is what its number says.
 #[test]
-fn a_right_that_rests_on_a_total_is_the_same_each_time() {
+fn a_right_that_rests_on_a_total_over_a_circular_cell_is_none_each_time() {
     let s = secured_cells();
-    flags(&s);
-    let total = |k: &str| {
-        values_at(
-            &s,
-            "",
-            &[("Authorization", &auth("Admin"))],
-            &format!("SELECT {{[A].[A].[Tot]}} ON 0 FROM [Flags] WHERE ([K].[K].[{k}])"),
-        )
+    flags_and_totals(&s);
+    let total = |of: &str| {
+        let q = format!("SELECT {{[A].[A].[{of}]}} ON 0 FROM [Flags] WHERE ([K].[K].[hide])");
+        values_at(&s, "", &[("Authorization", &auth("Admin"))], &q)
     };
-    let (direct, max, average) = (
-        "DB('Flags', 'Tot', '{}')",
-        "ConsolidatedMax(0, 'Flags', 'Tot', '{}')",
-        "ConsolidatedAvg(0, 'Flags', 'Tot', '{}')",
-    );
-    for figure in [direct, max, average] {
-        for k in ["hide", "loop"] {
-            // (The largest passes over what has no value: a number.)
-            let a = if k == "hide" || figure == max { json!(1) } else { Value::Null };
-            let figure = figure.replace("{}", k);
-            rules(&s, "Flags", "['a', 'loop'] = N: ['loop'] + 1; ['hide'] = N: IF(['loop'] > 0, 9, 5);");
-            rules(&s, SEC, &format!("['a'] = S: IF({figure} > 5, 'NONE', '');"));
-            let first = row(&s, "u1");
-            assert_eq!(total(k), [if k == "hide" { json!(5) } else { Value::Null }]);
-            for n in 1..4 {
-                assert_eq!(row(&s, "u1"), first, "{figure}: asked {n} times before");
+    for (i, figure) in FIGURES.iter().enumerate() {
+        // (Other rules each time: nothing is kept of the one before.)
+        let low = 5 + i;
+        rules(&s, "Flags", &format!("['a', 'loop'] = N: ['loop'] + 1; ['hide'] = N: IF(['loop'] > 0, 9, {low});"));
+        let right = |of: &str| format!("S: IF({} > 100, 'NONE', 'WRITE');", figure.replace("{}", of));
+        rules(&s, SEC, &format!("['a'] = {0} ['b'] = {0} ['c'] = {1}", right("Tot"), right("Rest")));
+        if i % 2 == 0 {
+            // (Read before: at a and b, less that at c; b and c under Rest.)
+            assert_eq!((total("Tot"), total("Rest")), (vec![json!(low)], vec![json!(2 * low)]));
+        }
+        for n in 0..2 {
+            let c = if n == 0 { json!(3) } else { json!(9) };
+            assert_eq!(row(&s, "u1"), [Value::Null, Value::Null, c], "{figure}: asked {n} times before");
+            assert_eq!([write(&s, "u1", "b"), write(&s, "u1", "c")], [400, 204], "{figure}: asked {n} times before");
+        }
+        assert_eq!(row(&s, "Admin"), [json!(1), json!(2), json!(9)]);
+        admin(&s, "POST", &format!("Cubes('C')/{SCHEMA_ALIAS}.Update"), update("c", "v", 3));
+    }
+    // Another group's right counts.
+    let closed = "S: IF(DB('Flags', 'Tot', 'hide') > 100, 'NONE', 'WRITE')";
+    rules(&s, SEC, &format!("['a', 'G1'] = {closed}; ['a', 'G2'] = S: 'READ';"));
+    add_user(&s, "u3", &["G1", "G2"]);
+    assert_eq!(row(&s, "u1")[0], Value::Null);
+    assert_eq!(row(&s, "u3")[0], json!(1));
+}
+
+/// An overlay that rests on such a total locks, and a capability is denied.
+#[test]
+fn an_overlay_and_a_capability_that_rest_on_a_total_over_a_circular_cell() {
+    let s = guarded();
+    flags_and_totals(&s);
+    admin(&s, "POST", "Dimensions", dimension("}SecurityOverlay", "OverlayData:S", ""));
+    admin(&s, "POST", "Cubes", cube("}SecurityOverlayGlobal_C", &["A", "}SecurityOverlay"]));
+    for figure in FIGURES {
+        let lock = |of: &str| format!("S: IF({} > 100, '1', '');", figure.replace("{}", of));
+        rules(&s, "%7DSecurityOverlayGlobal_C", &format!("['a'] = {} ['b'] = {}", lock("Tot"), lock("Rest")));
+        for _ in 0..2 {
+            assert_eq!((write(&s, "u1", "a"), write(&s, "u1", "b")), (400, 204), "{figure}");
+        }
+        assert_eq!(write(&s, "Admin", "a"), 204);
+        let grant = |of: &str| format!("S: IF({} > 100, 'DENY', 'GRANT');", figure.replace("{}", of));
+        rules(
+            &s,
+            "%7DCapabilities",
+            &format!(
+                "['UseSandbox', 'EXECUTE', 'G1'] = {} ['UseSandbox', 'EXECUTE', 'G2'] = {}",
+                grant("Tot"),
+                grant("Rest")
+            ),
+        );
+        for (user, made) in [("u1", 400), ("u2", 201), ("u1", 400)] {
+            let a = s.by(user, "POST", "Sandboxes", json!({ "Name": "S" }));
+            assert_eq!(a.status == 201, made == 201, "{figure}: {user}: {}", a.text);
+            if made == 201 {
+                assert!(s.by(user, "DELETE", "Sandboxes('S')", Value::Null).status < 300);
             }
-            assert_eq!(first[0], a, "{figure}");
+        }
+    }
+}
+
+/// A circle that is there in a sandbox alone, by a switch written in it:
+/// the right is none in the sandbox and as the total says outside it, asked
+/// in either first; and the other way round.
+#[test]
+fn a_right_over_a_total_is_a_sandboxs_own() {
+    let s = secured_cells();
+    flags_and_totals(&s);
+    admin(&s, "POST", "Dimensions('K')/Hierarchies('K')/Elements", json!({ "Name": "on", "Type": "Numeric" }));
+    rules(&s, "Flags", "['a', 'loop'] = N: IF(['on'] = 1, ['loop'], 1); ['hide'] = N: IF(['loop'] > 0, 9, 5);");
+    rules(&s, SEC, "['a'] = S: IF(DB('Flags', 'Tot', 'hide') > 100, 'NONE', 'READ');");
+    assert_eq!(s.by("u1", "POST", "Sandboxes", json!({ "Name": "S" })).status, 201);
+    let shown = |inside: bool| {
+        let query = if inside { "&!sandbox=S" } else { "" };
+        let q = json!({ "MDX": "SELECT {[A].[A].[a]} ON 0 FROM [C] WHERE ([M].[M].[v])" });
+        s.by("u1", "POST", &format!("ExecuteMDX?$expand=Cells($select=Value){query}"), q).body["Cells"][0]["Value"]
+            .clone()
+    };
+    let switch = |inside: bool, on: u8| {
+        let query = if inside { "?!sandbox=S" } else { "" };
+        let a = s.by("u1", "POST", &format!("Cubes('Flags')/{SCHEMA_ALIAS}.Update{query}"), update("a", "on", on));
+        assert_eq!(a.status, 204, "{}", a.text);
+    };
+    for first in [false, true] {
+        for (base, own) in [(0, 1), (1, 0), (0, 0)] {
+            switch(false, base);
+            switch(true, own);
+            for inside in [first, !first, first] {
+                let circle = if inside { own } else { base } == 1;
+                let want = if circle { Value::Null } else { json!(1) };
+                assert_eq!(shown(inside), want, "inside {inside}, base {base}, own {own}");
+            }
         }
     }
 }

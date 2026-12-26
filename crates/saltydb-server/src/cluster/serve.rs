@@ -562,6 +562,7 @@ pub(super) fn handle(cluster: &Cluster, msg: Msg) -> Result<Msg> {
     let kind = match &msg {
         Msg::Execute { .. } | Msg::LockCube { .. } => Some(Kind::Write),
         Msg::ReadCells { .. }
+        | Msg::ReadCellsTelling { .. }
         | Msg::LeafCells { .. }
         | Msg::ExecuteMdx { .. }
         | Msg::CubeCells { .. }
@@ -694,6 +695,20 @@ pub(super) fn answer(cluster: &Cluster, msg: Msg) -> Result<Msg> {
                 })
             })?;
             Msg::CellsAt { cells, positions: db.positions_read(&pin) }
+        }
+        Msg::ReadCellsTelling { db, cube, coords, catalog } => {
+            let db = cluster.database(&db)?;
+            db.await_catalog(catalog)?;
+            let pin = saltydb_core::ReadPin::default();
+            let model = db.model();
+            let c = model.cube(&cube)?;
+            if !db.leads(c) || !pin.run(|| db.serves_reads(c)) {
+                return Ok(cluster.not_led(db.name(), c.shard()));
+            }
+            let told = pin.run(|| db.routed(|| saltydb_core::rules::read_telling(&model, c, &coords.refs())))?;
+            let undefined = told.iter().enumerate().filter(|(_, (_, none))| *none).map(|(i, _)| i as u32).collect();
+            let cells = told.into_iter().map(|(v, _)| v).collect();
+            Msg::CellsToldAt { cells, undefined, positions: db.positions_read(&pin) }
         }
         Msg::LeafCells { db, cube, under, catalog } => {
             let db = cluster.database(&db)?;

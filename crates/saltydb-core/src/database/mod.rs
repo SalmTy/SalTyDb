@@ -133,6 +133,19 @@ pub trait Remote: Send + Sync {
     }
     /// Reads cells of a cube from the leader of its shard.
     fn read_cells(&self, database: &str, shard: u32, cube: &str, coords: Places) -> Result<Vec<CellValue>>;
+    /// Reads cells of a cube for a right, from the leader of its shard:
+    /// each value, and whether it rests on a cell that has none (see
+    /// [`crate::rules::read_telling`]).
+    fn read_cells_telling(
+        &self,
+        database: &str,
+        shard: u32,
+        cube: &str,
+        coords: Places,
+    ) -> Result<Vec<(CellValue, bool)>> {
+        let _ = (database, shard, coords);
+        Err(Error::invalid(format!("cells of '{cube}' are read for a right on the node that leads the cube's shard")))
+    }
     /// Reads cells of a cube as a sandbox (owner, name, and the revision
     /// the asking node saw) shows them, from the leader of its shard.
     fn read_cells_in_sandbox(
@@ -306,24 +319,6 @@ impl crate::mdx::CellSource for Database {
     }
 }
 
-impl crate::rules::CellRouter for Database {
-    fn read(&self, model: &Model, cube: &Cube, coords: &[ElementId]) -> Result<CellValue> {
-        self.read_one(model, cube, coords)
-    }
-
-    fn read_many(&self, model: &Model, cube: &Cube, coords: Places) -> Result<Vec<CellValue>> {
-        self.read_cells(model, cube, coords)
-    }
-
-    fn shared(&self) -> Option<Arc<dyn crate::rules::CellRouter + Send + Sync>> {
-        Database::shared(self).map(|db| db as Arc<dyn crate::rules::CellRouter + Send + Sync>)
-    }
-
-    fn local(&self, cube: &Cube) -> bool {
-        self.serves_reads(cube)
-    }
-}
-
 /// Result of a remote transaction.
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct RemoteExecuted {
@@ -367,6 +362,7 @@ mod apply;
 mod changes;
 mod moves;
 mod owners;
+mod router;
 pub use owners::{Holder, ShardOwners};
 mod shards;
 mod snapshots;
@@ -1195,11 +1191,22 @@ impl Database {
     /// Reads cells of a cube this node does not serve the reads of from the
     /// node that does, one value per place.
     fn read_remote(&self, cube: &Cube, coords: Places) -> Result<Vec<CellValue>> {
+        self.ask_remote(cube, coords, |remote, coords| {
+            remote.read_cells(self.name(), cube.shard(), cube.name(), coords)
+        })
+    }
+
+    fn ask_remote<V>(
+        &self,
+        cube: &Cube,
+        coords: Places,
+        read: impl FnOnce(&dyn Remote, Places) -> Result<Vec<V>>,
+    ) -> Result<Vec<V>> {
         let remote = self.remote.read().clone().expect("a node that does not serve a cube's reads has others");
         self.refuse_if_unfinished(cube.shard())?;
         self.remote_reads.fetch_add(1, Ordering::Relaxed);
         let n = coords.len();
-        let values = remote.read_cells(self.name(), cube.shard(), cube.name(), coords)?;
+        let values = read(&*remote, coords)?;
         if values.len() != n {
             return Err(Error::Remote("remote read returned the wrong number of values".into()));
         }

@@ -324,8 +324,8 @@ server: a client obtains the token from the provider and sends it.
 As on the reference server, `}Capabilities` (`}Features` x `}Permissions` x `}Groups`) grants
 or takes away features per group, with the cell at permission `EXECUTE`: `GRANT` or `DENY`. A
 group's `GRANT` gives the feature; otherwise a group's `DENY` takes it away; an empty cell grants
-it. A cell that cannot be worked out (its rule fails or is circular, or the cube's rules do not
-compile) counts as `DENY`. `ADMIN` has every feature. The cube appears with the security objects.
+it. A cell that cannot be worked out (its rule fails, is circular or rests on a cell without a
+value, or the cube's rules do not compile) counts as `DENY`. `ADMIN` has every feature. The cube appears with the security objects.
 
 | Feature | Takes away |
 | --- | --- |
@@ -460,13 +460,27 @@ security does not reach `DataAdmin` on the reference server, an entry for it inc
 * consolidations still include restricted cells;
 * rules on the cell security cube work as on any cube; `!}Groups` is the group the right is
   asked for (`['Bonus'] = S: IF(!}Groups @= 'Payroll', 'READ', 'NONE');`), in every security cube;
-* a right that cannot be worked out is `NONE`: a cell whose rule fails, is circular, reads a cell
-  that has no value (a circular one), itself or through the rules of the cells it reads, or gives
-  a number, and every cell where the cube's rules do not compile. A total the rule reads (or a
-  `Consolidated...` function, or a cell of a cube another node of a cluster leads) is its value:
-  one that shows no value makes the right `NONE`, one that shows a number is that number, whatever
-  the cells under it were worked out from. (Another group's right at the cell counts as always.) The event log names the cube
-  and a cell, once a minute a cube.
+* a right that cannot be worked out is `NONE`: a cell whose rule fails, is circular or gives a
+  number, and every cell where the cube's rules do not compile. (Another group's right at the cell
+  counts as always, and administrators are not held back.) The event log names the cube and a cell,
+  once a minute a cube;
+* so is a right that rests on a cell without a value (a circular one, or an
+  [error cell](rules.md)) wherever that cell is: one the rule reads, one that the rules of the cells
+  it reads lead to, or one beneath a total or a `Consolidated...` function it reads, though the
+  total shows a number (a leaf's `IF(['Loop'] > 0, 9, 5)` is 5 where `Loop` goes round in a
+  circle). It is the same for everyone who asks and each time, in a sandbox by the sandbox's cells,
+  and at every node of a cluster. What lies beneath a child of weight 0 is no part of the total.
+  Overlays and capabilities follow the same: such a cell locks, or is a `DENY`.
+
+What a right over a large total costs is worked out from the rules first: where no rule beneath the
+total can pass over a cell without a value, only the total is read. That is so for sums, for
+conditions over cells that always have a value (stored ones, and those worked out from them with
+`+`, `-`, `*`, `\` and the like), and for balances carried forward along the elements of one or two
+dimensions. Otherwise the leaves that can lead to such a cell are gone through, once until something
+they read is written, and after a write those the write leads to. Of a total with more than about
+four million such leaves it is not told, and the right is `NONE`: let the rule read a smaller total,
+or a cell that a process writes. (A number too large to hold, made by `+`, `-` or `*` alone, is
+found where it shows in the total, not where a rule passes over it.)
 
 What a `NONE` cell hides is its value where it is shown, not everything that follows from it, as
 on the reference server. A total the user may read includes the cells below it that they may

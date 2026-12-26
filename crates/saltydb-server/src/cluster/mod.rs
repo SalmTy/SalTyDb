@@ -199,6 +199,21 @@ enum Msg {
         cells: Vec<CellValue>,
         positions: Vec<(u32, u64)>,
     },
+    /// As `ReadCells`, for a right: answered `CellsToldAt`.
+    ReadCellsTelling {
+        db: String,
+        cube: String,
+        coords: Places,
+        catalog: u64,
+    },
+    /// `undefined`: the places (in order) of the cells that rest on one
+    /// that has no value (see `saltydb_core::rules::read_telling`).
+    CellsToldAt {
+        #[serde(with = "saltydb_core::columns::values")]
+        cells: Vec<CellValue>,
+        undefined: Vec<u32>,
+        positions: Vec<(u32, u64)>,
+    },
     /// Answered `LeavesAt`, as `ReadCells` is.
     LeafCells {
         db: String,
@@ -2002,6 +2017,28 @@ impl Remote for Cluster {
 
     fn read_cells(&self, database: &str, shard: u32, cube: &str, coords: Places) -> Result<Vec<CellValue>> {
         self.read_cells_from(database, shard, cube, coords, None)
+    }
+
+    fn read_cells_telling(
+        &self,
+        database: &str,
+        shard: u32,
+        cube: &str,
+        coords: Places,
+    ) -> Result<Vec<(CellValue, bool)>> {
+        let catalog = self.catalog_seen(database);
+        let msg = || Msg::ReadCellsTelling { db: database.into(), cube: cube.into(), coords: coords.clone(), catalog };
+        self.route(database, Some(shard), true, &msg(), msg, |m| match m {
+            Msg::CellsToldAt { cells, undefined, positions } => {
+                self.saw_positions(database, &positions);
+                let mut told: Vec<(CellValue, bool)> = cells.into_iter().map(|v| (v, false)).collect();
+                for i in undefined {
+                    told.get_mut(i as usize)?.1 = true;
+                }
+                Some(told)
+            }
+            _ => None,
+        })
     }
 
     fn read_cells_in_sandbox(

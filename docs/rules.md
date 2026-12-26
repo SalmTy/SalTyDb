@@ -69,6 +69,10 @@ checkpointed and replicated like other model changes.
   well, as on the reference server: the read succeeds and the cells of the cycle, and every total
   holding them, show empty. Leaf cycles are found on the evaluation stack; cycles through
   consolidations run out of depth (5,000 nested evaluations) and give the same.
+* **A rule can pass over a cell without a value** (an error cell, a circular one): by a comparison,
+  a factor of 0, `ConsolidatedMax`. The cell it gives, and the totals over that, then show a number.
+  Queries show that number; a rule of a security cube that reads it gives no right (see
+  [security](security.md#cell-security)).
 * `STET` falls back to the stored (or consolidated) value; the cell is then not rule-derived.
   `CONTINUE` tries the next statement whose area holds the cell (under the same qualifier test);
   past the last one a leaf is its stored value and a consolidated cell the sum of its leaves,
