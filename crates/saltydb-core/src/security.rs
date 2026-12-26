@@ -1102,7 +1102,7 @@ const CELL_SCAN_AFTER: usize = 64;
 
 /// A security cube of at most this many stored rights is read in one pass
 /// when first asked whether it hides anything (it usually hides nothing
-/// from the user, and a query then reads its cells as an administrator's).
+/// from the user, and a query then need not ask about each cell).
 const CELL_SCAN_AT_ONCE: usize = 1 << 16;
 
 /// A user's cell security on one cube, resolved once (see

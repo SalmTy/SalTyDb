@@ -505,7 +505,9 @@ the members the user may see, on an axis and in a formula alike, by whatever roa
 hidden from the user are worked out over the others. A total among them that the user may see has
 everybody's value. So are the members of the set left out whose own cell is hidden by cell security:
 `Sum({[North], [South]}, [Sales])` is the sales of North where those of South are hidden, and so is
-`Sum({[North], [South]}, [Sales] - [Cost])` the margin of North where either is. And where a set is
+`Sum({[North], [South]}, [Sales] - [Cost])` the margin of North where either is; `Aggregate` of a
+set is then the sum of the other cells, for a ratio by a rule the sum of their ratios (see
+[MDX](mdx.md)). And where a set is
 made by the values of cells (`Filter`, `Order`, `TopCount`, `TopSum`, `NonEmpty`), such a cell
 counts as empty in the condition, in a formula as on an axis (`NonEmpty` keeps a hidden cell that
 holds a value, as `NON EMPTY` does): `Count(Filter(...))` is the number of rows the user would be

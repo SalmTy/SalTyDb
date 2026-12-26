@@ -259,8 +259,12 @@ The set is summed instead, tuple by tuple, in the cases that are no total:
 tuples that are not every combination of their members, a set with a
 calculated member in it, an aggregate beside a calculated member that is no
 aggregate, `Aggregate(<set>, <expression>)`, a set over a hierarchy outside
-the cube, a user who may not read every cell of the set's members (those cells
-are left out). Cells hidden elsewhere in the cube change nothing.
+the cube, a user who may not read every cell of the set's members. For that user
+`Aggregate(<set>)` is the sum of the other cells, not the cell at a total of
+them: where a rule gives a ratio, the sum of their ratios, a figure only that
+user is shown. Cells hidden elsewhere in the cube change nothing. (Members
+hidden from the user are in no set: the aggregate is the cell at the total of
+the others.)
 
 `NON EMPTY` keeps an aggregate by its cells, like any other member, and gives
 the same rows and columns on every run.
@@ -417,8 +421,8 @@ sets the format of the cells it calculates.
   hidden cell of one of its members counts as empty in it, on an axis and in a formula.
   A cube an expression names (`[cube].(tuple)`, `LookupCube`) is read with the same rights
   as the cube of a query: without `READ` on it the query fails (`400`, code 65,
-  `ObjectSecurityNoReadRights`), and a cell that cell security hides is empty there, by the
-  query's own cube's name as well.
+  `ObjectSecurityNoReadRights`), and a formula that reads a cell that cell security hides there
+  gives nothing, by the query's own cube's name as well.
 * **Short-circuiting:** operators that need only a prefix pass that limit down. For example,
   `Head(Filter(set, condition), 5)` stops evaluating `condition` after five matching members
   (counted after security filtering). `Subset` and literal sets behave the same way.
@@ -432,7 +436,7 @@ sets the format of the cells it calculates.
   out then, each of the two once, with the rules as they are at that time. A query of another
   database's cube (`FROM [database].[cube]`) works them out with its cells.
 * **Cell security** costs a query nothing where the user's groups are given `READ` or more
-  wherever they are given anything: the query then reads as an administrator's. A cellset is
+  wherever they are given anything: no cell is then asked about. A cellset is
   marked by the rights read in one pass over the security cube (kept for the next requests
   while the security cube does not change), not cell by cell.
 
@@ -502,9 +506,9 @@ FROM [Sales]
 * Not available inside a set expression run without a cube (`ExecuteMDXSetExpression`), nor in
   a query a cluster hands to another node.
 
-The caller's rights in the other database apply, as described next. A cell that cell security
-there hides reads as empty, and an expression within the tuple that names another cube of that
-database is refused where the user may not read it, as in a query run there.
+The caller's rights in the other database apply, as described next. A formula that reads a
+cell that cell security there hides gives nothing, and an expression within the tuple that names
+another cube of that database is refused where the user may not read it, as in a query run there.
 
 ### Rights
 

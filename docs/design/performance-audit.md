@@ -1172,7 +1172,7 @@ the model and its answers are the test `zero_suppression` (`saltydb-core`).
 | `ViewZeroOut` | Stored cells no rule gives | The stored cells | n/a | Yes | below |
 | Cell `$filter` (`Value ne null`, `ne 0`, `gt 0`, `ne ''`) | The value of the cellset's cell | The cellset | Yes | Yes | not measured: a pass over cells already made |
 | Sandbox | The sandbox's value over the base | The overlay's cells are in every scan above | Yes | Yes | not measured separately |
-| Cell security | Rows: the value held. Expressions: empty | n/a | Yes, after the fix below | Yes | a lookup per cell read, only for users with a `}CellSecurity_` cube |
+| Cell security | Rows: the value held. Conditions, orders and sets: empty. Formulas: nothing (the reference server: empty) | n/a | Yes, after the fix below | Yes | a lookup per cell read, only for users with a `}CellSecurity_` cube |
 | Spreading through a suppressed cellset | The cube's cells, not the cellset's rows | n/a | n/a | Yes | not measured |
 
 ### Found and fixed
@@ -1190,9 +1190,12 @@ Each was shown by a failing test first.
    of the suppression pass.
 3. **`Count(set, EXCLUDEEMPTY)` counted empty strings** (16 of 16 where 2 hold text).
 4. **Cell security: expressions read hidden cells.** `Filter`, `TopCount` and calculated members
-   read a cell the user may not read as it is, which told its value. They read it as empty now
-   (the reference server's answer); grids with calculated members take the cell-by-cell path for
-   such users, so every read is checked. Users without cell security on the cube pay nothing.
+   read a cell the user may not read as it is, which told its value. They read it as empty then
+   (the reference server's answer), and grids with calculated members took the cell-by-cell path
+   for such users. Since: a formula that reads such a cell gives nothing (conditions and orders
+   still take it as empty), and those grids are worked out in blocks for everybody, each cell the
+   formulas read asked about once (200,000 calculated cells, a third of the rows hidden: 770 ms
+   before, 50 after). Users without cell security on the cube pay nothing.
 5. **An axis emptied by `Filter` or `NonEmpty` put its dimension on the slicer.**
 6. **View extracts** (one change to `ti/source.rs`):
    * With rules in the cube and the settings a view starts with, every combination of the view's

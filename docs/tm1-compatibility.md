@@ -257,9 +257,9 @@ of the engine (`zero_suppression`).
 * Spreading through a zero-suppressed cellset (`P`, `S`, `R`, `C` at a total) reaches the same
   cells as through the whole grid: the rows suppression left out take part.
 * Cell security: `NON EMPTY` and `NonEmpty` keep the row of a cell the user may not read (it
-  counts by the value it holds; its cells are shown empty). Conditions, orders and
-  functions over a set take such a cell as empty: a `Filter` on its value, a `TopCount` by it, a
-  `Sum` over it. A formula that reads it as a value (`[a] + [b]`, `IIF([b] > 0, ...)`) gives
+  counts by the value it holds; its cells are shown empty). Conditions and orders
+  take such a cell as empty (a `Filter` on its value, a `TopCount` by it), and a function over a
+  set (`Sum`) leaves out the member whose own cell it is. A formula that reads it as a value (`[a] + [b]`, `IIF([b] > 0, ...)`) gives
   nothing; the reference server works it out with the cell as empty.
 * A native view as a process's data source: empty and consolidated cells are skipped and rule
   values given unless the `ViewExtractSkip...Set` functions say otherwise, and what they say is kept

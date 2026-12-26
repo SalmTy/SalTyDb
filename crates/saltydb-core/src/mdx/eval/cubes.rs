@@ -197,8 +197,8 @@ impl<'a> Evaluator<'a> {
     /// A cell of a cube by its elements, read once per query (and asked for
     /// with the others when cells are read ahead).
     pub(super) fn read_named(&mut self, target: &Arc<Cube>, ids: Vec<ElementId>) -> Result<V> {
-        // A cell the user may not read is empty to an expression, by its
-        // cube's name as by its members alone (see `cell`).
+        // A cell the user may not read is hidden by its cube's name as by
+        // its members alone (see `cell`).
         if self.named_cube(target)? && self.filter.cell_hidden(target, &ids) {
             return self.hidden_in(target, &ids, &[]);
         }

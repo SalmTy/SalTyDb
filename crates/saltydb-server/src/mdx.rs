@@ -660,7 +660,8 @@ pub(crate) fn apply_cell_security(
 
 /// The cells the caller may not read show no value (cell security, and a
 /// control cube read with its values masked); those cell security leaves
-/// below `WRITE` are read-only. Done as the query runs: values depend on it.
+/// below `WRITE` are read-only. Done as the query runs: what a
+/// cellset shows is settled then.
 fn hide_cells(model: &saltydb_core::Model, cube: &saltydb_core::Cube, cells: &mut saltydb_core::mdx::Cells) {
     let n = cells.len();
     let p = crate::rest::principal();

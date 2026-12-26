@@ -590,12 +590,13 @@ impl mdx::MemberFilter for Hides {
     }
 }
 
-/// A cell the user may not read is empty to the expressions of a query:
-/// a filter on its value, a `TopCount` by it and a calculated member over
-/// it do not tell what it holds. Zero suppression keeps its row (the
-/// cells are shown empty by the server). Both as on the reference server.
+/// What a cell the user may not read holds is not told by a query's
+/// expressions: a filter on its value and a `TopCount` by it take it as
+/// empty, a calculated member over it gives nothing. Zero suppression keeps
+/// its row, as on the reference server (the cells are shown empty by the
+/// server).
 #[test]
-fn cells_a_user_may_not_read_are_empty_to_expressions() {
+fn cells_a_user_may_not_read_are_not_told_by_expressions() {
     let (_d, db) = racks();
     let model = db.model();
     let nook = model.dimension("Nook").unwrap();

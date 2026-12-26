@@ -189,8 +189,8 @@ fn rights_that_change_are_the_new_ones() {
     }
 }
 
-/// A query masks the cells the user may not read, whichever way the rights
-/// are read: the cells of every hidden pier are empty to its expressions.
+/// A formula shows every pier's one value or none, whichever way the rights
+/// are read: none for the hidden ones.
 #[test]
 fn queries_see_no_hidden_cell() {
     let dir = tempfile::tempdir().unwrap();
@@ -212,10 +212,10 @@ fn queries_see_no_hidden_cell() {
         (0..PIERS).map(|i| (i, expected(&rights, &groups, i).is_none_or(|l| l >= Level::Read))).collect();
     for (i, c) in r.cells.iter().enumerate() {
         let shown = matches!(c.value, CellValue::Number(n) if n == 1.0) && !c.is_null;
-        assert_eq!(shown, by_pier[&i], "p{i}: {:?}", c.value);
+        assert_eq!((shown, c.is_null), (by_pier[&i], !by_pier[&i]), "p{i}: {:?}", c.value);
     }
     // A user whose groups are given READ or more wherever they are given
-    // anything: nothing is hidden, and the query reads as an administrator's.
+    // anything: nothing is hidden.
     let p = Principal::new("u".into(), vec!["Pilots".into()], false);
     let filter = ElementFilter::new(&model, &p);
     let r = mdx::execute(&model, &q, MdxOptions::default(), &filter).unwrap();

@@ -232,7 +232,7 @@ impl<'a> Evaluator<'a> {
     /// server reads the first as the calculated member alone and the
     /// second as empty), beside a calculated member that is no aggregate,
     /// for a hierarchy outside the cube, and where one of the cells is
-    /// hidden from the user (each is then read as the user may read it).
+    /// hidden from the user (the others are then summed).
     pub(super) fn aggregate_cell(&mut self, set: &[Tuple], ctx: &[Mem]) -> Result<Option<V>> {
         let mut at = vec![None; self.dims.len()];
         if !self.totals_of(set, &mut at) {

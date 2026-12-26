@@ -68,9 +68,9 @@ pub trait MemberFilter: Send + Sync {
     fn user(&self) -> &str {
         ""
     }
-    /// Whether the user may not read a cell of `cube`. Such a cell is
-    /// empty to every expression of a query (a filter's condition, the
-    /// value a set is ordered or cut by, a calculated member's formula).
+    /// Whether the user may not read a cell of `cube`. It is shown without
+    /// a value, and a formula that reads it gives nothing; where a set is
+    /// made by values (a condition, an order, a cut) it counts as empty.
     fn cell_hidden(&self, _cube: &Cube, _coords: &[ElementId]) -> bool {
         false
     }
@@ -1465,11 +1465,11 @@ impl<'a> Evaluator<'a> {
 
     // ----- cells -----
 
-    /// A cell's value as an expression of the query reads it: a cell the
-    /// user may not read (cell security) is empty. (It was read as it is:
-    /// a filter on a hidden cell's value, a `TopCount` by it or a
-    /// calculated member over it told the user what the cell holds. The
-    /// reference server reads such a cell as empty.)
+    /// A cell's value as an expression of the query reads it. A formula
+    /// that reads a cell the user may not read (cell security) gives
+    /// nothing (see `hidden_cell`); a condition or an order of an axis
+    /// takes it as empty. (Read as it is, it was told by a filter on its
+    /// value, a `TopCount` by it or a calculated member over it.)
     fn cell(&mut self, coords: &[Mem]) -> Result<V> {
         let v = self.cell_unmasked(coords);
         let v = self.read_on(v)?;
