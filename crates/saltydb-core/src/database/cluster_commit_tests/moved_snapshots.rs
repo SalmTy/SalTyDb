@@ -7,6 +7,8 @@ use super::*;
 struct Entry {
     shard: Option<u32>,
     lsn: u64,
+    /// When it was made: the cubes it makes are known by it.
+    at: u64,
     write: ShardWrite,
     ops: Vec<Op>,
 }
@@ -29,23 +31,23 @@ struct Taken {
 
 impl Source {
     fn entry(&mut self, shard: Option<u32>, ops: Vec<Op>) -> u64 {
-        let db = &self.db;
+        let (db, at) = (&self.db, now_ms() * 1000);
         let (lsn, write, ops) = match shard {
             None => {
                 let ops = db.prepare_catalog(ops).unwrap();
                 let lsn = db.last_lsn() + 1;
-                db.apply_catalog_entry(lsn, now_ms() * 1000, &ops).unwrap().unwrap();
+                db.apply_catalog_entry(lsn, at, &ops).unwrap().unwrap();
                 (lsn, ShardWrite::default(), ops)
             }
             Some(s) => {
                 let (write, accepted) = db.prepare_shard(s, &ops, &Holder::default()).unwrap();
                 let lsn = db.applied_lsn(Some(s)) + 1;
-                db.apply_shard_entry(s, lsn, now_ms() * 1000, &write, &ops).unwrap().unwrap();
+                db.apply_shard_entry(s, lsn, at, &write, &ops).unwrap().unwrap();
                 drop(accepted);
                 (lsn, write, ops)
             }
         };
-        self.entries.push(Entry { shard, lsn, write, ops });
+        self.entries.push(Entry { shard, lsn, at, write, ops });
         lsn
     }
 
@@ -202,10 +204,8 @@ fn a_snapshot_from_before_a_move_ended_brings_the_moved_cells() {
                 let from = image.after.min(snapshot.after);
                 for e in &s.entries[from..] {
                     let applied = match e.shard {
-                        None if e.lsn > image.lsn => db.apply_catalog_entry(e.lsn, now_ms() * 1000, &e.ops),
-                        Some(1) if e.lsn > snapshot.lsn => {
-                            db.apply_shard_entry(1, e.lsn, now_ms() * 1000, &e.write, &e.ops)
-                        }
+                        None if e.lsn > image.lsn => db.apply_catalog_entry(e.lsn, e.at, &e.ops),
+                        Some(1) if e.lsn > snapshot.lsn => db.apply_shard_entry(1, e.lsn, e.at, &e.write, &e.ops),
                         _ => continue,
                     };
                     applied.unwrap().unwrap();
@@ -222,4 +222,147 @@ fn a_snapshot_from_before_a_move_ended_brings_the_moved_cells() {
         }
     }
     assert!(wrong.is_empty(), "cells other than {expected:?}:\n{}", wrong.join("\n"));
+}
+
+/// A node that stops at any moment of the install of an image of the catalog
+/// (killed, or shut down before the checkpoint after it), as a shard's
+/// entries that waited for that catalog are applied, opens again and has
+/// every cell once the image is given it anew.
+///
+/// (The image was in the log's position and in what readers saw before the
+/// checkpoint that kept it. A shard's entries applied by then were kept in
+/// the shard's log, and the catalog they are of was not: started again, the
+/// node had the cube on the shard it had been moved from, with the cells
+/// written since. Seen in
+/// `a_replica_given_a_catalog_image_after_a_missed_move_has_the_moved_cells`,
+/// "left: 0, right: 1". Given the image again, it had none of the cells, and
+/// for good: the shard's log had been applied. With a cell of a cube made
+/// in what it had missed, it did not open any more.)
+#[test]
+fn a_node_stopped_as_it_installs_an_image_of_the_catalog_keeps_every_cell() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut wrong = Vec::new();
+    // With a cube made and written meanwhile, or without.
+    for later in [false, true] {
+        let root = root.join(format!("{later}"));
+        let mut s = Source { db: node(&root.join("source")), entries: Vec::new() };
+        let mut first = vec![Op::CreateDimension { name: "Region".into() }];
+        first.extend(REGIONS.map(|r| add("Region", r)));
+        first.push(add("Region", "Gone"));
+        first.extend([Op::CreateDimension { name: "Measure".into() }, add("Measure", "Units")]);
+        s.entry(None, first);
+        let made = |cube: &str, shard: u32| {
+            let dimensions = vec!["Region".into(), "Measure".into()];
+            vec![Op::CreateCube { name: cube.into(), dimensions }, Op::AssignShard { cube: cube.into(), shard }]
+        };
+        s.entry(None, made("Sales", 0));
+        s.write("Sales", &[("Centre", 4.0), ("North", 1.0), ("South", 2.0), ("West", 6.0)]);
+        // (A cube that stays where it is, with a cell of an element that goes.)
+        s.entry(None, made("Still", 0));
+        s.write("Still", &[("North", 8.0), ("Gone", 9.0)]);
+        let known = s.entries.len();
+        let hierarchy = String::new();
+        s.entry(None, vec![Op::DeleteElement { dimension: "Region".into(), hierarchy, name: "Gone".into() }]);
+        s.move_sales(1, |_| (), |_| ());
+        s.write("Sales", &[("North", 10.0), ("South", 0.0), ("East", 3.0)]);
+        if later {
+            s.entry(None, made("Later", 1));
+            s.write("Later", &[("North", 7.0)]);
+        }
+        let image = s.image();
+        let has = |db: &Database| {
+            let model = db.model();
+            let later =
+                later.then(|| model.read_cell(model.cube("Later")?, &coords(&model, "Later", &["North", "Units"])));
+            let still = model.cube("Still").unwrap().stored_cells().0;
+            (model.cube("Sales").unwrap().shard(), cells(db), still, later.map(|v| v.unwrap()))
+        };
+        let expected = (1, [4.0, 10.0, 0.0, 3.0, 6.0], 1, later.then_some(CellValue::Number(7.0)));
+        assert_eq!(has(&s.db), expected);
+
+        // What the node had before, then the image, the shard's entries
+        // applied beside it as far as they go.
+        let data = root.join("replica");
+        let db = node(&data);
+        let apply = |db: &Database, entries: &[Entry]| {
+            for e in entries {
+                match e.shard {
+                    None => db.apply_catalog_entry(e.lsn, e.at, &e.ops).unwrap().unwrap(),
+                    Some(s) => db.apply_shard_entry(s, e.lsn, e.at, &e.write, &e.ops).unwrap().unwrap(),
+                };
+            }
+        };
+        apply(&db, &s.entries[..known]);
+        assert_eq!(cells(&db), [4.0, 1.0, 2.0, 0.0, 6.0]);
+        db.checkpoint().unwrap();
+        let of_shard = |s: &Source| s.entries.iter().enumerate().filter(|(_, e)| e.shard == Some(1)).count();
+        assert!(of_shard(&s) > 4);
+        let applied = std::sync::atomic::AtomicBool::new(false);
+        let stops: std::rc::Rc<std::cell::RefCell<Vec<(String, std::path::PathBuf)>>> = Default::default();
+        std::thread::scope(|t| {
+            t.spawn(|| {
+                for e in s.entries[known..].iter().filter(|e| e.shard == Some(1)) {
+                    // (The last names the newest catalog of them all: those
+                    // before wait for it too, as where one group's log is
+                    // read long after the other's.)
+                    db.wait_catalog(image.lsn, Duration::from_secs(60)).unwrap();
+                    db.apply_shard_entry(1, e.lsn, e.at, &e.write, &e.ops).unwrap().unwrap();
+                }
+                applied.store(true, Ordering::Release);
+            });
+            let _unhooked = super::super::storage_state_tests::Unhooked;
+            let (seen, data, crashes) = (stops.clone(), data.clone(), root.join("stops"));
+            let last = s.entries.iter().rev().find(|e| e.shard == Some(1)).unwrap().lsn;
+            let replica = db.clone();
+            crate::checkpoint::AT_STEP.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move |what: &str| {
+                    // (A moment for the entries that can be applied by now.)
+                    let until = std::time::Instant::now() + Duration::from_millis(100);
+                    while replica.applied_lsn(Some(1)) < last && std::time::Instant::now() < until {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    let to = crashes.join(seen.borrow().len().to_string());
+                    super::super::storage_state_tests::copy_dir(&data, &to);
+                    seen.borrow_mut().push((what.to_string(), to));
+                }));
+            });
+            db.install_catalog_image(image.lsn, &image.image[..]).unwrap();
+        });
+        assert!(applied.load(Ordering::Acquire));
+        assert_eq!(has(&db), expected);
+        stops.borrow_mut().push(("installed".into(), data.clone()));
+        drop(db);
+
+        for (what, at) in stops.borrow().iter() {
+            let what = format!("later {later}, stopped after {what:?} ({})", at.file_name().unwrap().to_string_lossy());
+            let mut c = DatabaseConfig::in_dir("D", at);
+            c.sharding.shards = 2;
+            c.sharding.role = role();
+            if let Err(e) = Database::open(c) {
+                wrong.push(format!("{what}: {e}"));
+                continue;
+            }
+            let db = node(at);
+            // Whole as it was before, or as the image has it: no cells of
+            // one under the catalog of the other.
+            let (shard, now) = (db.model().cube("Sales").unwrap().shard(), cells(&db));
+            let still = db.model().cube("Still").unwrap().stored_cells().0;
+            if (shard == 0 && now != [4.0, 1.0, 2.0, 0.0, 6.0]) || still != 2 - shard as usize {
+                wrong.push(format!("{what}: on shard {shard} with {now:?}, {still} cells in the other cube"));
+            }
+            if db.last_lsn() < image.lsn {
+                db.install_catalog_image(image.lsn, &image.image[..]).unwrap();
+            }
+            let done = db.applied_lsn(Some(1));
+            for e in s.entries.iter().filter(|e| e.shard == Some(1) && e.lsn > done) {
+                db.apply_shard_entry(1, e.lsn, e.at, &e.write, &e.ops).unwrap().unwrap();
+            }
+            if has(&db) != expected {
+                wrong.push(format!("{what}: {:?} once caught up", has(&db)));
+            }
+        }
+        assert!(stops.borrow().len() > 5, "{:?}", stops.borrow());
+    }
+    assert!(wrong.is_empty(), "cells lost, or a database that does not open:\n{}", wrong.join("\n"));
 }

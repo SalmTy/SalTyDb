@@ -67,8 +67,16 @@ impl Database {
 
     /// Replaces the catalog with an image taken at catalog LSN `lsn` (a
     /// replica too far behind for the consensus log). Cubes that survive keep
-    /// their cells (minus cells of deleted elements); the state is made
-    /// durable with a checkpoint.
+    /// their cells (minus cells of deleted elements).
+    ///
+    /// A checkpoint makes the state durable before anyone sees it, with the
+    /// writers held until then: no shard's entry is applied, and logged, on
+    /// a catalog this node would not have if it stopped now. (The checkpoint
+    /// came after. An entry of a cube the image has on another shard was in
+    /// its shard's log by then; after a stop its cells went to the cube
+    /// where it had been, and the image, given again, gave the cube none:
+    /// the shard's log was applied. The node lacked them for good. A cell
+    /// of a cube only the image has kept the database from opening.)
     pub fn install_catalog_image(&self, lsn: u64, image: impl std::io::Read) -> Result<()> {
         let cache_limit = self.config.engine.consolidation_cache_entries;
         // (Read a frame at a time, as a checkpoint is: the cells of the
@@ -79,21 +87,22 @@ impl Database {
             &self.shards,
         )?;
         {
-            let _gate = crate::cancel::write(&self.gate, || "the database's writers to end".into());
-            // (Cells purged, and the model replaced, as one write.)
-            let _applying = crate::cube::Applying::begin();
+            let _ckpt = self.image_lock("checkpoint")?;
+            let gate = crate::cancel::write(&self.gate, || "the database's writers to end".into());
             let old = self.model();
             let keys: Vec<NameKey> = model.cubes.keys().cloned().collect();
             // The cells this node has for a cube, without those of elements
-            // that no longer exist.
-            let purge = |model: &Model, kept: &Arc<Cube>| {
+            // that no longer exist (cleared once the checkpoint has the
+            // rest: the model of before is read until then).
+            let mut purges: Vec<(Arc<Cube>, usize, Vec<ElementId>)> = Vec::new();
+            let mut purge = |model: &Model, kept: &Arc<Cube>| {
                 for (pos, dname) in kept.dimensions().iter().enumerate() {
                     let (Ok(before), Ok(after)) = (old.dimension(dname), model.dimension(dname)) else { continue };
                     let dead: Vec<ElementId> = (0..before.id_capacity() as ElementId)
                         .filter(|id| before.element(*id).is_some() && after.element(*id).is_none())
                         .collect();
                     if !dead.is_empty() {
-                        kept.purge(pos, &dead);
+                        purges.push((kept.clone(), pos, dead));
                     }
                 }
             };
@@ -147,12 +156,34 @@ impl Database {
             // before counts on, with what is kept from here on.)
             model.sandbox_kept = old.sandbox_kept.clone();
             model.generation = old.generation + 1;
-            self.publish(model);
+            let mut shard_lsns = Vec::new();
+            for (id, log) in self.shards.all_logs() {
+                shard_lsns.push((id, log.rotate()? - 1));
+            }
+            let sandboxes = sandboxes_now(&model);
+            let mut stores = stores_now(&model);
+            for (cube, store) in &mut stores {
+                for (_, pos, dead) in purges.iter().filter(|(of, _, _)| of.shares_cells_with(cube)) {
+                    Cube::purge_copy(store, *pos, dead);
+                }
+            }
+            let written = self.write_checkpoint(&model, stores, lsn, shard_lsns, sandboxes)?;
+            // (The records of the catalog's log so far are before the
+            // checkpoint's, were it to stop here.)
             self.wal.restart_at(lsn + 1)?;
+            {
+                // (Cells purged, and the model replaced, as one write.)
+                let _applying = crate::cube::Applying::begin();
+                for (cube, pos, dead) in &purges {
+                    cube.purge(*pos, dead);
+                }
+                self.publish(model);
+            }
             self.visible.store(lsn, Ordering::Release);
+            drop(gate);
+            self.notify_catalog();
+            self.after_checkpoint(written)?;
         }
-        self.notify_catalog();
-        self.checkpoint()?;
         // (As where an entry records one: a node that was brought up to date
         // with an image held none of the shards placed on it in what it had
         // missed, and refused the nodes added in it, until it was restarted.)

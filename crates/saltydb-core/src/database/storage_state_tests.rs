@@ -278,7 +278,7 @@ fn goes_on(dir: &Path, want: &State, what: &str) {
 }
 
 /// Copies a folder (but its lock file).
-fn copy_dir(from: &Path, to: &Path) {
+pub(super) fn copy_dir(from: &Path, to: &Path) {
     fs::create_dir_all(to).unwrap();
     for e in fs::read_dir(from).unwrap().flatten() {
         let (path, name) = (e.path(), e.file_name());
@@ -305,7 +305,7 @@ fn files_of(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
 }
 
 /// Clears the step hook however the test ends.
-struct Unhooked;
+pub(super) struct Unhooked;
 
 impl Drop for Unhooked {
     fn drop(&mut self) {

@@ -133,6 +133,11 @@ what the log holds for the cube itself up to the copy's end (an earlier stay of 
 that shard) is left out. A snapshot of that shard is read the same way: one taken before the
 switch has the copy under the staging cube's name, and the moved cube takes it, whether or not
 this node still has the staging cube; cells of an earlier stay are left out.
+A node writes a checkpoint with the image in it before the image is seen, and holds its writers
+until the checkpoint is there: entries of a shard that waited for that catalog are in the shard's
+log only once the catalog is on disk. (The checkpoint came after. A node stopped in between had
+the cells written since the move, in its shard's log, and the cube on its old shard; given the
+image again it had none of the cube's cells, for good, as the shard's log was applied.)
 
 A write that was waiting on the old shard's leader when the cube moved, or that is applied
 after the cube left, is refused as moved and sent again where the cube is (for up to five
