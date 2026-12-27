@@ -226,6 +226,77 @@ fn queries_and_views_show_the_user_everybodys_value_or_none() {
     assert_eq!(hidden, ["a v"]);
 }
 
+/// A function over a set in a formula: the administrator's figure, or none
+/// where a cell it reads is hidden from u1 by cell security, that of a and v.
+/// A set of the query that such a cell made goes on on an axis, by what u1
+/// is shown, and gives nothing to a formula.
+#[test]
+fn a_function_over_a_set_is_everybodys_or_nothing() {
+    let s = model();
+    let path = format!("ExecuteMDX?{SHOWN}");
+    let over = |set: &str, v: &str| -> Vec<String> {
+        [
+            "Sum({s}, {v})",
+            "Aggregate({s}, {v})",
+            "Avg({s}, {v})",
+            "Min({s}, {v})",
+            "Max({s}, {v})",
+            "Median({s}, {v})",
+            "Varp({s}, {v}) + 1",
+            "Rank([P].[P].[b], {s}, {v}) + 1",
+            "Count(Filter({s}, {v} > 1)) + 1",
+            "Count(TopCount({s}, 1, {v})) + 1",
+            "Count(CrossJoin({s}, {[M].[M].[v]}), EXCLUDEEMPTY) + 1",
+            "Len(Generate(Order({s}, {v}, BDESC), [P].[P].CurrentMember.Name))",
+            "([P].[P].[T],[M].[M].[v]) - Sum({s}, {v})",
+        ]
+        .map(|x| x.replace("{s}", set).replace("{v}", v))
+        .into()
+    };
+    let v = "[M].[M].[v]";
+    // Of each, whether it reads the cell of a and v.
+    let asked = [
+        (over("{[P].[P].[a],[P].[P].[b]}", v), true),
+        (over("{[P].[P].[X],[P].[P].[b],[P].[P].[d]}", v), false),
+        (over("[Big]", v), true),
+        (over("[Rest]", v), false),
+        (
+            vec![
+                "Aggregate({[P].[P].[a],[P].[P].[b]}, [M].[M].[ratio])".into(),
+                "Sum([P].[P].[X].Children, [M].[M].[w])".into(),
+            ],
+            false,
+        ),
+        (
+            vec![
+                "Sum({[M].[M].[v],[M].[M].[w]}, ([P].[P].[a]))".into(),
+                "([P].[P].[T],[M].[M].[v]) - Sum({[M].[M].[v],[M].[M].[w]}, ([P].[P].[a]))".into(),
+                "Count([Big]) + 1".into(),
+            ],
+            true,
+        ),
+        (vec!["Count({[P].[P].[a],[P].[P].[b]})".into(), "Count([Rest]) + 1".into()], false),
+    ];
+    let sets = "SET [Big] AS Filter({[P].[P].[X],[P].[P].[a],[P].[P].[b]}, [M].[M].[v] > 1) \
+                SET [Rest] AS Filter({[P].[P].[X],[P].[P].[b]}, [M].[M].[v] > 1)";
+    for (formulas, reads) in asked {
+        let members: Vec<String> =
+            formulas.iter().enumerate().map(|(i, f)| format!("MEMBER [M].[M].[x{i}] AS {f}")).collect();
+        let names: Vec<String> = (0..formulas.len()).map(|i| format!("[M].[M].[x{i}]")).collect();
+        // One row, and enough of them that the cells are read ahead.
+        for rows in ["{[P].[P].[d]}", "{[P].[P].[T],[P].[P].[X],[P].[P].[Y],[P].[P].[b],[P].[P].[d]}"] {
+            let q =
+                format!("WITH {sets} {} SELECT {{{}}} ON 0, {rows} ON 1 FROM [C]", members.join(" "), names.join(","));
+            let (all, hidden) = one_value(&s, &path, &json!({ "MDX": q }));
+            assert!(all.values().all(|v| !v.is_null()), "{q} {all:?}");
+            assert_eq!(hidden, if reads { all.into_keys().collect() } else { vec![] }, "{q}");
+        }
+    }
+    let q = format!("WITH {sets} SELECT {{[M].[M].[v]}} ON 0, {{[Big]}} ON 1 FROM [C]");
+    let (_, hidden) = one_value(&s, &path, &json!({ "MDX": q }));
+    assert!(hidden.is_empty(), "X and b, as for everybody: a holds 1");
+}
+
 /// A process reads and writes the same cells whoever runs it: the sum of
 /// what its view holds, a cell, a set's size and a rule's figure.
 #[test]

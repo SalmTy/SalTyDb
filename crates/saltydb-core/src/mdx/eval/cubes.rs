@@ -135,7 +135,7 @@ impl<'a> Evaluator<'a> {
             self.elsewhere = Some(Elsewhere { cube: target, at, met });
             let v = self.cell_unmasked(&c);
             self.elsewhere = None;
-            return self.read_on(v);
+            return v;
         }
         self.met_cell(&target, ids, &met)
     }
@@ -200,7 +200,7 @@ impl<'a> Evaluator<'a> {
         // A cell the user may not read is hidden by its cube's name as by
         // its members alone (see `cell`).
         if self.named_cube(target)? && self.filter.cell_hidden(target, &ids) {
-            return self.hidden_in(target, &ids, &[]);
+            return self.hidden_cell();
         }
         self.read_held(target, ids)
     }
@@ -384,7 +384,7 @@ impl<'a> Evaluator<'a> {
         met: &[(usize, Arc<Meet>)],
     ) -> Result<V> {
         if met.iter().any(|(_, meet)| self.at_hidden_leaf(target, meet)) {
-            return self.hidden_in(target, &ids, met);
+            return self.hidden_cell();
         }
         if met.iter().any(|(_, meet)| meet.leaves.is_empty()) {
             return Ok(V::Empty);
@@ -397,7 +397,7 @@ impl<'a> Evaluator<'a> {
         }
         let hides = self.named_cube(target)?;
         if hides && self.met_hidden(target, &ids, met) {
-            return self.hidden_in(target, &ids, met);
+            return self.hidden_cell();
         }
         // As a total of the cube is worked out, where it can be. (The
         // leaves' cells of another node's cube without rules add up to the
@@ -460,24 +460,20 @@ impl<'a> Evaluator<'a> {
         if let Some(source) = &foreign.source {
             there = there.with_source(&**source);
         }
-        // (What is hidden there ends the formula here.)
+        // (What is hidden there ends the formula here, and is told to a set
+        // being made here: see `cell`.)
         there.in_formula = self.in_formula;
-        there.watched = true;
-        let mut row = Vec::with_capacity(there.dims.len());
-        match self.foreign_cell(database, cube, &target, &mut there, items, ctx, &mut row) {
-            // (Hidden there. The cell of a member of the row, not of one the
-            // tuple names, may be the own one of a set's tuple: see
-            // `at_tuple`.)
-            Err(_) if there.hid != hiding::Hid::No => self.hidden_by(|me, m| {
-                let at = &me.hiers[m.h as usize];
-                let p = there.dims.iter().position(|d| names_equal(d.name(), at.dim.name()))?;
-                Some(row.get(p).is_some_and(|x: &Option<Mem>| x.is_some_and(|x| x.same_element(m))))
-            }),
-            v => v,
+        there.making_sets.clone_from(&self.making_sets);
+        let v = self.foreign_cell(database, cube, &target, &mut there, items, ctx);
+        if there.hid {
+            return self.hidden_cell();
         }
+        if there.taken_empty.get() {
+            self.taken_empty.set(true);
+        }
+        v
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn foreign_cell(
         &mut self,
         database: &str,
@@ -486,7 +482,6 @@ impl<'a> Evaluator<'a> {
         there: &mut Evaluator<'_>,
         items: &[Expr],
         ctx: &[Mem],
-        row: &mut Vec<Option<Mem>>,
     ) -> Result<V> {
         let mut c = there.default_context()?;
         for p in 0..there.dims.len() {
@@ -496,8 +491,7 @@ impl<'a> Evaluator<'a> {
             if there.secured && there.first_root_of(c[p].h, |_| true) != Some(c[p]) {
                 c[p] = there.nowhere(c[p].h);
             }
-            row.push(self.member_left_out(dim.name(), ctx)?);
-            let Some(m) = row[p] else { continue };
+            let Some(m) = self.member_left_out(dim.name(), ctx)? else { continue };
             // (Members that meet here do so there, each of its hierarchy.)
             let parts = match m.id {
                 MId::Element(_) => vec![m],
@@ -534,22 +528,11 @@ impl<'a> Evaluator<'a> {
         let start = c.clone();
         for i in items {
             match there.eval_hiding(i, &start, None)? {
-                (v, true) if Self::is_nowhere(&v) => {
-                    // (`CurrentMember` is the row's own.)
-                    if !matches!(i, Expr::Method { name, .. } if name.eq_ignore_ascii_case("currentmember")) {
-                        row.clear();
-                    }
-                    return there.hidden_cell();
-                }
+                (v, true) if Self::is_nowhere(&v) => return there.hidden_cell(),
                 (V::Member(None), false) => return Ok(V::Empty),
                 (other, _) => {
                     let t = there.to_tuple(other)?;
-                    // (Named, and not the row's.)
-                    let named = there.apply_tuple(&c, &t);
-                    for ((x, new), old) in row.iter_mut().zip(&named).zip(&c) {
-                        *x = x.filter(|_| new == old);
-                    }
-                    c = named;
+                    c = there.apply_tuple(&c, &t);
                     if let (Some(p), Some(m)) = (own, t.iter().rev().find(|m| there.hiers[m.h as usize].pos == own)) {
                         c[p] = *m;
                     }

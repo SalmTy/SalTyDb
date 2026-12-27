@@ -194,12 +194,11 @@ impl<'a> Evaluator<'a> {
                 // (A set of its own, not what a value makes of it: see
                 // `default_named`.)
                 let in_value = std::mem::replace(&mut self.in_value, false);
-                let in_formula = std::mem::replace(&mut self.in_formula, false);
                 let r = e.and_then(|e| {
                     let base = self.default_context()?;
                     self.eval_set(&e, &base, None)
                 });
-                (self.in_value, self.in_formula) = (in_value, in_formula);
+                self.in_value = in_value;
                 self.making_subsets.pop();
                 r?
             }
@@ -336,7 +335,7 @@ impl<'a> Evaluator<'a> {
     /// left out.
     pub(super) fn query_set(&mut self, key: &NameKey) -> Result<Option<Arc<Vec<Tuple>>>> {
         if let Some(set) = self.sets.get(key).cloned() {
-            self.met_set(&set);
+            self.met_set(&set)?;
             return Ok(Some(set));
         }
         let Some(expr) = self.set_exprs.get(key).cloned() else { return Ok(None) };
@@ -368,6 +367,7 @@ impl<'a> Evaluator<'a> {
         let set = made?;
         NAMED_SETS_MADE.with(|n| n.set(n.get() + 1));
         self.sets.insert(key.clone(), set.clone());
+        self.met_set(&set)?;
         Ok(Some(set))
     }
 

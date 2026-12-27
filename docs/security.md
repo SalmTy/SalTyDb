@@ -468,7 +468,7 @@ on the reference server. A total the user may read includes the cells below it t
 not: with the other cells of the total readable, the hidden one is the difference. And zero
 suppression (`NON EMPTY`, `NonEmpty`, a view's suppressed rows) keeps the row of a hidden cell
 that holds a value, its cells shown empty: the user learns that the cell is not zero (every
-condition, order and set of a query takes such a cell as empty, see
+other condition and order of an axis takes such a cell as empty, see
 [compatibility](tm1-compatibility.md#zero-suppression)). Where the first may not be known,
 restrict the totals above the cell as well. Where the second may not, keep the user from the
 element itself: an element at `NONE` ([object security](#object-security)) is in no set, so it
@@ -492,29 +492,29 @@ shown; one who may not is shown none. No cell is worked out for one user alone:
   one, and says so on its slicer axis);
 * the formula of a calculated member of a query gives nothing where one of the cells it reads is
   hidden from the user, whatever that cell holds, an empty one too: `[Sales] + [Bonus]` is not the
-  sales alone where the bonus is hidden, nor `IIF([Bonus] > 0, ...)` the branch for no bonus. So
-  it is within a function over a set, where the cell stands at another member than the set's own:
-  `Sum({[North]}, [Sales] - ([South], [Sales]))` gives nothing where the sales of South are hidden;
+  sales alone where the bonus is hidden, nor `IIF([Bonus] > 0, ...)` the branch for no bonus;
+* so does a function over a set that reads a hidden cell: `Sum({[North], [South]}, [Sales])`,
+  `Aggregate`, `Avg`, `Median`, `Rank`, `Count(Filter(...))` and the like give nothing where the
+  sales of South are hidden, and not a figure without them. `Count(<set>)` reads no cell, and counts;
 * a formula that asks something of a member hidden from the user (`IS`, `IsAncestor`, `IsSibling`,
   `IsLeaf`, `IsGeneration`, `Rank`, its name, level or attribute) gives nothing: it is not told no.
 
-What a user writes in a sandbox differs, as it is meant to. So do the sets of a query: a set holds
-the members the user may see, on an axis and in a formula alike, by whatever road it is made
-(members named one by one, functions, named sets, subsets). `Sum`, `Aggregate`, `Count`, `Avg`,
-`Min`, `Max`, `Median`, `Stdev`, `Rank`, `.Item(n)` and the like over a set that would hold a member
-hidden from the user are worked out over the others. A total among them that the user may see has
-everybody's value. So are the members of the set left out whose own cell is hidden by cell security:
-`Sum({[North], [South]}, [Sales])` is the sales of North where those of South are hidden, and so is
-`Sum({[North], [South]}, [Sales] - [Cost])` the margin of North where either is; `Aggregate` of a
-set is then the sum of the other cells, for a ratio by a rule the sum of their ratios (see
-[MDX](mdx.md)). The own cell of a member is the one that stands at it, also where the expression
-names a member of another dimension: `Sum({[Jan], [Feb]}, ([South], [Sales]))` is that of February
-where the sales of South in January are hidden, and no value where both are, so that a figure it is
-taken from is shown whole. And where a set is made by the values of cells (`Filter`, `Order`, `TopCount`, `TopSum`, `NonEmpty`), such a cell
-counts as empty in the condition, in a formula as on an axis (`NonEmpty` keeps a hidden cell that
-holds a value, as `NON EMPTY` does): `Count(Filter(...))` is the number of rows the user would be
-shown. Use a consolidation of the
-dimension, or a rule, where a figure must be the same for everybody.
+What a user writes in a sandbox differs, as it is meant to. And the formula of a query may differ
+from everybody's for one reason: its sets hold the members the user may see, on an axis and in a
+formula alike, by whatever road they are made (members named one by one, functions, named sets,
+subsets). `Sum`, `Aggregate`, `Count`, `Avg`, `Min`, `Max`, `Median`, `Stdev`, `Rank`, `.Item(n)`
+and the like over a set that would hold a member hidden from the user are worked out over the
+others. A total among them that the user may see has everybody's value. The reference server also
+leaves members whose cell alone is hidden out of a `Sum`; this server shows no value there.
+
+An axis goes on where a formula ends. The conditions and orders that make it, or a set of the
+query (`WITH SET`), take a hidden cell as empty (`Filter`, `Order`, `TopCount`, `TopSum`), so that
+the rows are the user's own; `NonEmpty` keeps a hidden cell that holds a value, as `NON EMPTY`
+does, in a formula too. Such a set of the query is the user's own as well, so a formula that reads it
+(`Count([Big])`) gives nothing where a hidden cell was met in making it.
+
+A figure that must be the same for everybody belongs in the cube, as a consolidation of the
+dimension or a rule: it is then a cell, which the user is shown as everybody is, or not at all.
 
 ## Security overlays
 

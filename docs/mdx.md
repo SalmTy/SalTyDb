@@ -259,12 +259,10 @@ The set is summed instead, tuple by tuple, in the cases that are no total:
 tuples that are not every combination of their members, a set with a
 calculated member in it, an aggregate beside a calculated member that is no
 aggregate, `Aggregate(<set>, <expression>)`, a set over a hierarchy outside
-the cube, a user who may not read every cell of the set's members. For that user
-`Aggregate(<set>)` is the sum of the other cells, not the cell at a total of
-them: where a rule gives a ratio, the sum of their ratios, a figure only that
-user is shown. Cells hidden elsewhere in the cube change nothing. (Members
-hidden from the user are in no set: the aggregate is the cell at the total of
-the others.)
+the cube. A user who may not read the cell of every member of the set is
+shown no value; cells hidden elsewhere in the cube, under a total in the set
+too, change nothing. (Members hidden from the user are in no set: the
+aggregate is the cell at the total of the others.)
 
 `NON EMPTY` keeps an aggregate by its cells, like any other member, and gives
 the same rows and columns on every run.
@@ -410,16 +408,19 @@ sets the format of the cells it calculates.
   In a formula or a condition `DefaultMember`, `CurrentMember` where the query has no member of
   the dimension, and a dimension `[cube].(tuple)` leaves out, are everybody's default member, or
   none where that is hidden from the user.
-* **One value for everybody:** a cell shows every user the value it shows the administrator, or
-  none ([security](security.md#one-value-for-everybody)). The formula of a calculated
-  member that reads a hidden cell, or asks something of a hidden member (`IS`, `IsAncestor`,
-  `IsLeaf`, ...), gives nothing. A *set* holds the members the user may see, however it is made
-  (named one by one, functions, named sets, subsets), and `Sum`, `Aggregate`, `Count`, `Avg` and
-  the like are worked out over those, leaving out the ones whose own cell is hidden by cell
-  security (the cell at that member, also with a member of another dimension the expression names).
-  An expression in such a function that reads a hidden cell at none of the set's members gives
-  nothing for the whole formula. Where a set is made by a condition or an order (`Filter`,
-  `TopCount`, ...) the hidden cell of one of its members counts as empty in it, on an axis and in a formula.
+* **One value for everybody:** a cell of the cube shows every user the value it shows the
+  administrator, or none ([security](security.md#one-value-for-everybody)). The formula of a
+  calculated member that reads a hidden cell, or asks something of a hidden member (`IS`,
+  `IsAncestor`, `IsLeaf`, ...), gives nothing, also where a function over a set reads it
+  (`Sum(<set>, ...)`, `Count(Filter(<set>, ...))`). A formula can differ between users for one
+  reason alone: a *set* holds the members the user may see, however it is made (named one by one,
+  functions, named sets, subsets), and `Sum`, `Aggregate`, `Count`, `Avg` and the like are worked
+  out over those. The conditions and orders that make an axis or a set of the query (`Filter`,
+  `TopCount`, ...) take a hidden cell as empty. A formula that reads such a set of the query
+  (`Count([Big])` over `WITH SET [Big] AS Filter(...)`) gives nothing where a hidden cell was met
+  in making it: it would count the user's own rows. A dynamic subset in a formula is made anew
+  there, as if its expression were written in it. `Count(<set>)` of a set that no
+  hidden cell made reads no cell and counts.
   A cube an expression names (`[cube].(tuple)`, `LookupCube`) is read with the same rights
   as the cube of a query: without `READ` on it the query fails (`400`, code 65,
   `ObjectSecurityNoReadRights`), and a formula that reads a cell that cell security hides there

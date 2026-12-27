@@ -881,6 +881,11 @@ pub struct Evaluator<'a> {
     met_hidden: std::cell::Cell<bool>,
     /// The kept sets, by their addresses, hidden elements were left out of.
     cut_sets: rustc_hash::FxHashSet<usize>,
+    /// Outside a formula a cell hidden from the user was taken as an empty
+    /// one, or a question about a hidden member answered no.
+    taken_empty: std::cell::Cell<bool>,
+    /// The kept sets, by their addresses, that were made so (see `met_set`).
+    guessed_sets: rustc_hash::FxHashSet<usize>,
     /// A value is being worked out, not the members of an axis or a set
     /// (see `default_named`).
     in_value: bool,
@@ -888,21 +893,10 @@ pub struct Evaluator<'a> {
     /// it that is hidden from the user ends it (see `hidden_cell`).
     in_formula: bool,
     /// Whether the error on its way is that one.
-    hid: hiding::Hid,
-    /// The tuples functions over sets stand at, outermost first (see
-    /// `at_tuple`): the first `stands` of them (the others are there to be
-    /// used again), those of the formula being worked out from
-    /// `standing_from` on.
-    standing: Vec<hiding::Standing>,
-    stands: usize,
-    standing_from: usize,
-    /// Whether they are noted: from the start where cells or elements of
-    /// the query's cube may be hidden from the user, else from the first
-    /// hidden cell on (of another cube). Who sees everything pays nothing
-    /// for them.
-    watched: bool,
-    /// The tuples stood at that were not noted.
-    unwatched: usize,
+    hid: bool,
+    /// Functions over a set that is the same everywhere which read a hidden
+    /// cell in a formula, by their keys (see `keep_hidden`).
+    hidden_at: std::collections::HashSet<KeptKey>,
 }
 
 /// See `Evaluator::kept_aggregates`: the set's and the expression's
@@ -917,6 +911,9 @@ const CELL_MEMO: usize = 1 << 20;
 /// Most tuples one query keeps of set functions' results over sets that
 /// are the same everywhere; past it, they are computed again.
 pub(super) const KEPT_TUPLES: usize = 1 << 21;
+
+/// The function of a filter's `KeptKey`.
+const FILTER: u8 = 30;
 
 /// What `Evaluator::kept_set` found.
 enum Kept {
@@ -944,8 +941,6 @@ struct RankTable {
     places: HashMap<Tuple, (usize, f64)>,
     /// The values (not NaN), largest first.
     values: Vec<f64>,
-    /// The places of those whose value is hidden from the user.
-    hidden: rustc_hash::FxHashSet<u32>,
 }
 
 /// Calculated members worked out inside each other at most. A member that
@@ -961,7 +956,6 @@ impl<'a> Evaluator<'a> {
         ev.dims = model.cube_dimensions(cube)?;
         ev.cube = Some(cube);
         ev.masks = filter.hides_cells(cube);
-        ev.watched |= ev.masks;
         Ok(ev)
     }
 
@@ -1018,14 +1012,12 @@ impl<'a> Evaluator<'a> {
             missing_member: std::cell::Cell::new(false),
             met_hidden: std::cell::Cell::new(false),
             cut_sets: Default::default(),
+            taken_empty: std::cell::Cell::new(false),
+            guessed_sets: Default::default(),
             in_value: false,
             in_formula: false,
-            hid: hiding::Hid::No,
-            standing: Vec::new(),
-            stands: 0,
-            standing_from: 0,
-            watched: filter.restricts_elements(),
-            unwatched: 0,
+            hid: false,
+            hidden_at: Default::default(),
         }
     }
 
@@ -1294,7 +1286,7 @@ impl<'a> Evaluator<'a> {
     fn meet_value(&mut self, meet: &Meet, coords: &[Mem]) -> Result<V> {
         let Some(cube) = self.cube else { return Ok(V::Empty) };
         if self.at_hidden_leaf(cube, meet) {
-            return self.hidden_at(coords);
+            return self.hidden_cell();
         }
         let Some(h) = meet.parts.first().map(|m| m.h) else { return Ok(V::Empty) };
         let Some(p) = self.hiers[h as usize].pos else { return Ok(V::Empty) };
@@ -1321,7 +1313,7 @@ impl<'a> Evaluator<'a> {
         }
         let mut totals = vec![None; self.dims.len()];
         totals[p] = Some(meet.total.clone());
-        if let Some(v) = self.total_cell(totals, coords)? {
+        if let Some(v) = self.total_at(totals, false, coords)? {
             return Ok(v);
         }
         // Beside a calculated member worked out within it (of the lowest
@@ -1343,16 +1335,10 @@ impl<'a> Evaluator<'a> {
         }
         let expr = self.calcs[c as usize].expr.clone();
         let in_formula = std::mem::replace(&mut self.in_formula, true);
-        let standing_from = std::mem::replace(&mut self.standing_from, self.stands);
-        let unwatched = if in_formula { self.unwatched } else { std::mem::take(&mut self.unwatched) };
-        let mut v = crate::with_stack(|| self.eval_scalar(&expr, coords));
-        if v.is_err() && self.hid == hiding::Hid::Unknown && !in_formula {
-            self.hid = hiding::Hid::No;
-            v = crate::with_stack(|| self.eval_scalar(&expr, coords));
-        }
-        (self.in_formula, self.standing_from, self.unwatched) = (in_formula, standing_from, unwatched);
+        let v = crate::with_stack(|| self.eval_scalar(&expr, coords));
+        self.in_formula = in_formula;
         match v {
-            Err(e) if self.hid != hiding::Hid::No => Err(e),
+            Err(e) if self.hid => Err(e),
             // What is wrong with one cell is what that cell says: the query
             // is answered.
             Err(e) => match cell_error(&e) {
@@ -1471,21 +1457,18 @@ impl<'a> Evaluator<'a> {
     /// takes it as empty. (Read as it is, it was told by a filter on its
     /// value, a `TopCount` by it or a calculated member over it.)
     fn cell(&mut self, coords: &[Mem]) -> Result<V> {
-        let v = self.cell_unmasked(coords);
-        let v = self.read_on(v)?;
+        let v = self.cell_unmasked(coords)?;
         // (A cell of another cube was asked about there: see `met_cell`.)
-        // (A formula gives nothing whatever the hidden cell holds: that it
-        // went on over an empty one told the user which are.)
-        if self.masks
-            && self.elsewhere.is_none()
-            && (self.in_formula || !matches!(v, V::Empty))
-            && self.cell_masked(coords)
-        {
-            return self.hidden_at(coords);
+        // (A formula, and a set of the query's one may read, is told of a
+        // hidden cell whatever it holds: that it went on over an empty one
+        // told the user which are.)
+        let told = self.in_formula || !self.making_sets.is_empty();
+        if self.masks && self.elsewhere.is_none() && (told || !matches!(v, V::Empty)) && self.cell_masked(coords) {
+            return self.hidden_cell();
         }
         // (Shown empty before, and kept so.)
-        if self.secured && self.in_formula && matches!(v, V::Empty) && self.stands_at_hidden_leaf(coords) {
-            return self.hidden_at(coords);
+        if self.secured && told && matches!(v, V::Empty) && self.stands_at_hidden_leaf(coords) {
+            return self.hidden_cell();
         }
         Ok(v)
     }
@@ -1529,12 +1512,12 @@ impl<'a> Evaluator<'a> {
     /// and for which tuples zero suppression keeps.
     fn cell_unmasked(&mut self, coords: &[Mem]) -> Result<V> {
         match self.cell_worked_out(coords) {
-            // (A calculated member whose formula reads a hidden cell, read
-            // by no other formula. It is not kept: one that reads it later
-            // gives nothing either.)
-            Err(_) if self.hid != hiding::Hid::No && !self.in_formula => {
-                self.hid = hiding::Hid::No;
-                Ok(V::Empty)
+            // (A calculated member whose formula reads a hidden cell: it is
+            // one to what reads it. It is not kept: a formula that reads it
+            // later gives nothing either.)
+            Err(_) if self.hid => {
+                self.hid = false;
+                self.hidden_cell()
             }
             v => v,
         }
@@ -1657,7 +1640,7 @@ impl<'a> Evaluator<'a> {
         };
         Ok(match known {
             Some(InlineSet::Kept(set)) => {
-                self.met_set(&set);
+                self.met_set(&set)?;
                 Some(set)
             }
             Some(InlineSet::Varies) => None,

@@ -480,10 +480,11 @@ fn members_meet_in_a_cube_there_by_the_rights_there() {
     let there = format!("SELECT {{[M].[M].[v]}} ON 0, {rows} ON 1 FROM [b].[C]");
     let path = "ExecuteMDX?$expand=Cells($select=Value)";
     assert_eq!(read(ok_u(&s, "a", "POST", path, json!({ "MDX": there }))), [Value::Null, json!(2), json!(12)]);
-    // Over a set: the cell of its own member is left out, that of another,
-    // named, leaves nothing (7, and the cell of c, for everybody).
+    // Over a set the cell of c leaves nothing, be it its member's own or
+    // another's.
     let read = |x: &str, user: bool| {
-        let q = format!("WITH MEMBER [M].[M].[x] AS {x} SELECT {{[M].[M].[x]}} ON 0, {{[P].[P].[Y]}} ON 1 FROM [C]");
+        let q =
+            format!("WITH {SETS} MEMBER [M].[M].[x] AS {x} SELECT {{[M].[M].[x]}} ON 0, {{[P].[P].[Y]}} ON 1 FROM [C]");
         let (path, body) = ("ExecuteMDX?$expand=Cells($select=Value)", json!({ "MDX": q }));
         let got = if user { ok_u(&s, "a", "POST", path, body) } else { s.ok("a", "POST", path, body) };
         cells_read(got)[0].as_f64()
@@ -491,13 +492,68 @@ fn members_meet_in_a_cube_there_by_the_rights_there() {
     let [c, d] = ["c", "d"].map(|e| read(&format!("[b].[C].([P].[P].[{e}],[M].[M].[v])"), false).unwrap());
     let set = "{[P].[P].[c],[P].[P].[d]}";
     let own = format!("Sum({set}, [b].[C].([M].[M].[v]))");
-    assert_eq!((read(&own, false), read(&own, true)), (Some(c + d), Some(d)));
+    assert_eq!((read(&own, false), read(&own, true)), (Some(c + d), None));
     let named = format!("Sum({set}, IIF([P].[P].CurrentMember.Name = \"d\", [b].[C].([P].[P].[c],[M].[M].[v]), 7))");
     assert_eq!((read(&named, false), read(&named, true)), (Some(c + 7.0), None));
-    // (A set made there by a value takes the hidden cell as an empty one.)
-    let top = format!("[b].[C].(TopCount({set}, 1, [M].[M].[v]).Item(0).Item(0),[M].[M].[v])");
-    assert_eq!((read(&top, false), read(&top, true)), (Some(d), Some(d)));
+    // So does one that chooses, there or here, the member that is read.
+    for x in [
+        "[b].[C].(TopCount({s}, 1, [M].[M].[v]).Item(0).Item(0),[M].[M].[v])",
+        "Sum(TopCount({s}, 1, [b].[C].([M].[M].[v])), [b].[C].([M].[M].[v]))",
+    ] {
+        let x = x.replace("{s}", set);
+        assert_eq!((read(&x, false), read(&x, true)), (Some(d), None), "{x}");
+    }
+    // Every function over a set: everybody's figure or none. (c is in each
+    // but the last two, which give everybody's.)
+    let there = "[b].[C].([M].[M].[v])";
+    let sets = [
+        set,
+        "{[P].[P].[X],[P].[P].[c]}",
+        "[Over]",
+        "[Chosen]",
+        "[Met]",
+        "{[P].[P].[a],[P].[P].[d]}",
+        "{[P].[P].[X],[P].[P].[Y]}",
+    ];
+    for (i, set) in sets.iter().enumerate() {
+        for x in [
+            "Sum({s}, {v})",
+            "Aggregate({s}, {v})",
+            "Avg({s}, {v})",
+            "Min({s}, {v})",
+            "Max({s}, {v})",
+            "Median({s}, {v})",
+            "Stdevp({s}, {v})",
+            "Varp({s}, {v}) + 1",
+            "Covariance({s}, {v}, {v}) + 1",
+            "Rank([P].[P].[c], {s}, {v}) + 1",
+            "Count(Filter({s}, {v} < 99)) + 1",
+            "Count(TopSum({s}, 99, {v})) + 1",
+            "Count(Order({s}, {v}, BDESC)) + 1",
+            "Len(Generate({s}, CStr({v}), \",\"))",
+            "100 - Sum({s}, {v} * 2)",
+        ] {
+            let x = x.replace("{s}", set).replace("{v}", there);
+            let (all, own) = (read(&x, false), read(&x, true));
+            assert!(all.is_some(), "{x}");
+            assert_eq!(own, all.filter(|_| i > 4), "{x}");
+        }
+    }
+    // (No cell is read of these. An axis has the user's own set.)
+    for (x, want) in [("Count({[P].[P].[c],[P].[P].[d]})", Some(2.0)), ("Count([Over])", None), ("Count([Met])", None)]
+    {
+        assert_eq!(read(x, true), want, "{x}");
+    }
+    let q = format!("WITH {SETS} SELECT {{[M].[M].[v]}} ON 0, {{[Over]}} ON 1 FROM [C]");
+    let path = "ExecuteMDX?$expand=Cells($select=Value)";
+    assert_eq!(cells_read(ok_u(&s, "a", "POST", path, json!({ "MDX": q }))).len(), 1);
 }
+
+/// Sets made by cells of `b`, one of which is hidden: c's alone, chosen
+/// there, and where two members meet.
+const SETS: &str = "SET [Over] AS Filter({[P].[P].[c],[P].[P].[d]}, [b].[C].([M].[M].[v]) > 3) \
+    SET [Chosen] AS Filter({[P].[P].[c],[P].[P].[d]}, [b].[C].(TopCount({[P].[P].[c],[P].[P].[d]}, 1, [M].[M].[v]).Item(0),[M].[M].[v]) > 3) \
+    SET [Met] AS Filter({[P].[P].[c],[P].[P].[d]}, [b].[C].([P].[P].[Y],[P].[Alt].[S],[M].[M].[v]) > 3)";
 
 /// Nor does a cube whose values are masked there show one where members
 /// meet, a leaf's or a total's.
@@ -607,12 +663,12 @@ fn a_row_hidden_from_the_user_there_reads_nothing_there() {
             let u = cells_read(ok_u(&s, "a", "POST", path, body));
             assert_eq!((&u[0], &u[1], &u[3]), (&null, &admin[1], &admin[3]), "{x}");
         }
-        // Over a set it is the own cell of the member stood at, as without
-        // `CurrentMember`: left out. What is reached from it is another's.
-        for (x, all, own) in [
-            (format!("[b].[C].({v})"), 5, json!(1)),
-            (format!("[b].[C].({here},{v})"), 5, json!(1)),
-            (format!("[b].[C].({here}.Parent,{v})"), 15, null.clone()),
+        // So over a set of which one member is hidden there, by whatever
+        // the tuple names of it.
+        for (x, all) in [
+            (format!("[b].[C].({v})"), 5),
+            (format!("[b].[C].({here},{v})"), 5),
+            (format!("[b].[C].({here}.Parent,{v})"), 15),
         ] {
             let q = format!(
                 "WITH MEMBER [M].[M].[x] AS Sum({{[P].[P].[a],[P].[P].[c]}}, {x}) \
@@ -620,7 +676,7 @@ fn a_row_hidden_from_the_user_there_reads_nothing_there() {
             );
             let (path, body) = ("ExecuteMDX?$expand=Cells($select=Value)", json!({ "MDX": q }));
             assert_eq!(cells_read(s.ok("a", "POST", path, body.clone())), [json!(all)], "{x}");
-            assert_eq!(cells_read(ok_u(&s, "a", "POST", path, body)), [own], "{x}");
+            assert_eq!(cells_read(ok_u(&s, "a", "POST", path, body)), [Value::Null], "{x}");
         }
         // A member the tuple names stands, whatever the row; what a
         // condition beside it asks of the row's is asked of none.
@@ -750,10 +806,10 @@ fn a_hidden_row_beside_members_that_meet_there_gives_a_formula_nothing() {
         assert_eq!(cells_read(s.ok("a", "POST", path, body.clone())), [json!(15), json!(15)], "{x}");
         assert_eq!(cells_read(ok_u(&s, "a", "POST", path, body)), [Value::Null, json!(15)], "{x}");
     }
-    // Over a set, its own member hidden there is left out (5 of 5 and 5),
-    // and one named beside the set's gives nothing.
+    // Over a set, its own member hidden there gives nothing, as one named
+    // beside the set's.
     for (x, all, own) in [
-        ("Sum({[K].[K].[k],[K].[K].[l]}, [b].[R].([M].[M].[v]))", 10, json!(5)),
+        ("Sum({[K].[K].[k],[K].[K].[l]}, [b].[R].([M].[M].[v]))", 10, Value::Null),
         ("Sum({[K].[K].[k],[K].[K].[l]}, [b].[R].([K].[K].[k],[M].[M].[v]))", 10, Value::Null),
         ("Sum({[K].[K].[k],[K].[K].[l]}, [b].[R].([K].[K].[l],[M].[M].[v]))", 10, json!(10)),
         (
@@ -761,7 +817,7 @@ fn a_hidden_row_beside_members_that_meet_there_gives_a_formula_nothing() {
             12,
             Value::Null,
         ),
-        ("Count(Filter({[K].[K].[k],[K].[K].[l]}, [b].[R].([M].[M].[v]) > 1))", 2, json!(1)),
+        ("Count(Filter({[K].[K].[k],[K].[K].[l]}, [b].[R].([M].[M].[v]) > 1))", 2, Value::Null),
         ("Count(Filter({[K].[K].[k],[K].[K].[l]}, [b].[R].([K].[K].[k],[M].[M].[v]) > 1))", 2, Value::Null),
     ] {
         let rows = "{[P].[P].[Y]} * {[P].[Alt].[N]}";

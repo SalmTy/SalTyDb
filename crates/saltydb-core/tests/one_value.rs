@@ -361,8 +361,18 @@ fn hold(db: &Db, from: &str, measure: &str, reads: &[String], rows: &str, more: 
     hold_for(db, users(db), from, measure, reads, rows, more);
 }
 
+/// How many cells it held that the users were shown, and how many not.
 #[track_caller]
-fn hold_for(db: &Db, users: Vec<User<'_>>, from: &str, measure: &str, reads: &[String], rows: &str, more: &str) {
+fn hold_for(
+    db: &Db,
+    users: Vec<User<'_>>,
+    from: &str,
+    measure: &str,
+    reads: &[String],
+    rows: &str,
+    more: &str,
+) -> [usize; 2] {
+    let mut held = [0; 2];
     for some in reads.chunks(12) {
         let members: Vec<String> =
             some.iter().enumerate().map(|(i, x)| format!("MEMBER {measure}.[x{i}] AS {x}")).collect();
@@ -373,7 +383,7 @@ fn hold_for(db: &Db, users: Vec<User<'_>>, from: &str, measure: &str, reads: &[S
             ""
         };
         let q = format!(
-            "WITH SET [Kept] AS {{[P].[P].[b]}} {inner} {} SELECT {{{}{more}}} ON 0, {rows} ON 1 FROM [{from}]",
+            "WITH {SETS} {inner} {} SELECT {{{}{more}}} ON 0, {rows} ON 1 FROM [{from}]",
             members.join(" "),
             columns.join(",")
         );
@@ -392,11 +402,22 @@ fn hold_for(db: &Db, users: Vec<User<'_>>, from: &str, measure: &str, reads: &[S
                         user.elements,
                         user.cells,
                     );
+                    if all.is_some() {
+                        held[usize::from(value.is_none())] += 1;
+                    }
                 }
             }
         }
     }
+    held
 }
+
+/// The sets of the queries `hold` asks: one of a member named, and some
+/// that are made by the values of cells, outside every formula.
+const SETS: &str = "SET [Kept] AS {[P].[P].[b]} \
+    SET [Big] AS Filter({[P].[P].[X],[P].[P].[a],[P].[P].[b],[P].[P].[d]}, [C].([M].[M].[v]) > 1) \
+    SET [First] AS TopCount({[P].[P].[a],[P].[P].[b],[P].[P].[d]}, 2, [C].([M].[M].[v])) \
+    SET [Of] AS Tail([Big], 2)";
 
 #[test]
 fn a_cell_read_in_any_form_has_one_value() {
@@ -495,6 +516,65 @@ fn over(set: &str, x: &str) -> Vec<String> {
     out
 }
 
+/// Every function over a set, in each way its members' cells are read, gives
+/// a user from whom cells are hidden what it gives everybody, or nothing:
+/// never what the other members' cells make.
+#[test]
+fn every_function_over_a_set_has_one_value() {
+    let db = build();
+    let (v, sales) = ("[M].[M].[v]", "[P].[P].[X],[P].[P].[a],[P].[P].[b],[P].[P].[d]");
+    let mut asked = Vec::new();
+    for set in ["{X}".replace('X', sales).as_str(), "[Big]", "[First]", "[Of]"] {
+        for x in [v, "[M].[M].[ratio]", "[D].([M].[M].[v])", "[P].[P].[Num]", "[M].[M].[inner]"] {
+            asked.extend(over(set, x));
+            for made in [
+                "Filter({set}, {x} > 1)",
+                "Order({set}, {x}, BDESC)",
+                "Order({set}, {x}, DESC)",
+                "TopCount({set}, 1, {x})",
+                "TopSum({set}, 9, {x})",
+                "BottomPercent({set}, 50, {x})",
+                "NonEmpty({set}, {{x}})",
+            ] {
+                if made.starts_with("NonEmpty") && !x.starts_with("[M].[M]") {
+                    continue;
+                }
+                let made = made.replace("{set}", set).replace("{x}", x);
+                asked.push(format!("Count({made}) + 1"));
+                asked.push(format!("Len(Generate({made}, [P].[P].CurrentMember.Name, \",\"))"));
+                asked.push(format!("Sum({made}, [M].[M].[w])"));
+                asked.push(format!("Rank([P].[P].[d], {made}) + 1"));
+                asked.push(format!("([M].[M].[w], {made}.Item(0).Item(0))"));
+            }
+        }
+        asked.push(format!("Count({set}) + 1"));
+        asked.push(format!("{set}.Count + 1"));
+        asked.push(format!("Len(SetToStr({set}))"));
+        asked.push(format!("Aggregate(CrossJoin({set}, {{{v}}}))"));
+        asked.push(format!("Count(CrossJoin({set}, {{{v},[M].[M].[ratio]}}), EXCLUDEEMPTY)"));
+        // (A set of another dimension than the hidden cell's member.)
+        asked.push(format!("Sum({set}, Sum({{{v},[M].[M].[w]}}, ([P].[P].CurrentMember)))"));
+    }
+    asked.push("Sum({[M].[M].[v],[M].[M].[w]}, ([P].[P].[b]))".into());
+    asked.push("([P].[P].[T],[M].[M].[v]) - Sum({[M].[M].[v],[M].[M].[w]}, ([P].[P].[b]))".into());
+    asked.push("Sum({[P].[Alt].[S],[P].[Alt].[R]}, [M].[M].[v])".into());
+    asked.push("Sum({[P].[Alt].[S],[P].[Alt].[R]}, [D].([M].[M].[v]))".into());
+    asked.push(format!("Count(DrilldownMemberTop({{[P].[P].[X]}}, {{[P].[P].[X]}}, 1, {v})) + 1"));
+    asked.push(format!("Generate(TopCount([P].[P].[X].Children, 1, {v}), [P].[P].CurrentMember.Name)"));
+    let of = || users(&db).into_iter().filter(|u| u.elements.is_empty()).collect::<Vec<_>>();
+    assert_eq!(of().len(), 20);
+    let [shown, hidden] = hold_for(&db, of(), "C", "[M].[M]", &asked, "{[P].[P].[X],[P].[P].[c]}", "");
+    assert!(shown > 10_000 && hidden > 10_000, "{shown} {hidden}");
+    // From a cube without the dimension, whose own cells nobody hides.
+    let there: Vec<String> = ["[C].([M].[M].[v])", "[D].([M].[M].[v])", "[C].([M].[M].[ratio])"]
+        .iter()
+        .flat_map(|x| over(&format!("{{{sales}}}"), x).into_iter().chain(over("[Big]", x)))
+        .filter(|x| !x.contains("[M].[M].[w]"))
+        .collect();
+    let [shown, hidden] = hold_for(&db, of(), "Q", "[M].[M]", &there, "{[L].[L].[l]}", "");
+    assert!(shown > 1_000 && hidden > 200, "{shown} {hidden}");
+}
+
 /// A cell hidden from the user that is named beside a set's members, and is
 /// none of theirs, is read as in any formula: the function over the set
 /// gives nothing. (It was read as empty, and nothing taken off.)
@@ -545,69 +625,106 @@ fn a_function_over_a_set_reads_no_hidden_cell_as_empty() {
     assert_eq!(cells(&User { db: &db, elements: vec![], cells: vec![("C", ["b", "v"])] }), [None, twelve]);
 }
 
-/// The set's own tuples whose cell is hidden from the user are left out, as
-/// those of hidden elements are, in every way the cell is read; a set made
-/// by a value is the one of an axis, where such a cell is empty.
+/// A function over a set that reads a cell hidden from the user, a member's
+/// own or another, gives nothing, in every way the cell is read; so does one
+/// over a set of the query that was made by such a cell. (The member was
+/// left out: 9, a figure of that user alone.) One that reads none goes on.
 #[test]
-fn a_function_over_a_set_leaves_out_its_own_hidden_cells() {
+fn a_function_over_a_hidden_cell_of_a_set_gives_nothing() {
     let db = build();
     let user = User { db: &db, elements: vec![], cells: vec![("C", ["b", "v"])] };
     // By hand, of a 1, b 2 (hidden), d 8, where w is one more: what
-    // everybody is shown, and the user.
-    let of: [(&str, &str, Option<&str>); 41] = [
-        ("Sum({s}, {v})", "11", Some("9")),
-        ("Aggregate({s}, {v})", "11", Some("9")),
-        ("Avg({s}, {v}) * 3", "11", Some("13.5")),
-        ("Min({[P].[P].[b],[P].[P].[d]}, {v})", "2", Some("8")),
-        ("Max({[P].[P].[a],[P].[P].[b]}, {v})", "2", Some("1")),
-        ("Median({s}, {v})", "2", Some("4.5")),
-        ("Varp({s}, {v}) * 9", "86", Some("110.25")),
-        ("Covariance({s}, {v}, [M].[M].[w]) * 9", "86", Some("110.25")),
-        ("Count(CrossJoin({s}, {{v}}), EXCLUDEEMPTY)", "3", Some("2")),
-        ("Count({s})", "3", Some("3")),
-        ("Rank([P].[P].[a], {s}, {v})", "3", Some("2")),
-        ("Rank([P].[P].[b], {s}, {v})", "2", None),
-        ("Rank([P].[P].[a], {s}, 0 - {v})", "1", Some("1")),
-        ("Generate({s}, CStr({v}), \",\")", "1,2,8", Some("1,,8")),
-        // (Not twice nothing, less 3; nor the branch for no value.)
-        ("Sum({s}, {v} * 2 - [M].[M].[w])", "8", Some("7")),
-        ("Sum({s}, IIF({v} > 0, 1, 2))", "3", Some("2")),
-        ("Sum({s}, [C].({v}))", "11", Some("9")),
-        ("Sum({s}, ([P].[P].CurrentMember, {v}))", "11", Some("9")),
-        ("Sum({s}, [M].[M].[twice])", "22", Some("18")),
-        ("Sum({s}, [C].([M].[M].[twice]))", "22", Some("18")),
-        ("Sum(CrossJoin({s}, {[M].[M].[twice]}))", "22", Some("18")),
-        ("Sum(CrossJoin({s}, {{v},[M].[M].[w]}))", "25", Some("23")),
-        ("Sum({[P].[P].[X],[P].[P].[Y]}, Sum([P].[P].CurrentMember.Children, {v}))", "15", Some("13")),
-        ("Sum({[P].[P].[b],[P].[P].[d]}, Sum({{v},[M].[M].[w]}))", "22", Some("20")),
-        ("Sum({s}, Sum({{v},[M].[M].[w]}, ([P].[P].[b])))", "15", None),
-        ("([P].[P].[X], [M].[M].[halves])", "3", Some("1")),
-        // The own cell of a member of the set also where a member of
-        // another dimension than the set's is named with it: that of v,
-        // and that of b, each at the other.
-        ("Sum({{v},[M].[M].[w]}, ([P].[P].[b]))", "5", Some("3")),
-        ("([P].[P].[T], {v}) - Sum({{v},[M].[M].[w]}, ([P].[P].[b]))", "10", Some("12")),
-        ("Sum({s}, ([P].[P].CurrentMember, {v}) + 0 * ([P].[P].[T], [M].[M].[w]))", "11", Some("9")),
-        // A set made by the value: the axis's.
-        ("Count(Filter({s}, {v} < 100))", "3", Some("3")),
-        ("Count(Filter({s}, {v} > 1))", "2", Some("1")),
-        ("Count(Filter({s}, [M].[M].[twice] > 2))", "2", Some("1")),
-        ("Count(Filter({s}, [C].([M].[M].[twice]) < 3))", "1", Some("2")),
-        ("Sum(TopCount({s}, 2, {v}), {v})", "10", Some("9")),
-        ("Len(Generate(Order({s}, {v}, BASC), [P].[P].CurrentMember.Name))", "3", Some("3")),
-        ("Rank([P].[P].[b], Order({s}, {v}, BASC))", "2", Some("1")),
-        ("Rank([P].[P].[b], Order({s}, [C].({v}), BASC))", "2", Some("1")),
-        // A cell named that is none of the tuple's.
-        ("Count(Filter({s}, ([P].[P].[b], {v}) > 5)) + 1", "1", None),
-        ("Count(Filter({s}, [M].[M].[less] > 5)) + 1", "2", None),
-        ("Sum({s}, [M].[M].[less])", "5", None),
-        ("Sum({s}, Rank([P].[P].[b], {s}, {v}))", "6", None),
+    // everybody is shown.
+    let nothing = [
+        ("Sum({s}, {v})", "11"),
+        ("Aggregate({s}, {v})", "11"),
+        ("Avg({s}, {v}) * 3", "11"),
+        ("Min({[P].[P].[b],[P].[P].[d]}, {v})", "2"),
+        ("Max({[P].[P].[a],[P].[P].[b]}, {v})", "2"),
+        ("Median({s}, {v})", "2"),
+        ("Varp({s}, {v}) * 9", "86"),
+        ("Covariance({s}, {v}, [M].[M].[w]) * 9", "86"),
+        ("Count(CrossJoin({s}, {{v}}), EXCLUDEEMPTY)", "3"),
+        ("Rank([P].[P].[a], {s}, {v})", "3"),
+        ("Rank([P].[P].[b], {s}, {v})", "2"),
+        ("Rank([P].[P].[a], {s}, 0 - {v})", "1"),
+        ("Generate({s}, CStr({v}), \",\")", "1,2,8"),
+        ("Sum({s}, {v} * 2 - [M].[M].[w])", "8"),
+        ("Sum({s}, IIF({v} > 0, 1, 2))", "3"),
+        ("Sum({s}, [C].({v}))", "11"),
+        ("Sum({s}, ([P].[P].CurrentMember, {v}))", "11"),
+        ("Sum({s}, [M].[M].[twice])", "22"),
+        ("Sum({s}, [C].([M].[M].[twice]))", "22"),
+        ("Sum(CrossJoin({s}, {[M].[M].[twice]}))", "22"),
+        ("Sum(CrossJoin({s}, {{v},[M].[M].[w]}))", "25"),
+        ("Sum({[P].[P].[X],[P].[P].[Y]}, Sum([P].[P].CurrentMember.Children, {v}))", "15"),
+        ("Sum({[P].[P].[b],[P].[P].[d]}, Sum({{v},[M].[M].[w]}))", "22"),
+        ("Sum({s}, Sum({{v},[M].[M].[w]}, ([P].[P].[b])))", "15"),
+        ("([P].[P].[X], [M].[M].[halves])", "3"),
+        // A set of another dimension than the hidden cell's member.
+        ("Sum({{v},[M].[M].[w]}, ([P].[P].[b]))", "5"),
+        ("([P].[P].[T], {v}) - Sum({{v},[M].[M].[w]}, ([P].[P].[b]))", "10"),
+        // A set made in the formula by the value.
+        ("Count(Filter({s}, {v} < 100))", "3"),
+        ("Count(Filter({s}, {v} > 1))", "2"),
+        ("Count(Filter({s}, [M].[M].[twice] > 2))", "2"),
+        ("Count(Filter({s}, [C].([M].[M].[twice]) < 3))", "1"),
+        ("Sum(TopCount({s}, 2, {v}), {v})", "10"),
+        ("Sum(TopSum({s}, 8, {v}), [M].[M].[w])", "9"),
+        ("Len(Generate(Order({s}, {v}, BASC), [P].[P].CurrentMember.Name))", "3"),
+        ("Rank([P].[P].[b], Order({s}, {v}, BASC))", "2"),
+        ("Rank([P].[P].[b], Order({s}, [C].({v}), BASC))", "2"),
+        ("Count(NonEmpty({s}, {[M].[M].[twice]}))", "3"),
+        ("Count(DrilldownMemberTop({[P].[P].[X]}, {[P].[P].[X]}, 1, {v}))", "2"),
+        ("Count(Filter({s}, ([P].[P].[b], {v}) > 5)) + 1", "1"),
+        ("Count(Filter({s}, [M].[M].[less] > 5)) + 1", "2"),
+        ("Sum({s}, [M].[M].[less])", "5"),
+        ("Sum({s}, Rank([P].[P].[b], {s}, {v}))", "6"),
+        ("[C].(TopCount({s}, 1, {v}).Item(0).Item(0), [M].[M].[w])", "9"),
+        // A set of the query, made by the value outside every formula.
+        ("Count([Big])", "2"),
+        ("Sum([Big], [M].[M].[w])", "12"),
+        ("[Big].Item(0).Item(0).Name", "b"),
+        ("Count(Head([Last], 1)) + Count([Last])", "2"),
+        ("Rank([P].[P].[d], [Doubled])", "2"),
+        ("Count({[Big],[P].[P].[T]})", "3"),
+        ("Count([Asked])", "3"),
+        // A subset of the model that is: one worked out, and by whom.
+        ("Count([P].[P].[Over])", "2"),
     ];
-    for (x, all, own) in of {
+    let known = [
+        ("Count({s})", "3"),
+        ("Rank([P].[P].[b], {s})", "2"),
+        ("Sum({s}, [M].[M].[w])", "14"),
+        ("Count(Filter({s}, [M].[M].[w] > 2))", "2"),
+        ("Rank([P].[P].[c], {s}, {v}) + 1", "1"),
+        ("Sum({[P].[P].[X],[P].[P].[Y]}, {v})", "15"),
+        ("Sum({s}, ([P].[P].[X], {v}))", "9"),
+        ("Sum({[P].[P].[a],[P].[P].[d]}, IIF([P].[P].CurrentMember.Name = \"b\", ([P].[P].[b],{v}), {v}))", "9"),
+        // (Kept by the value the cell holds, as under NON EMPTY.)
+        ("Count(NonEmpty({s}, {{v}}))", "3"),
+        ("Count(NonEmpty(CrossJoin({s}, {{v}})))", "3"),
+        ("Count([Wide])", "2"),
+        ("Sum([Wide], [M].[M].[w])", "12"),
+    ];
+    db.db
+        .execute(vec![Op::CreateSubset {
+            dimension: "P".into(),
+            hierarchy: "P".into(),
+            name: "Over".into(),
+            expression: Some("{Filter({[P].[P].[a],[P].[P].[b],[P].[P].[d]}, [C].([M].[M].[v]) > 1)}".into()),
+            elements: vec![],
+        }])
+        .unwrap();
+    let of = nothing.iter().map(|x| (x, false)).chain(known.iter().map(|x| (x, true)));
+    for ((x, all), goes_on) in of {
         for set in ["{[P].[P].[a],[P].[P].[b],[P].[P].[d]}", "[Few]"] {
             let x = x.replace("{s}", set).replace("{v}", "[M].[M].[v]");
             let q = format!(
                 "WITH SET [Few] AS {{[P].[P].[a],[P].[P].[b],[P].[P].[d]}} \
+                 SET [Big] AS Filter([Few], [M].[M].[v] > 1) SET [Last] AS Tail([Big], 1) \
+                 SET [Doubled] AS Filter([Few], [M].[M].[twice] > 2) SET [Wide] AS Filter([Few], [M].[M].[w] > 2) \
+                 SET [Asked] AS Filter([Few], [D].([M].[M].[v]) > 0 AND [C].([M].[M].[v]) > 0) \
                  MEMBER [M].[M].[twice] AS [M].[M].[v] * 2 \
                  MEMBER [M].[M].[less] AS [M].[M].[v] - ([P].[P].[b],[M].[M].[v]) \
                  MEMBER [M].[M].[halves] AS Sum({{[P].[Alt].[S],[P].[Alt].[R]}}, [M].[M].[v]) \
@@ -620,27 +737,126 @@ fn a_function_over_a_set_leaves_out_its_own_hidden_cells() {
                 let number = |v: Option<String>| {
                     v.map(|v| v.parse::<f64>().map_or(v, |n| ((n * 1e6).round() / 1e6).to_string()))
                 };
-                assert_eq!(number(cell(&AllowAll)).as_deref(), Some(all), "{x}");
+                assert_eq!(number(cell(&AllowAll)).as_deref(), Some(*all), "{x}");
+                let own = goes_on.then_some(*all);
                 assert_eq!(number(cell(&user)).as_deref(), own, "{x} (cell by cell: {cell_by_cell})");
             }
         }
     }
 }
 
-/// Where every member of the set is hidden at the member of another
-/// dimension that is named, nothing is taken off.
+/// A set of the query made by a condition is the user's own on an axis,
+/// where a hidden cell is an empty one, and nothing to a formula, whatever
+/// the cell holds: which rows have an empty one is not told. Whether the
+/// axis or the formula reads it first is the same.
 #[test]
-fn a_set_of_which_every_cell_is_hidden_has_no_value() {
+fn a_set_made_by_a_hidden_cell_is_an_axiss_and_no_formulas() {
+    let db = build();
+    let user = User { db: &db, elements: vec![], cells: vec![("C", ["b", "v"])] };
+    for held in [2.0, 0.0] {
+        write(&db.db, "C", ["b", "v"], held);
+        for (on, rows) in [("[Big]", 1), ("{[Big],[P].[P].[T]}", 2), ("{[P].[P].[T],[Big]}", 2)] {
+            let q = format!(
+                "WITH SET [Big] AS Filter({{[P].[P].[a],[P].[P].[b],[P].[P].[d]}}, [M].[M].[v] > 1) \
+                 MEMBER [M].[M].[x] AS Count([Big]) + 10 SELECT {{[M].[M].[x],[M].[M].[w]}} ON 0, {on} ON 1 FROM [C]"
+            );
+            for cell_by_cell in [false, true] {
+                let got = shown(&db, &q, cell_by_cell, &user);
+                assert_eq!(got.len(), rows * 2, "{on}");
+                let at = |c: &str| got[&("d".to_string(), c.to_string())].clone();
+                assert_eq!([at("x"), at("w")], [None, Some("9".into())], "{on} over {held}");
+                let count = if held > 1.0 { "12" } else { "11" };
+                let all = shown(&db, &q, cell_by_cell, &AllowAll);
+                assert_eq!(all[&("d".to_string(), "x".to_string())].as_deref(), Some(count));
+            }
+        }
+    }
+    // Nor is one that a question about a hidden member made, though each
+    // query's set has the same literal in it: kept from the second on.
+    let q = "WITH SET [A] AS {[P].[P].[b].Level.Members} SET [B] AS {[P].[P].[b].Level.Members} \
+             SET [C] AS {[P].[P].[b].Level.Members} SET [N] AS Filter({[P].[P].[a],[P].[P].[c]}, [P].[P].[b].Name = \"b\") \
+             MEMBER [M].[M].[1] AS Count([A]) + 1 MEMBER [M].[M].[2] AS Count([B]) + 1 MEMBER [M].[M].[3] AS Count([C]) + 1 \
+             MEMBER [M].[M].[4] AS Count([N]) + 1 \
+             SELECT {[M].[M].[1],[M].[M].[2],[M].[M].[3],[M].[M].[4]} ON 0, {[P].[P].[T]} ON 1 FROM [C]";
+    let cells = |user: &dyn MemberFilter| {
+        let got = shown(&db, q, false, user);
+        ["1", "2", "3", "4"].map(|c| got[&("T".to_string(), c.to_string())].clone())
+    };
+    assert_eq!(cells(&AllowAll), ["5", "5", "5", "3"].map(|n| Some(n.to_string())));
+    assert_eq!(cells(&User { db: &db, elements: vec!["b"], cells: vec![] }), [None, None, None, None]);
+    // A cell only looked ahead for, of the branch that is not taken, is not
+    // one the set was made by. (Of enough tuples to be read ahead: T's
+    // sales are not known then.)
+    let q = "WITH SET [Many] AS Filter(CrossJoin([P].[P].Members, {[M].[M].[v],[M].[M].[w],[M].[M].[num]}), \
+             IIF(([P].[P].[T],[M].[M].[w]) > 0, 1, ([P].[P].[b],[M].[M].[v])) > 0) \
+             MEMBER [M].[M].[x] AS Count([Many]) SELECT {[M].[M].[x]} ON 0, {[P].[P].[T]} ON 1 FROM [C]";
+    for cell_by_cell in [false, true] {
+        let cell = |user: &dyn MemberFilter| shown(&db, q, cell_by_cell, user).into_values().next().unwrap();
+        assert_eq!(cell(&AllowAll).as_deref(), Some("21"));
+        assert_eq!(cell(&user).as_deref(), Some("21"));
+    }
+}
+
+/// That a function over a set reads a hidden cell is found once for the
+/// query's cells that ask it, not at each of them again.
+#[test]
+fn a_hidden_cell_of_a_set_is_come_to_once() {
+    struct Counted<'a>(User<'a>, std::sync::atomic::AtomicUsize);
+    impl MemberFilter for Counted<'_> {
+        fn visible(&self, d: &str, h: &str, e: u32) -> bool {
+            self.0.visible(d, h, e)
+        }
+        fn hides_cells(&self, cube: &Cube) -> bool {
+            self.0.hides_cells(cube)
+        }
+        fn cell_hidden(&self, cube: &Cube, at: &[u32]) -> bool {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.0.cell_hidden(cube, at)
+        }
+    }
+    let db = build();
+    for x in [
+        "Sum([Few], [M].[M].[v])",
+        "Median([Few], [M].[M].[v])",
+        "Rank([P].[P].[a], [Few], [M].[M].[v])",
+        "Count(Filter([Few], [M].[M].[v] > 0))",
+        "Count(TopCount([Few], 2, [M].[M].[v]))",
+        "Count(Order([Few], [M].[M].[v], BASC))",
+    ] {
+        let asked = |rows: &str| {
+            let user = User { db: &db, elements: vec![], cells: vec![("C", ["b", "v"])] };
+            let user = Counted(user, Default::default());
+            let q = format!(
+                "WITH SET [Few] AS {{[P].[P].[a],[P].[P].[c],[P].[P].[d],[P].[P].[b]}} MEMBER [M].[M].[x] AS {x} \
+                 SELECT {{[M].[M].[x]}} ON 0, {rows} ON 1 FROM [C]"
+            );
+            assert!(shown(&db, &q, false, &user).values().all(Option::is_none), "{x}");
+            user.1.into_inner()
+        };
+        let one = asked("{[P].[P].[T]}");
+        assert!(one >= 4, "{x} {one}");
+        assert_eq!(asked("{[P].[P].[T],[P].[P].[X],[P].[P].[Y],[P].[P].[a],[P].[P].[c],[P].[P].[d]}"), one, "{x}");
+    }
+}
+
+/// A total less a sum over a set of another dimension than the hidden cells'
+/// member gives nothing, be one of its cells hidden or every one.
+#[test]
+fn a_total_less_a_sum_of_hidden_cells_gives_nothing() {
     let db = build();
     let q = "WITH MEMBER [M].[M].[x] AS ([P].[P].[T],[M].[M].[v]) - Sum({[M].[M].[v],[M].[M].[w]},([P].[P].[b])) \
              SELECT {[M].[M].[x]} ON 0, {[P].[P].[T]} ON 1 FROM [C]";
     for cell_by_cell in [false, true] {
         let cell = |user: &dyn MemberFilter| shown(&db, q, cell_by_cell, user).into_values().next().unwrap();
         assert_eq!(cell(&AllowAll).as_deref(), Some("10"));
-        let user = User { db: &db, elements: vec![], cells: vec![("C", ["b", "v"]), ("C", ["b", "w"])] };
-        assert_eq!(cell(&user).as_deref(), Some("15"));
-        // (An element is another matter: it is named, and in no set.)
-        assert_eq!(cell(&User { db: &db, elements: vec!["b"], cells: vec![] }), None);
+        for (elements, cells) in [
+            (vec![], vec![("C", ["b", "v"])]),
+            (vec![], vec![("C", ["b", "w"])]),
+            (vec![], vec![("C", ["b", "v"]), ("C", ["b", "w"])]),
+            (vec!["b"], vec![]),
+        ] {
+            assert_eq!(cell(&User { db: &db, elements, cells }), None);
+        }
     }
 }
 
@@ -664,22 +880,22 @@ fn a_hidden_cell_read_ahead_hides_no_error() {
 /// The same where the set's members meet the row's: of the leaf there, also
 /// in another cube, by its name.
 #[test]
-fn a_function_over_a_set_leaves_out_the_hidden_leaf_its_member_meets() {
+fn a_function_over_a_set_that_meets_a_hidden_leaf_gives_nothing() {
     let db = build();
     let q = "WITH MEMBER [M].[M].[x] AS Sum({[P].[Alt].[S],[P].[Alt].[R]}, [D].([M].[M].[v])) \
              SELECT {[M].[M].[x]} ON 0, {[P].[P].[X]} ON 1 FROM [C]";
     let cell = |user: &dyn MemberFilter| shown(&db, q, false, user).into_values().next().unwrap();
     // (a and b there: 10 and 20.)
     assert_eq!(cell(&AllowAll).as_deref(), Some("30"));
-    assert_eq!(cell(&User { db: &db, elements: vec![], cells: vec![("D", ["b", "v"])] }).as_deref(), Some("10"));
-    // And in a set made while a formula is worked out: X, with 10, is in it.
+    assert_eq!(cell(&User { db: &db, elements: vec![], cells: vec![("D", ["b", "v"])] }), None);
+    // And of a set of the query made by such a sum.
     let q = "WITH MEMBER [M].[M].[y] AS Sum({[P].[P].[a],[P].[P].[b]}, [D].([M].[M].[v])) \
-             SET [Kept] AS Filter({[P].[P].[X],[P].[P].[Y]}, [M].[M].[y] = 10) \
+             SET [Kept] AS Filter({[P].[P].[X],[P].[P].[Y]}, [M].[M].[y] = 30) \
              MEMBER [M].[M].[x] AS Sum({[P].[P].[X],[P].[P].[Y]}, Count([Kept])) \
              SELECT {[M].[M].[x]} ON 0, {[P].[P].[X]} ON 1 FROM [C]";
     let cell = |user: &dyn MemberFilter| shown(&db, q, false, user).into_values().next().unwrap();
-    assert_eq!(cell(&AllowAll), None);
-    assert_eq!(cell(&User { db: &db, elements: vec![], cells: vec![("D", ["b", "v"])] }).as_deref(), Some("4"));
+    assert_eq!(cell(&AllowAll).as_deref(), Some("4"));
+    assert_eq!(cell(&User { db: &db, elements: vec![], cells: vec![("D", ["b", "v"])] }), None);
 }
 
 /// A member hidden from the user empties cells, or is not in a set: it
@@ -968,20 +1184,20 @@ fn a_formula_over_a_hidden_empty_cell_gives_nothing() {
         assert_eq!(cell(&User { db: &db, elements: vec![], cells: vec![("C", ["b", "v"])] }), None, "{x}");
         assert_eq!(cell(&User { db: &db, elements: vec![], cells: vec![("C", ["a", "v"])] }).as_deref(), Some("100"));
     }
-    // (Left out of a set it says nothing either.)
+    // (Nor in a function over a set.)
     let q = "WITH MEMBER [M].[M].[x] AS Sum({[P].[P].[b]},[M].[M].[v]) + 100 SELECT {[M].[M].[x]} ON 0, {[P].[P].[a]} ON 1 FROM [C]";
     let user = User { db: &db, elements: vec![], cells: vec![("C", ["b", "v"])] };
     let held = || shown(&db, q, false, &user).into_values().next().unwrap();
-    assert_eq!(held().as_deref(), Some("100"));
+    assert_eq!(held(), None);
     write(&db.db, "C", ["b", "v"], 2.0);
-    assert_eq!(held().as_deref(), Some("100"));
+    assert_eq!(held(), None);
 }
 
 /// A condition of an axis goes on where a cell is hidden, as empty: the
-/// rows are the user's, their cells everybody's. And what works over a set
-/// goes on without what is hidden in it.
+/// rows are the user's, their cells everybody's. A formula with the same
+/// condition gives nothing.
 #[test]
-fn a_condition_and_a_set_go_on_without_hidden_cells() {
+fn a_condition_of_an_axis_goes_on_over_hidden_cells() {
     let db = build();
     let user = User { db: &db, elements: vec![], cells: vec![("C", ["b", "v"])] };
     let q =
@@ -994,7 +1210,7 @@ fn a_condition_and_a_set_go_on_without_hidden_cells() {
         let at = |row: &str, column: &str| got[&(row.to_string(), column.to_string())].clone();
         assert_eq!(got.len(), 9);
         assert_eq!([at("a", "x"), at("b", "x"), at("c", "x")], [Some("11".into()), None, Some("14".into())]);
-        assert_eq!([at("a", "y"), at("a", "z")], [Some("11".into()), Some("1".into())]);
+        assert_eq!([at("a", "y"), at("a", "z")], [None, None]);
     }
 }
 
@@ -1065,11 +1281,12 @@ fn a_formula_over_cells_the_user_reads_has_one_value() {
     }
 }
 
-/// An aggregate of a set of which the user may not read every cell is no
-/// cell at the total: it is the sum of the others, for a ratio the sum of
-/// their ratios. Of one that hides nothing of the set it is everybody's.
+/// An aggregate of a set of which the user may not read every cell gives
+/// nothing, also where two aggregates cross; of one that hides nothing of
+/// the set it is everybody's. (It was the sum of the others, for a ratio the
+/// sum of their ratios.)
 #[test]
-fn an_aggregate_with_a_hidden_cell_is_the_sum_of_the_others() {
+fn an_aggregate_with_a_hidden_cell_gives_nothing() {
     let db = build();
     let q = "WITH MEMBER [P].[P].[z] AS Aggregate({[P].[P].[a],[P].[P].[b],[P].[P].[d]}) \
              MEMBER [P].[P].[one] AS Aggregate({[P].[P].[b]}) \
@@ -1079,9 +1296,9 @@ fn an_aggregate_with_a_hidden_cell_is_the_sum_of_the_others() {
     let (total, of_b) = (11.0 / 14.0, 2.0 / 3.0);
     let cases: [(&[&str], [Option<f64>; 6]); 4] = [
         (&[], [Some(11.0), Some(total), Some(25.0), Some(2.0), Some(of_b), Some(5.0)]),
-        (&["v"], [Some(9.0), Some(total), Some(23.0), None, Some(of_b), Some(3.0)]),
-        (&["ratio"], [Some(11.0), Some(1.0 / 2.0 + 8.0 / 9.0), Some(25.0), Some(2.0), None, Some(5.0)]),
-        (&["v", "ratio", "w"], [Some(9.0), Some(1.0 / 2.0 + 8.0 / 9.0), Some(20.0), None, None, None]),
+        (&["v"], [None, Some(total), None, None, Some(of_b), None]),
+        (&["ratio"], [Some(11.0), None, Some(25.0), Some(2.0), None, Some(5.0)]),
+        (&["v", "ratio", "w"], [None; 6]),
     ];
     for (hidden, want) in cases {
         let user = User { db: &db, elements: vec![], cells: hidden.iter().map(|m| ("C", ["b", *m])).collect() };
@@ -1103,6 +1320,29 @@ fn an_aggregate_with_a_hidden_cell_is_the_sum_of_the_others() {
     let got = shown(&db, q, false, &User { db: &db, elements: vec!["b"], cells: vec![] });
     let ratio: f64 = got[&("z".to_string(), "ratio".to_string())].as_ref().unwrap().parse().unwrap();
     assert!((ratio - 9.0 / 11.0).abs() < 1e-9, "{ratio}");
+    // Beside members that meet, at c and d (12 and 14): asked about are
+    // these, not the leaves under them, which every total includes. And
+    // so is a total in the set.
+    let q = "WITH MEMBER [M].[M].[y] AS Aggregate({[M].[M].[v],[M].[M].[w]}) \
+             SELECT {[M].[M].[y]} ON 0, {([P].[P].[Y],[P].[Alt].[N])} ON 1 FROM [C]";
+    let of_total = "WITH MEMBER [P].[P].[z] AS Aggregate({[P].[P].[X],[P].[P].[Y]}) \
+             SELECT {[M].[M].[v]} ON 0, {[P].[P].[z]} ON 1 FROM [C]";
+    for (hidden, met, total) in
+        [("c", Some("26"), Some("15")), ("Y", None, None), ("N", None, Some("15")), ("T", Some("26"), Some("15"))]
+    {
+        let user = User { db: &db, elements: vec![], cells: vec![("C", [hidden, "v"])] };
+        for cell_by_cell in [false, true] {
+            let cell = |q: &str| shown(&db, q, cell_by_cell, &user).into_values().next().unwrap();
+            assert_eq!((cell(q).as_deref(), cell(of_total).as_deref()), (met, total), "{hidden}");
+        }
+    }
+    // The cell itself where they meet, a ratio, is the total's too.
+    let q = "WITH MEMBER [M].[M].[x] AS [M].[M].[ratio] * 14 \
+             SELECT {[M].[M].[x]} ON 0, {([P].[P].[Y],[P].[Alt].[N])} ON 1 FROM [C]";
+    let user = User { db: &db, elements: vec![], cells: vec![("C", ["c", "ratio"])] };
+    for user in [&AllowAll as &dyn MemberFilter, &user] {
+        assert_eq!(shown(&db, q, false, user).into_values().next().unwrap().as_deref(), Some("12"));
+    }
 }
 
 /// Everybody's default member decides whether the row that names it is the

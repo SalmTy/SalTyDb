@@ -19,11 +19,10 @@ impl<'a> Evaluator<'a> {
         let mut keys = Keys::with_capacity(tuples.len());
         for t in &tuples {
             let cc = self.apply_tuple(ctx, t);
-            let v = self.at_tuple(t, &cc, true, |me| match expr {
-                Some(Expr::Null) | None => me.cell(&cc),
-                Some(e) => me.eval_scalar(e, &cc),
-            })?;
-            keys.push(v.unwrap_or(V::Empty));
+            keys.push(match expr {
+                Some(Expr::Null) | None => self.cell(&cc)?,
+                Some(e) => self.eval_scalar(e, &cc)?,
+            });
         }
         let mut keyed: Vec<(f64, Tuple)> = keys.into_keys().into_iter().zip(tuples).collect();
         if top {
@@ -200,25 +199,36 @@ impl<'a> Evaluator<'a> {
         }))
     }
 
-    /// A set made to be kept: whether hidden elements were left out of it
-    /// is remembered with it (see `met_set`).
+    /// A set made to be kept: whether hidden elements were left out of it,
+    /// or hidden cells taken as empty, is remembered with it (see `met_set`).
     pub(super) fn set_kept(&mut self, make: impl FnOnce(&mut Self) -> Result<Vec<Tuple>>) -> Result<Arc<Vec<Tuple>>> {
-        let before = self.met_hidden.replace(false);
+        let before = (self.met_hidden.replace(false), self.taken_empty.replace(false));
         let set = make(self);
-        let hidden = self.met_hidden.replace(before);
+        let (hidden, guessed) = (self.met_hidden.replace(before.0), self.taken_empty.replace(before.1));
         let set = Arc::new(set?);
         if hidden {
             self.cut_sets.insert(Arc::as_ptr(&set) as usize);
             self.met_hidden.set(true);
         }
+        if guessed {
+            self.guessed_sets.insert(Arc::as_ptr(&set) as usize);
+            self.taken_empty.set(true);
+        }
         Ok(set)
     }
 
-    /// Notes that a kept set is read.
-    pub(super) fn met_set(&self, set: &Arc<Vec<Tuple>>) {
-        if self.cut_sets.contains(&(Arc::as_ptr(set) as usize)) {
+    /// Notes that a kept set is read. One that was made with a hidden cell
+    /// as empty is as good as that cell to a formula: which members it has
+    /// is so for this user alone.
+    pub(super) fn met_set(&mut self, set: &Arc<Vec<Tuple>>) -> Result<()> {
+        let at = Arc::as_ptr(set) as usize;
+        if self.cut_sets.contains(&at) {
             self.met_hidden.set(true);
         }
+        if self.guessed_sets.contains(&at) {
+            self.hidden_cell()?;
+        }
+        Ok(())
     }
 
     /// The default member of a hierarchy where an expression asks for it.
@@ -555,7 +565,7 @@ impl<'a> Evaluator<'a> {
         }
         for (i, tuple) in asked {
             let c = self.apply_tuple(ctx, &tuple);
-            steps[i].value = self.select_by(key, &tuple, &c)?;
+            steps[i].value = self.eval_scalar(key, &c)?;
         }
         if keys::both_kinds(steps.iter().map(|s| &s.value)) {
             let values = steps.iter_mut().map(|s| std::mem::replace(&mut s.value, V::Empty)).collect();

@@ -1172,7 +1172,7 @@ the model and its answers are the test `zero_suppression` (`saltydb-core`).
 | `ViewZeroOut` | Stored cells no rule gives | The stored cells | n/a | Yes | below |
 | Cell `$filter` (`Value ne null`, `ne 0`, `gt 0`, `ne ''`) | The value of the cellset's cell | The cellset | Yes | Yes | not measured: a pass over cells already made |
 | Sandbox | The sandbox's value over the base | The overlay's cells are in every scan above | Yes | Yes | not measured separately |
-| Cell security | Rows: the value held. Conditions, orders and sets: empty. Formulas: nothing (the reference server: empty) | n/a | Yes, after the fix below | Yes | a lookup per cell read, only for users with a `}CellSecurity_` cube |
+| Cell security | Rows: the value held. Conditions and orders of an axis: empty. Formulas, functions over a set in them too: nothing (the reference server: empty) | n/a | Yes, after the fix below | Yes | a lookup per cell read, only for users with a `}CellSecurity_` cube |
 | Spreading through a suppressed cellset | The cube's cells, not the cellset's rows | n/a | n/a | Yes | not measured |
 
 ### Found and fixed

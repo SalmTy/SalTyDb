@@ -232,38 +232,28 @@ impl<'a> Evaluator<'a> {
     /// server reads the first as the calculated member alone and the
     /// second as empty), beside a calculated member that is no aggregate,
     /// for a hierarchy outside the cube, and where one of the cells is
-    /// hidden from the user (the others are then summed).
+    /// hidden from the user, which the sum then comes to.
     pub(super) fn aggregate_cell(&mut self, set: &[Tuple], ctx: &[Mem]) -> Result<Option<V>> {
         let mut at = vec![None; self.dims.len()];
         if !self.totals_of(set, &mut at) {
             return Ok(None);
         }
-        // (The cells of the set's members, which the user may read each.)
-        let asked = at.iter().map(|t: &Option<Total>| t.as_ref().map(|t| t.members().to_vec())).collect();
-        self.total_asked(at, asked, ctx)
+        self.total_at(at, self.masks, ctx)
     }
 
-    /// The cell at the totals `at`, whoever asks: a total includes the
-    /// cells under it the user may not read (see `meet_value`, whose reader
-    /// has been asked about).
-    pub(super) fn total_cell(&mut self, at: Vec<Option<Total>>, ctx: &[Mem]) -> Result<Option<V>> {
-        self.total_asked(at, Vec::new(), ctx)
-    }
-
-    /// The same, `None` where the user may not read one of the cells at the
-    /// elements `asked` at each position (empty: nobody is asked about).
-    fn total_asked(
-        &mut self,
-        mut at: Vec<Option<Total>>,
-        mut asked: Vec<Option<Vec<ElementId>>>,
-        ctx: &[Mem],
-    ) -> Result<Option<V>> {
+    /// The cell at the totals `at` (see `aggregate_cell`). With `asks`,
+    /// `None` where the user may not read one of the cells it is of: those
+    /// at the members of the aggregates, and where members meet at what
+    /// they stand at. The cells under a total the user may read are not
+    /// asked about: it includes the hidden ones. (`meet_value` does not
+    /// ask: its reader has.)
+    pub(super) fn total_at(&mut self, mut at: Vec<Option<Total>>, asks: bool, ctx: &[Mem]) -> Result<Option<V>> {
         let Some(cube) = self.cube else { return Ok(None) };
         let n = self.dims.len();
         if self.collecting.is_some() || self.elsewhere.is_some() || ctx.len() < n {
             return Ok(None);
         }
-        let asks = self.masks && !asked.is_empty();
+        let mut met: Vec<(usize, Vec<ElementId>)> = Vec::new();
         for p in 0..n {
             let MId::Calc(c) = ctx[p].id else { continue };
             if at[p].is_some() {
@@ -272,14 +262,14 @@ impl<'a> Evaluator<'a> {
             // (Members of several hierarchies: the leaves under them all.)
             if let Some(meet) = self.calcs[c as usize].meet.clone() {
                 if self.at_hidden_leaf(cube, &meet) {
-                    return self.hidden_at(ctx).map(Some);
+                    return self.hidden_cell().map(Some);
                 }
                 if meet.leaves.is_empty() && meet.alone().is_none() {
                     return Ok(Some(V::Empty));
                 }
                 at[p] = Some(meet.alone().map_or_else(|| meet.total.clone(), |e| Total::of([e])));
                 if asks {
-                    asked[p] = Some(meet.stands_at(cube));
+                    met.push((p, meet.stands_at(cube)));
                 }
                 continue;
             }
@@ -289,12 +279,8 @@ impl<'a> Evaluator<'a> {
                 return Ok(None);
             }
             let other = self.eval_set(&args[0], ctx, None)?;
-            let before: Vec<bool> = at.iter().map(Option::is_some).collect();
             if !self.totals_of(&other, &mut at) || at[p].is_none() {
                 return Ok(None);
-            }
-            for (q, total) in at.iter().enumerate().filter(|(q, _)| asks && !before[*q]) {
-                asked[q] = total.as_ref().map(|t| t.members().to_vec());
             }
         }
         let mut ids = Vec::with_capacity(n);
@@ -315,16 +301,20 @@ impl<'a> Evaluator<'a> {
             }
         }
         if asks {
-            let of: Vec<Vec<ElementId>> =
-                asked.into_iter().zip(&ids).map(|(all, e)| all.unwrap_or_else(|| vec![*e])).collect();
+            // (`ids` has the one member of a total that is not kept.)
+            let mut of: Vec<&[ElementId]> = ids.iter().map(std::slice::from_ref).collect();
+            for (p, total) in totals.iter().enumerate() {
+                of[p] = total.as_ref().map_or(of[p], Total::members);
+            }
+            met.iter().for_each(|(p, stands)| of[*p] = stands);
             let (mut k, mut idx) = (ids.clone(), vec![0; n]);
-            for i in 0..of.iter().map(Vec::len).product() {
+            for i in 0..of.iter().map(|x| x.len()).product() {
                 crate::cancel::check_every(i, 1024)?;
                 (0..n).for_each(|p| k[p] = of[p][idx[p]]);
                 if self.filter.cell_hidden(cube, &k) {
                     return Ok(None);
                 }
-                grid::next_index(&mut idx, of.iter().map(Vec::len));
+                grid::next_index(&mut idx, of.iter().map(|x| x.len()));
             }
         }
         let value = match self.source {
