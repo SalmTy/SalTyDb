@@ -136,6 +136,17 @@ fn holds(dims: &[Arc<Dimension>], at: &Stand, p: usize, e: ElementId) -> bool {
     }
 }
 
+/// The elements stood at at a position.
+fn elements_at(dims: &[Arc<Dimension>], at: &Stand, p: usize) -> Vec<ElementId> {
+    let d = &dims[p];
+    match &at.ids[p] {
+        Some(ids) => ids.iter().copied().collect(),
+        None => (0..d.id_capacity() as ElementId)
+            .filter(|e| d.element(*e).is_some() && (at.any[p] || leaf_number(dims, p, *e)))
+            .collect(),
+    }
+}
+
 /// The leaves beneath the elements stood at.
 fn leaves(dims: &[Arc<Dimension>], at: &Stand) -> Region {
     let each = at.ids.iter().zip(dims);
@@ -229,9 +240,19 @@ impl Totals<'_> {
             // (`STET` at a total is what its leaves come to, listed by who
             // asks.)
             Support::Empty | Support::Stored => Some(KeySet::empty(dims.len())),
-            // (Which totals a condition over elements takes is not asked.)
-            Support::All | Support::Pred { .. } => None,
+            Support::All => None,
+            Support::Pred { .. } => {
+                let holds = self.narrowed(cube, compiled, dims, std::slice::from_ref(support), at);
+                holds.is_none().then(|| KeySet::empty(dims.len()))
+            }
             Support::Inter(parts) => {
+                // (The elements a condition over them leaves out are not
+                // gone on with: a closing given to the years alone is none
+                // of a month's.)
+                let Some(at) = self.narrowed(cube, compiled, dims, parts, at) else {
+                    return Ok(Some(KeySet::empty(dims.len())));
+                };
+                let at = &at;
                 let mut ranked: Vec<(u64, &Support)> =
                     parts.iter().filter_map(|p| Some((self.cells(cube, p)?, p))).collect();
                 ranked.sort_by_key(|(cells, _)| *cells);
@@ -259,6 +280,44 @@ impl Totals<'_> {
                 Some(KeySet::union_all(dims.len(), all))
             }
         })
+    }
+
+    /// The cells stood at less the elements for which a condition among
+    /// the parts of a product does not hold, where it is on those of one
+    /// position alone. `None`: it holds for none.
+    fn narrowed(
+        &self,
+        cube: &Cube,
+        compiled: &Compiled,
+        dims: &[Arc<Dimension>],
+        parts: &[Support],
+        at: &Stand,
+    ) -> Option<Stand> {
+        let mut at = at.clone();
+        let mut coords = vec![0; dims.len()];
+        for part in parts {
+            let Support::Pred { positions, expr, .. } = part else { continue };
+            let [p] = positions[..] else { continue };
+            let from = elements_at(dims, &at, p);
+            if from.len() as u128 > PRED_LIMIT {
+                continue;
+            }
+            let ids: FxHashSet<ElementId> = (from.into_iter())
+                .filter(|e| {
+                    coords[p] = *e;
+                    let ctx =
+                        Ctx { model: self.model, cube, compiled, dims, coords: &coords, leaf: false, totals: None };
+                    // (One that fails is taken to hold.)
+                    eval(&ctx, expr).map_or(true, |v| v.num() != 0.0)
+                })
+                .collect();
+            if ids.is_empty() {
+                return None;
+            }
+            at.ids[p] = Some(Arc::new(ids));
+            at.any[p] = false;
+        }
+        Some(at)
     }
 
     /// How many cells the cubes a part reads hold: which part of a product
@@ -437,12 +496,7 @@ fn stands_at(
             DbArg::Lit(_) | DbArg::Any => continue,
         };
         let own = &dims[p];
-        let from: Vec<ElementId> = match &at.ids[p] {
-            Some(ids) => ids.iter().copied().collect(),
-            None => (0..own.id_capacity() as ElementId)
-                .filter(|e| own.element(*e).is_some() && (at.any[p] || leaf_number(dims, p, *e)))
-                .collect(),
-        };
+        let from = elements_at(dims, at, p);
         // (Too many: it may stand at any.)
         if from.len() as u128 > PRED_LIMIT {
             continue;

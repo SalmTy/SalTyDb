@@ -132,6 +132,8 @@ fn totals_over_leaves_that_read_what_rules_give_a_total() {
         "['c'] = C: IF(['a'] > 0, ['a'] / ['b'], 0);",
         "['c'] = C: 5;",
         "['c'] = C: IF(!Port @= 'East', ['a'], 3);",
+        // (To some totals alone, by their elements.)
+        "['c'] = C: IF(ELLEV('Port', !Port) > 1, ['a'], CONTINUE); ['c'] = C: IF(!Term @= 't2', ['a'] + 1, 0);",
         "['Coast', 'c'] = C: ['East', 'a']; ['East', 'c'] = C: ['Coast', 'c'] + 1;",
         // (Through another total rules give, here and in another cube.)
         "['d'] = C: ['a'] * 3; ['c'] = C: ['d'] - 1;",
@@ -298,6 +300,22 @@ fn a_large_total_over_a_rate_given_at_a_total() {
         assert!((total() - all - more).abs() < 1e-6, "{v}: after a write");
         put(vec![(22, 3, "y", 0.0)]);
         assert_eq!(total(), all, "{v}: as it was");
+    }
+}
+
+/// A rule that gives the totals of one level, by a condition on the
+/// element, has nothing gone through where the totals read are of another.
+#[test]
+fn a_condition_on_the_total_leaves_out_the_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = harbour(dir.path());
+    write(&db, "Dock", &["p1", "t2", "a"], 3.0.into());
+    rules(&db, "Dock", "['c'] = C: IF(ELLEV('Term', !Term) > 0, ['a'], CONTINUE);");
+    for (month, sum, gone_through) in [("!Term", 0.0, 0), ("'Year'", 45.0, 15)] {
+        rules(&db, "Trip", &format!("['b'] = N: DB('Dock', 'East', {month}, 'c');"));
+        saltydb_core::rules::stats::take();
+        assert_eq!(number(&db, "Trip", &["Whole", "Year", "b"]), sum, "{month}");
+        assert_eq!(saltydb_core::rules::stats::take().consolidated_cells, gone_through, "{month}");
     }
 }
 
