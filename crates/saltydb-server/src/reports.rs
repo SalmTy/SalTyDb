@@ -1106,14 +1106,20 @@ mod tests {
         let r = Reporter::new(&cfg).unwrap();
         r.mark_running(&cfg.logging.directory);
         // (The hook is the process's: put back at once. A panic of another
-        // test in between would be written here too, and fail this one.)
-        let previous = std::panic::take_hook();
-        let hooked = r.clone();
-        std::panic::set_hook(Box::new(move |info| hooked.panic(info)));
+        // test in between, one it makes on purpose, goes where it went: it
+        // was written here too, and failed this test.)
+        let before = Arc::new(std::panic::take_hook());
+        let (hooked, others, here) = (r.clone(), before.clone(), std::thread::current().id());
+        std::panic::set_hook(Box::new(move |info| match std::thread::current().id() == here {
+            true => hooked.panic(info),
+            false => others(info),
+        }));
+        let another = std::thread::spawn(|| panic!("of another test, on purpose")).join();
         let caught = std::panic::catch_unwind(|| {
             panic!("the ledger has a first row");
         });
-        std::panic::set_hook(previous);
+        std::panic::set_hook(Box::new(move |info| before(info)));
+        assert!(another.is_err());
         assert!(caught.is_err());
         let reports = files(r.directory());
         assert_eq!(reports.len(), 1, "{reports:?}");
