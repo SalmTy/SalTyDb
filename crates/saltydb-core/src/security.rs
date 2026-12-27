@@ -527,6 +527,33 @@ fn read_right(model: &Model, cube: &Cube, key: &[ElementId]) -> Option<(CellValu
     }
 }
 
+/// What many cells of a security cube say, read together: one by one after
+/// that where some of them, not told which, cannot be told (what was read of
+/// other nodes for the batch is remembered: run in `routed_together`).
+/// `None`: the request was cancelled.
+fn said_together(model: &Model, cube: &Cube, keys: &[&[ElementId]]) -> Option<Vec<Said>> {
+    let (_, before) = crate::rules::undefined_read();
+    let read = crate::rules::for_a_right(|| model.read_many(cube, keys));
+    if matches!(read, Err(crate::Error::Cancelled)) {
+        return None;
+    }
+    // (Counted on every thread: another's only costs the longer way.)
+    if let Some(values) = read.ok().filter(|_| crate::rules::undefined_read().1 == before) {
+        let all: Option<Vec<Said>> = values
+            .iter()
+            .map(|v| match v {
+                CellValue::String(v) if v.trim().is_empty() => Some(Said::Nothing),
+                CellValue::String(v) => Some(Said::Text(v.clone())),
+                CellValue::Number(_) => None,
+            })
+            .collect();
+        if all.is_some() {
+            return all;
+        }
+    }
+    Some(keys.iter().map(|k| said(model, cube, k)).collect())
+}
+
 fn said(model: &Model, cube: &Cube, key: &[ElementId]) -> Said {
     match read_right(model, cube, key) {
         None => Said::Failed,
@@ -1154,7 +1181,8 @@ fn rights_of<'a>(all: &'a mut HashMap<NameKey, ElementRights>, model: &Model, di
 /// Every element's level in an element security cube whose rights rules
 /// give, for some groups: the groups no statement names from the stored
 /// rights in one pass, the others read in batches, a group at a time.
-/// (`None` where some cannot be told: which, a batch does not say.)
+/// (Where some of a batch cannot be told, which it does not say, each of
+/// its rights is asked by itself.)
 fn rule_rights(model: &Model, cube: &Cube, groups: &[ElementId]) -> Option<rustc_hash::FxHashMap<ElementId, Level>> {
     let dims = model.cube_dims(cube).ok()?;
     let d = dims.first()?;
@@ -1183,13 +1211,8 @@ fn rule_rights(model: &Model, cube: &Cube, groups: &[ElementId]) -> Option<rustc
         for part in open.chunks(1 << 16) {
             let keys: Vec<[ElementId; 2]> = part.iter().map(|e| [*e, g]).collect();
             let refs: Vec<&[ElementId]> = keys.iter().map(|k| k.as_slice()).collect();
-            let (_, before) = crate::rules::undefined_read();
-            let values = crate::rules::for_a_right(|| model.read_many(cube, &refs)).ok()?;
-            if crate::rules::undefined_read().1 != before {
-                return None;
-            }
-            for (e, v) in part.iter().zip(values) {
-                if let CellValue::String(v) = v {
+            for (e, said) in part.iter().zip(said_together(model, cube, &refs)?) {
+                if let Said::Text(v) = said {
                     let l = Level::parse(&v);
                     let at = table.entry(*e).or_insert(Level::None);
                     *at = (*at).max(l);
@@ -1396,8 +1419,7 @@ impl CellSecurity<'_> {
 
     /// Works out the rights at many cells together, before each is asked
     /// about, where rules give them on a cluster: one that reads a cube
-    /// another node leads was a round trip a cell. (A batch does not say
-    /// which cell cannot be told: those are left to be asked one by one.)
+    /// another node leads was a round trip a cell.
     pub fn read_ahead<'k>(&self, cells: impl Iterator<Item = &'k [ElementId]>) {
         let mut slot = self.rights.borrow_mut();
         let rights = &mut **slot.as_mut().expect("rights");
@@ -1416,22 +1438,17 @@ impl CellSecurity<'_> {
                 part.iter().flat_map(|k| self.groups.iter().map(move |g| [k, &[*g][..]].concat())).collect();
             debug_assert!(asked.iter().all(|k| k.len() == picked + 1));
             let refs: Vec<&[ElementId]> = asked.iter().map(Vec::as_slice).collect();
-            let (_, before) = crate::rules::undefined_read();
-            let read =
-                self.principal.routed_together(|| crate::rules::for_a_right(|| self.model.read_many(&self.sec, &refs)));
-            let Ok(values) = read else { return };
-            if crate::rules::undefined_read().1 != before {
+            let Some(all) = self.principal.routed_together(|| said_together(self.model, &self.sec, &refs)) else {
                 return;
-            }
-            for (key, values) in part.iter().zip(values.chunks(self.groups.len())) {
-                let level = values.iter().try_fold(None, |best: Option<Level>, v| match v {
-                    CellValue::String(v) if v.trim().is_empty() => Some(best),
-                    CellValue::String(v) => Some(best.max(Some(Level::parse(v)))),
-                    CellValue::Number(_) => None,
+            };
+            for (key, all) in part.iter().zip(all.chunks(self.groups.len())) {
+                // (One that cannot be told is none: see `ask_key`.)
+                let level = all.iter().filter_map(|said| match said {
+                    Said::Nothing => None,
+                    Said::Text(v) => Some(Level::parse(v)),
+                    Said::Failed => Some(Level::None),
                 });
-                if let Some(level) = level {
-                    rights.seen.insert(key.clone(), (level, true));
-                }
+                rights.seen.insert(key.clone(), (level.max(), true));
             }
         }
     }

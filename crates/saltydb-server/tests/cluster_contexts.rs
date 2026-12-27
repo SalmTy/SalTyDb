@@ -842,6 +842,36 @@ fn cell_security_that_reads_another_node_asks_it_once_for_a_grid() {
     assert_eq!(shown, 12);
     let made = trips() - before;
     assert!((1..=12).contains(&made), "{made} round trips for a grid of 602 cells");
+    // One right that cannot be told (it rests on a circle) is none, and the
+    // others are asked for together all the same.
+    a.ok(E, "PATCH", "Cubes('Closed')", json!({ "Rules": "['d30'] = N: ['d30', 'v'] + 1;" }));
+    cl.settle();
+    *n.as_user.lock().unwrap() = Some(("u".into(), "pw".into()));
+    let before = trips();
+    let mdx = "SELECT {[M].[M].[v]} ON 0, {[Day].[Day].Members} ON 1 FROM [Log]";
+    let shown = n.values(E, "", mdx).iter().filter(|v| !v.is_null()).count();
+    assert_eq!(shown, 5);
+    let made = trips() - before;
+    assert!((1..=8).contains(&made), "{made} round trips for a grid of 301 cells, one right not to be told");
+    // Nor do rights on elements.
+    let sec = "}ElementSecurity_Day";
+    a.ok(
+        E,
+        "POST",
+        "Cubes",
+        json!({ "Name": sec, "Dimensions@odata.bind": ["Dimensions('Day')", "Dimensions('}Groups')"] }),
+    );
+    let rule = "[] = S: IF(DB('Closed', !Day, 'v') > 0, 'NONE', 'READ');";
+    a.ok(E, "PATCH", "Cubes('%7DElementSecurity_Day')", json!({ "Rules": rule }));
+    cl.settle();
+    *n.as_user.lock().unwrap() = Some(("u".into(), "pw".into()));
+    let before = trips();
+    let mdx = "SELECT {[M].[M].[v]} ON 0, {[Day].[Day].Members} ON 1 FROM [Log]";
+    // (Four closed, the one not told, and the total of them all.)
+    let listed = n.values(E, "", mdx).len();
+    assert_eq!(listed, 301 - 6);
+    let made = trips() - before;
+    assert!(made <= 100, "{made} round trips for the rights on 301 elements");
 }
 
 /// Rights that read a cube the other node leads where a cell without a
