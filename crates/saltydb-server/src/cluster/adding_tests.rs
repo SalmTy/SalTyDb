@@ -1162,3 +1162,21 @@ fn a_shard_that_lost_its_majority_keeps_no_other_group_from_being_changed() {
     }
     [a, b, c].into_iter().for_each(stopped);
 }
+
+/// A request that looks for a group's leader ends as its node stops: it holds
+/// the node's databases no longer than that. (It looked on for 10 s.)
+#[test]
+fn a_node_that_stops_looks_for_no_leader() {
+    let (_nodes, mut running) = founded(&["a", "b", "c"], &["a", "b", "c"]);
+    let a = running.remove(0);
+    running.into_iter().for_each(stopped);
+    let through = cluster(&a).clone();
+    wait_long("no leader", || !led(&[&a], "P"), || said(&[&a]));
+    let left = without_node(&through.membership(), 3);
+    let asked = std::thread::spawn(move || through.change_group("P", None, left.nodes, false).unwrap_err());
+    std::thread::sleep(Duration::from_millis(300));
+    let began = Instant::now();
+    stopped(a);
+    asked.join().unwrap();
+    assert!(began.elapsed() < ROUTE_TIMEOUT / 2, "{:?}", began.elapsed());
+}

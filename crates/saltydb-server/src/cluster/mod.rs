@@ -1406,6 +1406,11 @@ impl Cluster {
             if Instant::now() > deadline {
                 return Err(last_err.unwrap_or_else(|| io_err(format!("no leader for {}", group_name(db, group)))));
             }
+            // (Nobody is heard from any more: it went on for its 10 s, and kept
+            // the database of a node that had stopped open for as long.)
+            if self.stop.load(Ordering::Acquire) {
+                return Err(last_err.unwrap_or_else(|| io_err("the node stops")));
+            }
             // A hinted leader outside the members is one on its way out of
             // the group: it leads until the change commits.
             let target = std::mem::replace(&mut follow, true)
