@@ -1035,6 +1035,10 @@ fn a_query_sent_on_is_not_repeated_for_a_database_not_served_there() {
         wait_long("a leader of every group", || led(&all, db), || said(&all));
         model(&a.registry, db, 4);
     }
+    // (Else node a itself may not serve Q yet as the group of its catalog
+    // loses node b.)
+    let served = || all.iter().all(|n| ["P", "Q"].iter().all(|db| closed(n, db).is_none()));
+    wait_long("both databases served on both nodes", served, || said(&all));
     let (ca, cb) = (cluster(&a.registry), cluster(&b.registry));
     let there = |db: &str, on: &Arc<Cluster>| {
         let model = a.registry.get(db).unwrap().model();
