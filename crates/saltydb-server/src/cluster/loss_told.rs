@@ -62,6 +62,16 @@ impl Cluster {
     /// know more of the lost one, or have the copy that is left.
     pub(super) fn everyone_answers(&self, lost: &Lost, m: &ClusterMembership, told: &Told) -> Done<()> {
         if let Some(silent) = m.nodes.iter().find(|n| n.id != lost.id && !told.contains_key(&n.id)) {
+            // (Slow is not gone: it is not to be removed for that.)
+            if self.call(silent.id, &Msg::Number, true, Wait::For(CATALOG_ASK)).is_ok() {
+                return refused(
+                    409,
+                    format!(
+                        "Node {} answers, and has not told in time which copies it has. Send the request again.",
+                        silent.name
+                    ),
+                );
+            }
             let copies = all_copies(told);
             let up = |set: &BTreeSet<NodeId>| {
                 set.iter().filter(|n| **n != lost.id && told.contains_key(n)).count() * 2 > set.len()
@@ -199,14 +209,32 @@ impl Cluster {
         refused(409, format!("{group} cannot go on: {why}"))
     }
 
-    fn doubtful(&self, lost: &Lost, on: NodeId, doubt: Doubt) -> String {
+    fn lacking(&self, on: NodeId, doubt: Doubt) -> String {
         let on = self.spoken_of(on);
         let why = match doubt {
-            Doubt::Unsynced => format!("Storage.SyncMode is Never, and node {on} was started again since"),
+            Doubt::Unsynced => {
+                format!("it was written under Storage.SyncMode Never, and node {on} was started again since")
+            }
             Doubt::Cut => "the end of its log was damaged and cut away".to_string(),
         };
+        format!("the copy on node {on} may lack the last changes that were acknowledged ({why})")
+    }
+
+    /// The groups that go on with a copy that may lack something, with why.
+    pub(super) fn may_lack(&self, plans: &[Plan]) -> Vec<String> {
+        let of = |p: &Plan| match p.then {
+            Then::Alone(on, Some(doubt)) => {
+                Some(format!("{}: {}", group_name(&p.db, p.group), self.lacking(on, doubt)))
+            }
+            _ => None,
+        };
+        plans.iter().filter_map(of).collect()
+    }
+
+    fn doubtful(&self, lost: &Lost, on: NodeId, doubt: Doubt) -> String {
         format!(
-            "the copy on node {on} may lack the last changes that were acknowledged ({why}). Start node {} if that is possible at all. To go on without them, send \"Confirm\": \"{}\".",
+            "{}. Start node {} if that is possible at all. To go on without them, send \"Confirm\": \"{}\".",
+            self.lacking(on, doubt),
             lost.name,
             sentences(&lost.name).1
         )
@@ -253,6 +281,10 @@ impl Cluster {
                     out.push(format!("{}: {}", group_name(&p.db, p.group), self.doubtful(lost, on, doubt)));
                 }
             }
+        }
+        if !before {
+            let lacking = self.may_lack(plans).into_iter();
+            out.extend(lacking.map(|l| format!("{l}. It went on with that copy: look at what was written last.")));
         }
         let open: u64 = alone.iter().filter_map(|p| p.copy.as_ref()).map(not_known).sum();
         if open > 0 {
@@ -310,7 +342,8 @@ impl Cluster {
             "Warnings": warnings,
         });
         if !done {
-            let doubts = plans.iter().any(|p| matches!(p.then, Then::Alone(_, Some(_)))) && !self.is_lost(lost.id);
+            // (Once the number is barred either sentence is taken.)
+            let doubts = plans.iter().any(|p| matches!(p.then, Then::Alone(_, Some(_))));
             let (short, long) = sentences(&lost.name);
             let confirm = if doubts { long } else { short };
             answer["Send"] = json!({ "Id": lost.name, "Number": lost.id, "Confirm": confirm });

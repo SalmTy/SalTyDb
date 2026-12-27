@@ -295,7 +295,8 @@ cubes that exceed one machine.
   vote of the moment it was cut off, for an election that a majority agreed to and it did not
   finish: then the group elects once more. No vote given is ever forgotten for this. A member that
   has not heard from its leader for a second names none (`ClusterStatus` and the requests it
-  routes).
+  routes). Nor does `ClusterStatus` show a leader that no majority has acknowledged for a second: the
+  consensus library lets one whose followers are gone take itself for the leader for good.
   It must also hear from its leaders at once, or it serves nothing: other nodes therefore never skip a node they failed to reach: they try it
   with a short timeout (100 ms instead of a second), and replication to it is tried again
   every 150 ms. A restarted node is caught up 0.4 s after it starts and no leader changes.
@@ -695,9 +696,10 @@ told is further. A learner does not pass, nor a copy that was being sent a snaps
 stopped or whose database is damaged, or a node the catalog's log has removed. Copies that do not run
 (the shard was placed elsewhere) are read from their files.
 
-Two cases in which S may lack what it acknowledged: `SyncMode: Never` and a start since, and an end
-of its log that was damaged and cut away. Both are over once a leader that has committed an entry of
-its own finds S's log as far as that, or S has led and applied one. Else the request is refused, unless
+Two cases in which S may lack what it acknowledged: a log written under `SyncMode: Never` and a start
+since, and an end of it that was damaged and cut away. Both are kept in the group's folder (the files
+`unsynced` and `cut`), so a start in another mode forgets neither. Both are over once a leader that has
+committed an entry of its own finds S's log as far as that, or S has led and applied one. Else the request is refused, unless
 its confirmation says that changes may be missing.
 
 **How it goes on.** The consensus library changes members through a leader only, and S cannot be
@@ -711,6 +713,9 @@ elected. But a member takes what a leader sends it. S sends its own member, thro
 3. One entry after that end: the members are S. No learners.
 4. S calls an election, is its own majority, and with its first entry commits all before it.
 
+A group that does not count L (any more) is left as it is, and the same is looked at in 2: a
+request that was sent twice may come to S late, when the group has a new second copy.
+
 No file is written but by the library, and no group is stopped. The leader's number in 1 and 3 is
 2^32 and S's own: a number no node has (they end at 65,535). S's own would make S a leader at once, L may
 have asked for votes in that very term, and two nodes that each did this would write different
@@ -721,8 +726,9 @@ is refused for a later vote begins again from 1. A crash leaves the entry whole 
 **The bar.** `ClusterMembership.lost` lists the nodes declared lost, each with who, when and a random
 mark, and only grows: the catalog refuses a membership that forgets one or has its number among the
 nodes. Before a catalog without a majority can record it, the bar is in `raft/node` of S's folders. A
-node knows it before it listens. Each side of a connection tells its number and its list inside the
-proof of the secret, and judges by itself:
+node knows it before it listens. The first database's folder that has it bars L, though another's
+cannot be written: the request then ends as one that is barred and not finished. Each side of a
+connection tells its number and its list inside the proof of the secret, and judges by itself:
 
 | The two lists | Then |
 | --- | --- |
@@ -743,7 +749,7 @@ crash, through any node.
 | The other nodes answer, have every database, and look for L for 10 s; every node tells its copies; the groups are planned, or the request refused. A preview ends here | nothing |
 | **The decision**, after one more look. A catalog without a majority (a cluster of two): the bar in S's folder. Else: the record in the first catalog, which a majority takes | L barred |
 | Catalogs without a majority go on alone, one after the other | some do; L barred |
-| The cluster without L, L among the lost, each shard that goes on alone placed on its S: recorded in every catalog | the newest record counts, and the others are brought level |
+| The cluster without L, L among the lost, each shard that goes on alone placed on its S: recorded in every catalog | the newest record counts, and the others are brought level. (Where no answer to the first record comes, the nodes are asked for 5 s whether one knows L as barred; if none does, the answer is that it is not known) |
 | Those shards go on, each on its S, which does it only once its own catalog says that L is lost | the rest stands still as before |
 | Every group gets its members, as after any change of the nodes | finished |
 

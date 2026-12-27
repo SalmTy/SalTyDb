@@ -848,6 +848,7 @@ const TAIL_BYTES: u64 = 32 << 20;
 
 #[derive(Clone)]
 pub struct LogStore {
+    unsynced_before: bool,
     /// The group's folder.
     dir: Arc<Path>,
     inner: Arc<Mutex<LogInner>>,
@@ -1039,6 +1040,7 @@ impl LogStore {
             copy::note_cut(dir)?;
             set_len(&path, pos)?;
         }
+        let unsynced_before = copy::note_sync(dir, sync_mode != SyncMode::Never, &file)?;
         let vote = read_kept(&dir.join(VOTE_FILE))?;
         let last_purged: Option<LogId> = read_kept(&dir.join(PURGED_FILE))?;
         if last_log_id.is_none() {
@@ -1047,6 +1049,7 @@ impl LogStore {
         let holding = Arc::new(AtomicBool::new(false));
         Ok(LogStore {
             dir: dir.into(),
+            unsynced_before,
             purging: Arc::new(Mutex::new(Purging { holding: holding.clone(), ..Purging::default() })),
             holding,
             vote_saved_in: Arc::default(),

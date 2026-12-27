@@ -343,8 +343,11 @@ the catalog; a shard has `Replicas`.)
 dies. Two copies protect the data, not the service, and going on with one of them takes a decision
 only a person can make: no node can tell a node that is gone from one that works and is cut off.
 
-`saltydb.ClusterStatus` shows the case for `DeclareNodeLost`: a group with no `Leader` whose
-`Voters` are two, one of them the node that is gone. (`Members` is where the catalog places the
+How the case for `DeclareNodeLost` is known: the `503` of a write to such a shard, and that of
+`RemoveNode`, name the request, and its preview (step 2) lists every group concerned, through
+whichever node it is asked. `saltydb.ClusterStatus` shows a group with no `Leader` whose `Voters` are
+two, one of them the node that is gone. Ask a node that has a copy of the group: `Voters` is `null` on
+one that has none, and its `Leader` may be one of before. (`Members` is where the catalog places the
 group. After a `RemoveNode` that ended in `503` the two differ: the node is no member any more and
 is a voter still.)
 
@@ -361,19 +364,33 @@ is a voter still.)
    `NewestChange` (when the newest change in the copies left was made: a date long past says that
    this is an old copy, and not the one to go on with), the groups and the `Warnings`.
 3. **Send what `Send` says**: `{"Id": "b", "Number": 2, "Confirm": "b is lost for good"}`. The
-   groups go on with the copy that is left. Where that copy may lack the last changes (the node was
-   started again since under `SyncMode: Never`, or a damaged end of its log was cut away) the
-   sentence is a longer one that says so; start node b instead if there is any way to.
+   groups go on with the copy that is left. Where that copy may lack the last changes (it was
+   written under `SyncMode: Never`, whatever the setting is now, and the node was started again
+   since; or a damaged end of its log was cut away) the sentence is a longer one that says so; start
+   node b instead if there is any way to.
 4. **Empty or destroy the old data folders of node b** before its machine is used again.
 5. **Get back to two copies.** With three nodes or more the shards get their second copy on the
    nodes that are left, as part of the request (sent again, where a warning says that a copy was not
    ready). With two nodes there is one copy until a node is added: start node b with empty data
    folders, or another node, and `AddNode` it. Do not stop the node that is left before that.
-6. Look at `ClusterStatus` until every group has a leader and two voters.
+6. Look at `ClusterStatus`, on each node, until every group with a copy there has a `Leader` (one
+   that a majority of the group acknowledges) and its voters: the nodes of `Members`, two for a
+   shard with two copies, every node for the catalog.
 
 A request that ends in `503`, or whose answer never came (a proxy or a client gave up), is sent again
 as it was, through any node: it passes over what is done. Once the number of node b is barred, which
 the answer says, the node can never come back with what it has, and finishing is the only way on.
+The answer may also say that it is not known whether the number was barred, as the catalog's leader
+did not confirm it in time. Take it as barred: do not start node b, and send the request again. Only
+"Nothing was changed" leaves node b as it was. A copy that came into doubt after the number was barred
+goes on all the same, as there is no better one any more; the answer then says what may be missing.
+
+**Two nodes gone for good.** A second node that does not answer keeps the request from being made.
+While the catalog has a majority without the two (three of five nodes left), `RemoveNode` the second
+one first: that answers `503` where shards had one of two copies on it, and is recorded all the same.
+Then declare the other one lost, and after it the one that was removed. The first of these two
+requests is done although the removed node's shards stand still, and its `Warnings` say which and for
+which node.
 
 What becomes of changes that were under way: one that was answered with success is there. One that
 was answered `503` with "whether it was made is not known" may have been made after all, as after

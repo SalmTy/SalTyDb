@@ -149,9 +149,10 @@ fn a_group_that_needs_nothing_or_has_too_little_is_told_so() {
 }
 
 /// A copy that may lack the last changes it acknowledged goes on with the
-/// longer sentence only: after a restart under `SyncMode: Never`, and where the
-/// end of its log was damaged and cut away. Once a leader has found it level
-/// since, there is no doubt any more.
+/// longer sentence only: after a restart where it was written under `SyncMode:
+/// Never`, whatever the mode is by then, and where the end of its log was
+/// damaged and cut away. Once a leader has found it level since, there is no
+/// doubt any more.
 #[test]
 fn a_copy_that_may_lack_something_needs_the_longer_sentence() {
     let (nodes, mut all) = cluster_of(&["a", "b"], 2, &["P"]);
@@ -168,11 +169,35 @@ fn a_copy_that_may_lack_something_needs_the_longer_sentence() {
     let a = begin(&nodes, "a", &list, &["P"]);
     let told = preview(&a, "b").unwrap();
     assert_eq!(told["Send"]["Confirm"], LONGER);
-    assert!(told["Warnings"].to_string().contains("Storage.SyncMode is Never, and node a was started again"), "{told}");
+    assert!(
+        told["Warnings"].to_string().contains("under Storage.SyncMode Never, and node a was started again"),
+        "{told}"
+    );
     let e = refused(&[&a], 409, || declare(&a, 2, SENTENCE));
     assert!(e.contains("cannot go on: the copy on node a may lack the last changes"), "{e}");
+    // (Level with node b, and written unsynced on: the next start is in doubt
+    // again.)
+    let sure = |n: &Node| cluster(n).copies_here().copies.iter().all(|c| c.doubt.is_none());
+    let b = begin(&nodes, "b", &list, &["P"]);
+    wait_long("no doubt", || sure(&a) && sure(&b), || said(&[&a, &b]));
+    stopped(b);
     stopped(a);
-    // Synced: nothing is missing after a restart.
+    let a = begin(&nodes, "a", &list, &["P"]);
+    assert_eq!(preview(&a, "b").unwrap()["Send"]["Confirm"], LONGER);
+    stopped(a);
+    // (What was written unsynced is so in the mode of now too, start after
+    // start. It was gone without a word where the mode was changed first.)
+    for _ in 0..2 {
+        let a = synced("a");
+        assert_eq!(preview(&a, "b").unwrap()["Send"]["Confirm"], LONGER);
+        stopped(a);
+    }
+    // Synced since, and level with node b: nothing is missing after a restart.
+    let (a, b) = (synced("a"), synced("b"));
+    wait_served(&[&a, &b], &["P"]);
+    wait_long("no doubt", || sure(&a) && sure(&b), || said(&[&a, &b]));
+    stopped(b);
+    stopped(a);
     let a = synced("a");
     assert_eq!(preview(&a, "b").unwrap()["Send"]["Confirm"], SENTENCE);
     stopped(a);

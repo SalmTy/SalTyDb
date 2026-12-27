@@ -761,9 +761,11 @@ pub struct Cluster {
     apart: Mutex<BTreeMap<NodeId, lineage::Stranger>>,
     /// When each number was heard.
     heard: RwLock<HashMap<NodeId, lineage::Heard>>,
-    /// See `stop_before` and `look_for_only`.
+    /// See `stop_before`, `first_before` and `look_for_only`.
     #[cfg(feature = "test-support")]
     loss_stops: Mutex<Option<LossStep>>,
+    #[cfg(feature = "test-support")]
+    loss_first: Mutex<Option<(LossStep, Box<dyn FnOnce() + Send>)>>,
     #[cfg(feature = "test-support")]
     look_for: Mutex<Option<Duration>>,
 }
@@ -906,6 +908,8 @@ impl Cluster {
             heard: RwLock::default(),
             #[cfg(feature = "test-support")]
             loss_stops: Mutex::default(),
+            #[cfg(feature = "test-support")]
+            loss_first: Mutex::default(),
             #[cfg(feature = "test-support")]
             look_for: Mutex::default(),
         });
@@ -1352,7 +1356,7 @@ impl Cluster {
         let groups: Vec<serde_json::Value> = std::iter::once(None)
             .chain((0..shards as u32).map(Some))
             .map(|g: Group| {
-                let leads = self.raft(db, g).is_some_and(|r| self.is_leader(&r));
+                let (leads, leader) = self.led_by(db, g);
                 // How far this node's member of the group has got: its
                 // term, the last entry of its log and the last it applied.
                 let (term, last_log, applied) = self.raft(db, g).map_or((0, None, None), |r| {
@@ -1376,7 +1380,7 @@ impl Cluster {
                     "Shard": g,
                     "Members": self.members(g).into_iter().map(name).collect::<Vec<_>>(),
                     "Voters": voters,
-                    "Leader": if leads { Some(self.config.node_id.clone()) } else { self.leader_hint(db, g).map(name) },
+                    "Leader": leader.map(name),
                     "LedHere": leads,
                     "Term": term,
                     "LastLogIndex": last_log,
@@ -1402,6 +1406,27 @@ impl Cluster {
             "Lost": lost,
             "Apart": apart,
         })
+    }
+
+    /// Whether this node leads a group, and who does, as an operator is told:
+    /// a leader is one a majority of the group acknowledged lately. (One of two
+    /// whose other node is gone goes on taking itself for the leader, and takes
+    /// no write.) A voter of the group goes by what it hears of it, and not by
+    /// whom a request was sent on to last.
+    fn led_by(&self, db: &str, group: Group) -> (bool, Option<NodeId>) {
+        let Some(raft) = self.raft(db, group) else { return (false, self.leader_hint(db, group)) };
+        let (acknowledged, votes) = {
+            let m = raft.metrics();
+            let m = m.borrow_watched();
+            let votes = m.membership_config.membership().voter_ids().any(|v| v == self.me());
+            (acknowledged_for(&m, self.me()), votes)
+        };
+        if self.is_leader(&raft) {
+            let lately = elections::known_for(Duration::from_millis(self.config.election_timeout_ms));
+            let leads = acknowledged.is_some_and(|age| age < lately);
+            return (leads, leads.then(|| self.me()));
+        }
+        (false, if votes { self.raft_leader(&raft) } else { self.leader_hint(db, group) })
     }
 
     /// Asks every other node its time and keeps how far its clock is from
@@ -2313,10 +2338,14 @@ impl Cluster {
     /// recently, and it has applied what was committed before it led (see
     /// `serves_reads`); waited for briefly.
     fn leads_now(&self, raft: &Raft, database: &str, group: Group) -> bool {
+        self.leads_by(raft, database, group, Instant::now() + LEASE_WAIT)
+    }
+
+    /// `leads_now`, waited for until `deadline`.
+    fn leads_by(&self, raft: &Raft, database: &str, group: Group, deadline: Instant) -> bool {
         let _waiting = saltydb_core::cancel::waiting_for(|| {
             format!("a majority of {} to acknowledge this leader", group_name(database, group))
         });
-        let deadline = Instant::now() + LEASE_WAIT;
         loop {
             // (And one just elected may not have applied what was committed
             // before it: it has once it applied an entry of its own term,
@@ -2407,6 +2436,8 @@ mod election_tests;
 mod founding_tests;
 #[cfg(test)]
 mod lost_back_tests;
+#[cfg(test)]
+mod lost_late_tests;
 #[cfg(test)]
 mod lost_refused_tests;
 #[cfg(test)]

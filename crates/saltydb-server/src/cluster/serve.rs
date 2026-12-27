@@ -239,7 +239,6 @@ pub(super) fn start_group(
     }
     #[cfg(test)]
     let dir = crate::raft::group_dir(db, group);
-    let ran = cluster.places.lock().get(db.name()).is_some_and(|p| p.started.contains(&group));
     let (log, first) = cluster.open_log(db, group)?;
     cluster.keep_known();
     if log.is_empty() && db.applied_lsn(group) > 0 {
@@ -283,8 +282,7 @@ pub(super) fn start_group(
         cluster.handle.spawn(watch_log_size(raft.clone(), log, after));
     }
     let timeout = Duration::from_millis(cfg.election_timeout_ms);
-    let campaign =
-        Arc::new(elections::Campaign { level: lost::Level::of(ran, db, &log_of_group), ..Default::default() });
+    let campaign = Arc::new(elections::Campaign { level: lost::Level::of(&log_of_group), ..Default::default() });
     cluster.campaigns.lock().insert((db.name().to_string(), group), campaign.clone());
     let of = (db.name().to_string(), group);
     cluster.handle.spawn(elections::space_elections(

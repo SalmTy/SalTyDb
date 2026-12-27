@@ -92,6 +92,11 @@ impl Place {
         write_kept(&raft, NODE_FILE, self).map_err(io_err)
     }
 
+    /// What a database's folder keeps now.
+    pub(super) fn kept(db: &Database) -> Result<Option<Place>> {
+        read_kept(&db.config().storage.data_directory.join("raft").join(NODE_FILE)).map_err(io_err)
+    }
+
     /// Takes the number of a database's folder away.
     pub(super) fn remove(db: &Database) -> Result<()> {
         match std::fs::remove_file(db.config().storage.data_directory.join("raft").join(NODE_FILE)) {

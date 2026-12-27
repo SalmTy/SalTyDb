@@ -57,6 +57,10 @@ const IN_VAIN: u32 = 16;
 /// for another by then).
 const KNOWN_FOR: u32 = 4;
 
+pub(super) fn known_for(timeout: Duration) -> Duration {
+    timeout * KNOWN_FOR
+}
+
 /// The leader a member of a group knows of: itself where it leads, or the one
 /// it heard from lately. (The library names the one it heard from last until
 /// it gives a vote to another: a member that cannot win an election calls
@@ -64,7 +68,7 @@ const KNOWN_FOR: u32 = 4;
 pub(super) fn known_leader(m: &openraft::RaftMetrics<TypeConfig>, timeout: Duration) -> Option<NodeId> {
     use openraft::Instant as _;
     let leader = m.current_leader?;
-    let heard = || m.last_leader_contact.is_some_and(|at| at.elapsed() < timeout * KNOWN_FOR);
+    let heard = || m.last_leader_contact.is_some_and(|at| at.elapsed() < known_for(timeout));
     (leader == m.id || heard()).then_some(leader)
 }
 

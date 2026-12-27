@@ -163,25 +163,31 @@ impl Cluster {
     }
 
     /// Bars a number for good in this node's own folders, on disk as this
-    /// returns: before the catalog can record it.
+    /// returns: before the catalog can record it. One folder that has it bars
+    /// it: where another one's could not be written the number is barred, and
+    /// what comes after is not done. (Taken for not barred, the two nodes went
+    /// on together until this one was started again and read it.)
     pub(super) fn bar(&self, lost: &LostNode) -> Result<()> {
-        {
-            let registry = self.serving().ok_or_else(|| io_err("not serving"))?;
+        let registry = self.serving().ok_or_else(|| io_err("not serving"))?;
+        let mut databases: Vec<_> = registry.databases().collect();
+        databases.sort_by_key(|db| db.name().to_ascii_lowercase());
+        let written = databases.into_iter().try_for_each(|db| {
             let mut places = self.places.lock();
-            for db in registry.databases() {
-                let Some(place) = places.get_mut(db.name()).filter(|p| p.used()) else { continue };
-                if place.lost.iter().any(|l| l.id == lost.id) {
-                    continue;
-                }
-                place.lost.push(lost.clone());
-                if let Err(e) = place.write(db) {
-                    place.lost.pop();
-                    return Err(e);
-                }
+            let Some(place) = places.get_mut(db.name()).filter(|p| p.used()) else { return Ok(()) };
+            if place.lost.iter().any(|l| l.id == lost.id) {
+                return Ok(());
             }
-        }
+            place.lost.push(lost.clone());
+            place.write(db).inspect_err(|_| {
+                // (What the folder has is what counts. One that cannot be read
+                // may have it.)
+                if let Ok(kept) = Place::kept(db) {
+                    place.lost = kept.map(|p| p.lost).unwrap_or_default();
+                }
+            })
+        });
         self.learn_the_lost();
-        Ok(())
+        written
     }
 
     /// Notes that a node was heard; `asked`: it asked this one for something.

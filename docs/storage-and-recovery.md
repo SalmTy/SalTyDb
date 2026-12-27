@@ -384,8 +384,9 @@ same holds for a consensus group's log). A tail that is cut because its bytes ar
 because it is short, is kept beside the segment as `<segment>.damaged`; these files are not
 read again and can be removed once looked at. (Of a consensus group's log the end is cut and not
 kept; the file `cut` in the group's folder says so until a leader has found the copy to be level with
-the group again: until then the group does not go on with this copy alone without a confirmation that
-says what may be missing, see [configuration](configuration.md#a-node-is-gone-for-good).)
+the group again, and the file `unsynced` says the same of a log that was written under `SyncMode:
+Never` once the node is started again: until then the group does not go on with this copy alone
+without a confirmation that says what may be missing, see [configuration](configuration.md#a-node-is-gone-for-good).)
 
 In a consensus group's log a frame of zeros (a length and a checksum of zero, as a file grown and
 not yet written leaves it) is no entry: zeros at the end are cut away as a write cut short is,

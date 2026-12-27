@@ -14,7 +14,8 @@ use super::*;
 /// Why a copy may lack what it once acknowledged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum Doubt {
-    /// `SyncMode: Never`, and the node was started again since.
+    /// It was written under `SyncMode: Never`, and the node was started again
+    /// since.
     Unsynced,
     /// The end of the log was damaged and cut away.
     Cut,
@@ -31,19 +32,17 @@ pub(super) struct Level {
 }
 
 impl Level {
-    /// `ran`: the group ran in this folder before the node was started.
-    pub(super) fn of(ran: bool, db: &Database, log: &LogStore) -> Arc<Level> {
-        let unsynced = db.config().storage.sync_mode == saltydb_core::config::SyncMode::Never;
+    pub(super) fn of(log: &LogStore) -> Arc<Level> {
         let why = match log.was_cut() {
             true => Some(Doubt::Cut),
-            false => (ran && unsynced).then_some(Doubt::Unsynced),
+            false => log.was_unsynced().then_some(Doubt::Unsynced),
         };
         Arc::new(Level { level: AtomicBool::new(false), log: why.map(|_| log.clone()), why })
     }
 
     pub(super) fn set_level(&self) {
         if self.why.is_some() && !self.level.swap(true, Ordering::AcqRel) {
-            self.log.iter().for_each(LogStore::forget_cut);
+            self.log.iter().for_each(LogStore::forget_doubt);
         }
     }
 
@@ -266,16 +265,20 @@ impl Cluster {
             ..Copies::default()
         };
         let Ok(databases) = self.databases() else { return told };
+        // (One wait for all: a node that led many groups with the lost one
+        // waited this long for each, and its answer came too late.)
+        let until = Instant::now() + LEASE_WAIT;
         for db in databases {
             told.databases.push(db.name().to_string());
             let started = self.places.lock().get(db.name()).map(|p| p.started.clone()).unwrap_or_default();
-            told.copies.extend(started.into_iter().filter_map(|group| self.copy_here(&db, group)));
+            told.copies.extend(started.into_iter().filter_map(|group| self.copy_here(&db, group, until)));
         }
         told
     }
 
-    /// This node's copy of a group (`None`: nothing of it is left).
-    pub(super) fn copy_here(&self, db: &Arc<Database>, group: Group) -> Option<Copy> {
+    /// This node's copy of a group (`None`: nothing of it is left). `until`: how
+    /// long a majority is waited for that acknowledges this node as its leader.
+    fn copy_here(&self, db: &Arc<Database>, group: Group, until: Instant) -> Option<Copy> {
         let name = db.name().to_string();
         let empty = Copy {
             db: name.clone(),
@@ -295,8 +298,7 @@ impl Cluster {
             return match crate::raft::read_copy(&crate::raft::group_dir(db, group)) {
                 Ok(None) => None,
                 Ok(Some(kept)) => {
-                    let unsynced = db.config().storage.sync_mode == saltydb_core::config::SyncMode::Never;
-                    let doubt = if kept.cut { Some(Doubt::Cut) } else { unsynced.then_some(Doubt::Unsynced) };
+                    let doubt = if kept.cut { Some(Doubt::Cut) } else { kept.unsynced.then_some(Doubt::Unsynced) };
                     Some(Copy {
                         voters: kept.members.get_joint_config().clone(),
                         last: kept.last,
@@ -332,7 +334,7 @@ impl Cluster {
             voters: now.voters,
             last: now.last,
             committed,
-            leads: self.is_leader(&raft) && self.leads_now(&raft, &name, group),
+            leads: self.is_leader(&raft) && self.leads_by(&raft, &name, group, until),
             stuck: self.stuck_with(db, group, Some((&log, now.last))),
             doubt: self.doubt_of(&name, group),
             changed_us: log.changed_us().ok().flatten(),

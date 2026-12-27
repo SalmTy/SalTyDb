@@ -301,7 +301,7 @@ fn the_sentence_says_what_is_risked() {
         assert!(s == 400 && e.contains(&format!("\"Confirm\": \"{short}\"")), "{said}: {e}");
     }
     let (s, e) = status(Some(Doubt::Unsynced), &short).unwrap_err();
-    assert!(s == 409 && e.contains("Storage.SyncMode is Never") && e.contains(&long), "{e}");
+    assert!(s == 409 && e.contains("written under Storage.SyncMode Never") && e.contains(&long), "{e}");
     let (_, e) = status(Some(Doubt::Cut), &short).unwrap_err();
     assert!(e.contains("the end of its log was damaged and cut away"), "{e}");
 }

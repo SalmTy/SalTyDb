@@ -13,7 +13,8 @@
 //! 3. The lost node's number is barred for good: from then on it is refused by
 //!    every node that knows, and takes itself out (`lineage`). This is the
 //!    decision: before it nothing has happened, after it the same request again
-//!    finishes what was left. Where the catalogs have a majority still it is
+//!    finishes what was left. (Where the answer to what bars it never came,
+//!    the request says that it is not known.) Where the catalogs have a majority still it is
 //!    their record; in a cluster of two the node left writes it into its own
 //!    folder first, then its catalogs go on alone (`alone`).
 //! 4. The cluster is recorded without the node, the shards go on, and every
@@ -124,8 +125,42 @@ pub(super) fn furthest(copies: &[(NodeId, Copy)]) -> BTreeMap<(String, Group), &
     best
 }
 
+/// What is left to do for a lost node.
+#[derive(Default)]
+pub(super) struct Left {
+    /// The groups that count it still or that nobody leads, with why.
+    pub(super) open: Vec<(String, String)>,
+    /// Those that have yet to get their second copy.
+    pub(super) second: Vec<String>,
+    /// Those that stand still for other nodes, which do not answer: nothing
+    /// that is done for this one helps them.
+    pub(super) stand: Vec<(String, Vec<NodeId>)>,
+}
+
+/// What came of the steps of a declaration.
+#[derive(Default)]
+struct Made {
+    /// What something failed for, with why.
+    failed: Vec<(String, String)>,
+    /// What decides was sent, and whether it was done is not known.
+    unsure: bool,
+}
+
 pub(super) fn counts(c: &Copy, number: NodeId) -> bool {
     c.voters.iter().any(|set| set.contains(&number))
+}
+
+/// Whether what was asked for may have been done, though it ended so.
+fn may_be_done(e: &Error) -> bool {
+    !matches!(e, Error::Cluster { sent: false, .. })
+}
+
+/// The voters of a group that do not answer, where it has no majority without
+/// them.
+fn silent_most(c: &Copy, told: &Told) -> Vec<NodeId> {
+    let away = |set: &BTreeSet<NodeId>| set.iter().copied().filter(|n| !told.contains_key(n)).collect::<Vec<_>>();
+    let most = c.voters.iter().map(|set| (set.len(), away(set))).filter(|(all, away)| (all - away.len()) * 2 <= *all);
+    most.flat_map(|(_, away)| away).collect::<BTreeSet<_>>().into_iter().collect()
 }
 
 impl Cluster {
@@ -166,8 +201,8 @@ impl Cluster {
         let barred = told.values().any(|t| t.lost.iter().any(|l| l.id == lost.id));
         let counted = m.node(lost.id).is_some() || all_copies(&told).iter().any(|(_, c)| counts(c, lost.id));
         if barred && !counted {
-            let (open, second) = self.not_done(&lost, &m);
-            if open.is_empty() && second.is_empty() {
+            let left = self.not_done(&lost, &m);
+            if left.open.is_empty() && left.second.is_empty() && left.stand.is_empty() {
                 return Ok(self.answer_of(true, &lost, &told, 0, &[], Vec::new()));
             }
         }
@@ -184,6 +219,8 @@ impl Cluster {
         let databases = told.get(&self.me()).map(|t| t.databases.clone()).unwrap_or_default();
         let plans = plan(lost.id, &all_copies(&told), (&databases, &m.shards));
         if !barred {
+            // (One that did not answer this time may have the copy left.)
+            self.everyone_answers(&lost, &m, &told)?;
             self.can_go_on(&lost, &m, &plans)?;
         }
         let doubts = !barred && plans.iter().any(|p| matches!(p.then, Then::Alone(_, Some(_))));
@@ -221,21 +258,34 @@ impl Cluster {
                 db.audit_event(user, "Node", &lost.name, format!("Node {lost} declared lost for good: {what}{more}"));
             }
         };
-        let going_on = format!("; going on with one copy: {}", if alone.is_empty() { "none" } else { &alone });
+        let lacking = self.may_lack(&plans).join("; ");
+        let lacking = if lacking.is_empty() { lacking } else { format!("; {lacking}") };
+        let going_on = format!("; going on with one copy: {}{lacking}", if alone.is_empty() { "none" } else { &alone });
         said(if barred { "begun again" } else { "begun" }, &going_on);
         if !barred {
             self.before(LossStep::LastLook).or_else(|e| refused(503, text_of(&e)))?;
             self.found_nowhere(lost, m, &told, Duration::ZERO)?;
         }
-        let failed = self.make_it_so(lost, &self.record_of(lost, m, &told, user), &plans, &by);
+        let Made { failed, unsure } = self.make_it_so(lost, &self.record_of(lost, m, &told, user), &plans, &by);
         if let (false, Some((group, why))) = (self.is_lost(lost.id), failed.first()) {
-            // (Not even barred: nothing has happened.)
-            return refused(503, format!("{group}: {why}. Send the request again."));
+            if !unsure {
+                // (Not even barred: nothing has happened.)
+                return refused(503, format!("{group}: {why}. Send the request again."));
+            }
+            if !self.barred_after_all(lost, m) {
+                said("not known", &format!(": {group}: {why}"));
+                let message = format!(
+                    "Whether node {lost} was declared lost and barred for good is not known: {group}: {}. It may still be: do not start node {}. Send the same request again: it does what was not done.",
+                    why.trim_end_matches('.'),
+                    lost.name
+                );
+                return Err(NotDone { status: 503, message });
+            }
         }
         // (What counts is what became of the groups: one that waits for its
         // second copy only is done.)
         let m = self.membership();
-        let (mut open, second) = self.not_done(lost, &m);
+        let Left { mut open, second, stand } = self.not_done(lost, &m);
         for (group, why) in &failed {
             match open.iter_mut().find(|(g, _)| g == group) {
                 Some(o) => o.1.clone_from(why),
@@ -248,12 +298,14 @@ impl Cluster {
             let groups = groups.join("; ");
             said("not finished", &format!(": {groups}"));
             let message = format!(
-                "Node {lost} is declared lost and barred for good, but these groups are not done: {groups}. Send the same request again to finish."
+                "Node {lost} is declared lost and barred for good, but these groups are not done: {groups}. Send the same request again to finish.{}",
+                self.standing(&stand).iter().map(|s| format!(" {s}")).collect::<String>()
             );
             return Err(NotDone { status: 503, message });
         }
         said("done", "");
         let mut warnings = self.warnings(lost, &m, &told, &plans, false);
+        warnings.extend(self.standing(&stand));
         if !second.is_empty() {
             warnings.push(format!(
                 "The second copy of {} is still being made: {} serves and takes writes meanwhile. Nothing finishes this by itself: send the same request again.",
@@ -262,6 +314,40 @@ impl Cluster {
             ));
         }
         Ok(self.answer_of(true, lost, &told, looked, &plans, warnings))
+    }
+
+    /// Whether some node knows by now that the lost one is barred, though the
+    /// answer to what bars it never came; looked at for a moment.
+    fn barred_after_all(&self, lost: &Lost, m: &ClusterMembership) -> bool {
+        let deadline = Instant::now() + LED;
+        loop {
+            if self.ask_for_copies(m).values().any(|t| t.lost.iter().any(|l| l.id == lost.id)) {
+                return true;
+            }
+            if Instant::now() >= deadline || self.stop.load(Ordering::Acquire) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// What is said of the groups that stand still for other nodes.
+    fn standing(&self, stand: &[(String, Vec<NodeId>)]) -> Vec<String> {
+        let mut by: BTreeMap<&Vec<NodeId>, Vec<&str>> = BTreeMap::new();
+        stand.iter().for_each(|(group, silent)| by.entry(silent).or_default().push(group));
+        let named = |n: &NodeId| format!("{} (number {n})", self.spoken_of(*n));
+        by.into_iter()
+            .map(|(silent, groups)| {
+                let who: Vec<String> = silent.iter().map(named).collect();
+                let (nodes, do_) = if who.len() == 1 { ("node", "does") } else { ("nodes", "do") };
+                format!(
+                    "{} {} still for another reason: {nodes} {} {do_} not answer. This request changes nothing about that. Start what can be started; a node that is gone for good is declared lost by a request of its own (DeclareNodeLost).",
+                    groups.join(", "),
+                    if groups.len() == 1 { "stands" } else { "stand" },
+                    who.join(" and ")
+                )
+            })
+            .collect()
     }
 
     /// The declaration of a node: the one that was made already, where one
@@ -283,10 +369,10 @@ impl Cluster {
         }
     }
 
-    /// Steps 3 and 4 (see the module): each passes over what is done. The
-    /// groups something failed for, with why.
-    fn make_it_so(&self, lost: &Lost, record: &LostNode, plans: &[Plan], by: &str) -> Vec<(String, String)> {
-        let go_on = |p: &Plan| -> std::result::Result<(), (String, String)> {
+    /// Steps 3 and 4 (see the module): each passes over what is done.
+    fn make_it_so(&self, lost: &Lost, record: &LostNode, plans: &[Plan], by: &str) -> Made {
+        let stopped = |what: &str, e: &Error, unsure| Made { failed: vec![(what.into(), text_of(e))], unsure };
+        let go_on = |p: &Plan| -> Result<()> {
             let Then::Alone(on, doubt) = p.then else { return Ok(()) };
             let msg = Msg::GoOn {
                 db: p.db.clone(),
@@ -295,13 +381,14 @@ impl Cluster {
                 may_lack: doubt.is_some(),
                 by: by.to_string(),
             };
-            let done = self.ask_node(on, msg, GO_ON).map(drop);
-            done.map_err(|e| (group_name(&p.db, p.group), text_of(&e)))
+            self.ask_node(on, msg, GO_ON).map(drop)
         };
         // (One after the other: the first bars the number.)
         for p in plans.iter().filter(|p| p.group.is_none()) {
             if let Err(e) = go_on(p) {
-                return vec![e];
+                // (Of this node's own folders it is known.)
+                let elsewhere = matches!(p.then, Then::Alone(on, _) if on != self.me());
+                return stopped(&group_name(&p.db, None), &e, elsewhere && may_be_done(&e));
             }
         }
         let on: BTreeMap<u32, NodeId> = plans
@@ -311,24 +398,27 @@ impl Cluster {
                 _ => None,
             })
             .collect();
-        let recorded = self.before(LossStep::Record).and_then(|()| self.record_without(lost, record, &on));
-        let m = match recorded {
+        if let Err(e) = self.before(LossStep::Record) {
+            return stopped("the catalog", &e, false);
+        }
+        let m = match self.record_without(lost, record, &on) {
             Ok(m) => m,
-            Err(e) => return vec![("the catalog".into(), text_of(&e))],
+            Err(e) => return stopped("the catalog", &e, may_be_done(&e)),
         };
         if let Err(e) = self.before(LossStep::Shards) {
-            return vec![("the shards".into(), text_of(&e))];
+            return stopped("the shards", &e, false);
         }
         let go_on = &go_on;
         let mut failed: Vec<(String, String)> = std::thread::scope(|s| {
             let shards = plans.iter().filter(|p| p.group.is_some());
-            let asked: Vec<_> = shards.map(|p| s.spawn(move || go_on(p))).collect();
-            asked.into_iter().filter_map(|a| a.join().ok()?.err()).collect()
+            let asked: Vec<_> = shards.map(|p| (p, s.spawn(move || go_on(p)))).collect();
+            let done = asked.into_iter().filter_map(|(p, a)| Some((p, a.join().ok()?.err()?)));
+            done.map(|(p, e)| (group_name(&p.db, p.group), text_of(&e))).collect()
         });
         if let Err(e) = self.before(LossStep::Groups).and_then(|()| self.settle(&m)) {
             failed.push(("the groups' new members".into(), text_of(&e)));
         }
-        failed
+        Made { failed, unsure: false }
     }
 
     /// Records the cluster without the node, its number among the lost, and
@@ -360,34 +450,36 @@ impl Cluster {
         Err(io_err("the cluster's nodes are being changed through another node"))
     }
 
-    /// The groups that count the node still or that nobody leads, with why,
-    /// and those that have yet to get their second copy; looked at for a
-    /// moment.
-    fn not_done(&self, lost: &Lost, m: &ClusterMembership) -> (Vec<(String, String)>, Vec<String>) {
+    /// What is left to do; looked at for a moment.
+    fn not_done(&self, lost: &Lost, m: &ClusterMembership) -> Left {
         let deadline = Instant::now() + LED;
         loop {
-            let copies = all_copies(&self.ask_for_copies(m));
+            let told = self.ask_for_copies(m);
+            let copies = all_copies(&told);
             let best = furthest(&copies);
-            let (mut open, mut second) = (Vec::new(), Vec::new());
+            let mut left = Left::default();
             for db in self.databases().iter().flatten() {
                 for group in std::iter::once(None).chain((0..m.shards.len() as u32).map(Some)) {
                     let name = group_name(db.name(), group);
                     let placed = group.map_or(m.nodes.len(), |s| m.shards[s as usize].len());
                     match best.get(&(db.name().to_string(), group)) {
-                        None => open.push((name, "no copy of it was found".into())),
+                        None => left.open.push((name, "no copy of it was found".into())),
                         Some((_, c)) if counts(c, lost.id) => {
-                            open.push((name, format!("it counts node {} still", lost.name)));
+                            left.open.push((name, format!("it counts node {} still", lost.name)));
                         }
-                        Some((_, c)) if !c.leads => open.push((name, "nobody leads it yet".into())),
+                        Some((_, c)) if !c.leads => match silent_most(c, &told) {
+                            silent if silent.is_empty() => left.open.push((name, "nobody leads it yet".into())),
+                            silent => left.stand.push((name, silent)),
+                        },
                         Some((_, c)) if c.voters.len() > 1 || c.voters.iter().any(|v| v.len() < placed) => {
-                            second.push(name);
+                            left.second.push(name);
                         }
                         Some(_) => {}
                     }
                 }
             }
-            if open.is_empty() || Instant::now() >= deadline {
-                return (open, second);
+            if (left.open.is_empty() && left.stand.is_empty()) || Instant::now() >= deadline {
+                return left;
             }
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -507,6 +599,11 @@ impl Cluster {
         if *self.loss_stops.lock() == Some(step) {
             return Err(io_err(format!("stopped before {step:?}")));
         }
+        #[cfg(feature = "test-support")]
+        {
+            let first = self.loss_first.lock().take_if(|(at, _)| *at == step);
+            first.into_iter().for_each(|(_, first)| first());
+        }
         let _ = step;
         Ok(())
     }
@@ -516,6 +613,12 @@ impl Cluster {
     #[cfg(feature = "test-support")]
     pub fn stop_before(&self, step: Option<LossStep>) {
         *self.loss_stops.lock() = step;
+    }
+
+    /// Does something once before a step of a declaration (tests).
+    #[cfg(feature = "test-support")]
+    pub fn first_before(&self, step: LossStep, first: impl FnOnce() + Send + 'static) {
+        *self.loss_first.lock() = Some((step, Box::new(first)));
     }
 
     /// How long a lost node is looked for (tests; `None`: as long as ever).

@@ -10,6 +10,10 @@ use saltydb_core::ClusterMembership;
 /// failing disk looks the same. The note goes once the copy is known to have
 /// all it ever acknowledged.
 const CUT_FILE: &str = "cut";
+/// Notes that entries of a group's log were acknowledged before they were on
+/// disk (`SyncMode: Never`). It is there before the first of them, and stays
+/// whatever the mode is later: what a power cut took is gone then too.
+const UNSYNCED_FILE: &str = "unsynced";
 /// How many entries are looked at for the last change (the others at a log's
 /// end are of elections and members).
 const LOOKED_AT: u64 = 200;
@@ -18,12 +22,35 @@ pub(super) fn note_cut(dir: &Path) -> std::io::Result<()> {
     write_atomic(dir, CUT_FILE, b"the end of the log was damaged and cut away\n")
 }
 
+/// Notes how the log is written from now on: whether an earlier start wrote it
+/// unsynced, and it is not known to be whole since.
+pub(super) fn note_sync(dir: &Path, sync: bool, log: &File) -> std::io::Result<bool> {
+    let was = dir.join(UNSYNCED_FILE).exists();
+    match (was, sync) {
+        (false, false) => write_atomic(dir, UNSYNCED_FILE, b"entries were acknowledged before they were on disk\n")?,
+        // (What the system has yet to write of them, before the note may go.)
+        (true, true) => log.sync_all()?,
+        _ => {}
+    }
+    Ok(was)
+}
+
+fn removed(dir: &Path, name: &str) {
+    if let Err(e) = std::fs::remove_file(dir.join(name)) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(dir = %dir.display(), file = name, error = %e, "the note that the copy may lack what it acknowledged is not removed");
+        }
+    }
+}
+
 /// A copy as its files have it, of a group that does not run here.
 pub struct Kept {
     pub last: Option<LogId>,
     pub members: openraft::Membership<NodeId, BasicNode>,
     pub changed_us: Option<u64>,
     pub cut: bool,
+    /// Written under `SyncMode: Never`.
+    pub unsynced: bool,
 }
 
 /// When the change an entry holds was made.
@@ -43,8 +70,13 @@ pub fn read_copy(dir: &Path) -> std::io::Result<Option<Kept>> {
     let path = dir.join(LOG_FILE);
     let stored: StoredMembership = read_kept(&dir.join(MEMBERSHIP_FILE))?.unwrap_or_default();
     let purged: Option<LogId> = read_kept(&dir.join(PURGED_FILE))?;
-    let mut kept =
-        Kept { last: purged, members: stored.membership().clone(), changed_us: None, cut: dir.join(CUT_FILE).exists() };
+    let mut kept = Kept {
+        last: purged,
+        members: stored.membership().clone(),
+        changed_us: None,
+        cut: dir.join(CUT_FILE).exists(),
+        unsynced: dir.join(UNSYNCED_FILE).exists(),
+    };
     let file = match File::open(&path) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Some(kept)),
@@ -74,12 +106,18 @@ impl LogStore {
         self.dir.join(CUT_FILE).exists()
     }
 
-    /// The copy is known to have all it ever acknowledged.
-    pub fn forget_cut(&self) {
-        if let Err(e) = std::fs::remove_file(self.dir.join(CUT_FILE)) {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                tracing::warn!(dir = %self.dir.display(), error = %e, "the note that the log's end was cut away is not removed");
-            }
+    /// Whether an earlier start wrote it under `SyncMode: Never`, as it was
+    /// opened: what it had acknowledged may be gone with the machine's power.
+    pub fn was_unsynced(&self) -> bool {
+        self.unsynced_before
+    }
+
+    /// The copy is known to have all it ever acknowledged. (Where it is
+    /// written unsynced still, the next start is in doubt again.)
+    pub fn forget_doubt(&self) {
+        removed(&self.dir, CUT_FILE);
+        if self.inner.lock().sync {
+            removed(&self.dir, UNSYNCED_FILE);
         }
     }
 

@@ -37,7 +37,10 @@ pub(super) struct WentOn {
 impl Cluster {
     /// Has a group go on with this node's copy alone. `may_lack`: also where
     /// that may lack the last changes it acknowledged. Asked for again, it
-    /// passes over what was done.
+    /// passes over what was done; so it does where the group does not count the
+    /// lost node any more. (The same request, sent through two nodes at once,
+    /// has it told so late: the group had a new second copy by then, and was
+    /// made to drop it.)
     ///
     /// Before the entry is written the member follows the leader that sends
     /// it: nobody can append to its log between the look at its end and the
@@ -53,7 +56,6 @@ impl Cluster {
     ) -> Result<WentOn> {
         let name = group_name(db, group);
         let database = self.database(db)?;
-        let barred = self.is_lost(lost.id);
         if group.is_some() {
             self.told_that_it_is_lost(&database, lost)?;
         }
@@ -66,33 +68,32 @@ impl Cluster {
         let alone = [BTreeSet::from([self.me()])];
         let mut not_known = 0;
         let mut tries = 0;
+        // The vote of the leader the member follows here.
+        let mut follows: Option<Vote> = None;
         loop {
             let now = self.now_of(&raft)?;
             if now.voters == alone {
                 break;
             }
+            if now.voters.iter().all(|set| !set.contains(&lost.id)) {
+                return Ok(WentOn { entry: now.last.map_or(0, |l| l.index), not_known: 0 });
+            }
             if let Err(why) = self.may_go_on_here(&database, group, &now) {
                 return not(&why);
             }
-            if self.doubt_of(db, group).is_some() && !may_lack && !barred {
+            if self.doubt_of(db, group).is_some() && !may_lack {
                 return not("it may lack the last changes that were acknowledged");
             }
-            tries += 1;
-            if tries > 10 {
-                return not("its member here goes on hearing of later terms");
-            }
-            // The member follows.
-            let leader = Vote::new_committed(now.vote.leader_id.term + 1, NOBODY + self.me());
-            if !self.sent_as_a_leader(&raft, leader, None, None)? {
+            let Some(leader) = follows.filter(|leader| now.vote == *leader) else {
+                tries += 1;
+                if tries > 10 {
+                    return not("its member here goes on hearing of later terms");
+                }
+                // The member follows; all of the above is looked at once more.
+                let leader = Vote::new_committed(now.vote.leader_id.term + 1, NOBODY + self.me());
+                follows = self.sent_as_a_leader(&raft, leader, None, None)?.then_some(leader);
                 continue;
-            }
-            let now = self.now_of(&raft)?;
-            if now.vote != leader {
-                continue;
-            }
-            if let Err(why) = self.may_go_on_here(&database, group, &now) {
-                return not(&why);
-            }
+            };
             // The number is barred before the group goes on: with that this
             // node, without which the lost one can do nothing, is through with
             // it. (A shard's was barred by the catalog.)
@@ -122,6 +123,7 @@ impl Cluster {
                     entry = index,
                     term = leader.leader_id.term,
                     not_known_committed = not_known,
+                    may_lack_acknowledged = self.doubt_of(db, group).is_some(),
                     asked_by = by,
                     "a consensus group goes on with the copy here alone"
                 );

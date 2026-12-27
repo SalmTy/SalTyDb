@@ -242,7 +242,7 @@ fn a_cluster_of_three_has_two_copies_of_every_shard_again() {
 
 /// Every shard of these databases has these voters, and a leader.
 #[track_caller]
-fn two_copies_each(nodes: &[&Node], dbs: &[&str], voters: &[NodeId]) {
+pub(super) fn two_copies_each(nodes: &[&Node], dbs: &[&str], voters: &[NodeId]) {
     wait_served(nodes, dbs);
     let voters: BTreeSet<NodeId> = voters.iter().copied().collect();
     let whole = || {
@@ -290,7 +290,8 @@ fn a_number_a_shard_counts_still_is_declared_lost() {
     assert_eq!(told["Node"]["Number"], 2, "{told}");
     let alone = groups_of(&told);
     assert_eq!(alone[0], ("P".into(), "shard 0".into(), "GoesOnAlone".into(), Some("a".into())), "{told}");
-    // (Started again under `SyncMode: Never`.)
+    // (Started again under `SyncMode: Never`, and read from its files.)
+    assert!(told["Warnings"].to_string().contains("P/shard 0: the copy on node a may lack"), "{told}");
     let sentence = told["Send"]["Confirm"].as_str().unwrap();
     declare(&all[1], 2, sentence).unwrap();
     let m = cluster(&all[1]).membership();
