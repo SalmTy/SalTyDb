@@ -1594,7 +1594,7 @@ impl Cluster {
         });
         loop {
             if Instant::now() > deadline {
-                let hint = self.where_one_of_two_is_lost(group);
+                let hint = self.where_one_of_two_is_lost(db, group);
                 return Err(match last_err {
                     Some(Error::Cluster { sent, message }) if !hint.is_empty() => {
                         Error::Cluster { sent, message: format!("{message}.{hint}") }
@@ -1771,7 +1771,7 @@ impl Cluster {
                     message: format!(
                         "{} {what}. Whether it was made is not known: it may still be. Read it back before sending it again.{}",
                         group_name(db.name(), group),
-                        self.where_one_of_two_is_lost(group)
+                        self.where_one_of_two_is_lost(db.name(), group)
                     ),
                 })
             }

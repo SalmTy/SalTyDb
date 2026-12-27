@@ -1095,6 +1095,8 @@ fn a_shard_is_not_changed_to_members_most_of_which_are_silent() {
     wait_led(&running.iter().collect::<Vec<_>>());
     hold(&running[1], false);
     assert!((0..3).all(|s| through.leading("P", Some(s)).is_ok()), "{}", said(&[&running[0], &running[1]]));
+    // (Of three voters, whatever the catalog has: nobody is to be declared lost.)
+    assert_eq!(through.where_one_of_two_is_lost("P", Some(0)), "");
     let e = through.remove_node("c").expect_err("two members, one of them down").to_string();
     assert!(e.contains("it would have no majority, as node a does not answer for it"), "{e}");
     (0..3).for_each(|k| write(&running[0], "P", &format!("K{k}"), 8.0));

@@ -487,9 +487,15 @@ impl Cluster {
         }
     }
 
-    /// Added to the answer where a group of two has no majority.
-    pub(super) fn where_one_of_two_is_lost(&self, group: Group) -> &'static str {
-        match self.members(group).len() {
+    /// Added to the answer where a group of two has no majority. (Its voters
+    /// count where a member of it is here: the catalog may place it on two of
+    /// three it has still.)
+    pub(super) fn where_one_of_two_is_lost(&self, db: &str, group: Group) -> &'static str {
+        let copies = self.raft(db, group).map(|raft| {
+            let m = raft.metrics().borrow_watched().membership_config.clone();
+            m.membership().get_joint_config().iter().map(BTreeSet::len).max().unwrap_or(0)
+        });
+        match copies.unwrap_or_else(|| self.members(group).len()) {
             2 => " It has two copies and needs both: where one of its nodes is gone for good, an administrator can have it go on with the other (DeclareNodeLost).",
             _ => "",
         }
