@@ -782,6 +782,10 @@ pub(super) fn handle(cluster: &Cluster, msg: Msg, to: NodeId) -> Result<Msg> {
 /// The consensus of the group a consensus message is for (see `raft_for`
 /// and `Cluster::refuse_while_held`).
 fn consensus(cluster: &Cluster, db: &str, group: Group, to: NodeId) -> Result<Raft> {
+    #[cfg(feature = "test-support")]
+    if group.is_none() && cluster.catalog_held.load(Ordering::Acquire) {
+        return Err(io_err("the catalog's messages are held here"));
+    }
     let (raft, held) = raft_for(cluster, db, group, to)?;
     Cluster::refuse_while_held(&held, db, group)?;
     Ok(raft)

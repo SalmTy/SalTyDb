@@ -665,6 +665,9 @@ pub struct Cluster {
     /// `hold_adding`).
     #[cfg(feature = "test-support")]
     adding_held: Mutex<Option<members::AddStep>>,
+    /// See `hold_catalog`.
+    #[cfg(feature = "test-support")]
+    catalog_held: AtomicBool,
     /// Per group this node follows: when the leader last wrote to it, and
     /// the log position the leader had committed then.
     contact: Mutex<HashMap<(String, Group), (Instant, u64)>>,
@@ -809,6 +812,8 @@ impl Cluster {
             changing: Mutex::new(HashMap::new()),
             #[cfg(feature = "test-support")]
             adding_held: Mutex::new(None),
+            #[cfg(feature = "test-support")]
+            catalog_held: AtomicBool::new(false),
             contact: Mutex::new(HashMap::new()),
             tls: std::sync::OnceLock::new(),
             #[cfg(feature = "test-support")]
@@ -907,6 +912,13 @@ impl Cluster {
     #[cfg(feature = "test-support")]
     pub fn hold_retirement(&self, held: bool) {
         self.retire_held.store(held, Ordering::Release);
+    }
+
+    /// Has this node take nothing the catalog's leader sends it, or lets it
+    /// go (tests: a node whose catalog is behind and whose shards are not).
+    #[cfg(feature = "test-support")]
+    pub fn hold_catalog(&self, held: bool) {
+        self.catalog_held.store(held, Ordering::Release);
     }
 
     /// Holds `add_node` before a step, or lets it go (tests: another change
@@ -1345,7 +1357,8 @@ impl Cluster {
             .filter_map(|((db, g), (raft, _))| g.filter(|_| self.is_leader(raft)).map(|s| (db.clone(), s)))
             .collect();
         for (db, shard) in led {
-            let _ = self.settle_owners(&db, shard);
+            // (Asked again in the next round where the catalog is behind.)
+            let _ = self.settle_owners_within(&db, shard, Duration::from_millis(100));
             self.release_cut_off(&db, shard);
         }
     }
@@ -1771,6 +1784,38 @@ impl Cluster {
         Ok(Msg::Ok)
     }
 
+    /// See `Remote::settle_owners`: the catalog waited for `most` at most.
+    fn settle_owners_within(&self, database: &str, shard: u32, most: Duration) -> Result<()> {
+        let Some(raft) = self.raft(database, Some(shard)) else { return Ok(()) };
+        let term = {
+            let m = raft.metrics();
+            let m = m.borrow_watched();
+            if m.current_leader != Some(self.me()) {
+                return Ok(());
+            }
+            m.current_term
+        };
+        let key = (database.to_string(), shard);
+        if self.settled.lock().get(&key) == Some(&term) {
+            return Ok(());
+        }
+        let one = self.settling.lock().entry(key.clone()).or_default().clone();
+        let _settling = one.lock();
+        if self.settled.lock().get(&key) == Some(&term) {
+            return Ok(());
+        }
+        let db = self.database(database)?;
+        let mut caught_up = Ok(());
+        self.take_up_owners(&db, shard, || {
+            let (owners, furthest) = self.ask_owners(database, shard);
+            caught_up = db.await_catalog_for(furthest, most);
+            owners
+        });
+        caught_up?;
+        self.settled.lock().insert(key, term);
+        Ok(())
+    }
+
     /// Takes up the cube ownerships of a shard this node has come to lead:
     /// what its own transactions own at the shard's leader, as it is before
     /// the other nodes are asked (one that ends meanwhile gives its cube up
@@ -1786,21 +1831,28 @@ impl Cluster {
     }
 
     /// The cube ownerships of a shard the other nodes know of (see
-    /// `settle_owners`).
-    fn ask_owners(&self, database: &str, shard: u32) -> Vec<saltydb_core::ShardOwners> {
+    /// `settle_owners`), and how far the catalog has got at the furthest of them.
+    fn ask_owners(&self, database: &str, shard: u32) -> (Vec<saltydb_core::ShardOwners>, u64) {
         let others: Vec<NodeId> = self.members(None).into_iter().filter(|n| *n != self.me()).collect();
         let msg = Msg::ShardOwners { db: database.into(), shard };
-        let ask = |node: NodeId| match self.is_down(node) {
-            true => None,
-            false => match self.call(node, &msg, true, Wait::For(CATALOG_ASK)) {
-                Ok(Msg::Owners(owners)) => Some(owners),
-                _ => None,
-            },
+        let position = Msg::CatalogPosition { db: database.into() };
+        let ask = |node: NodeId| {
+            if self.is_down(node) {
+                return None;
+            }
+            let Ok(Msg::Owners(owners)) = self.call(node, &msg, true, Wait::For(CATALOG_ASK)) else { return None };
+            let at = match self.call(node, &position, true, Wait::For(CATALOG_ASK)) {
+                Ok(Msg::CatalogAt(at)) => at,
+                _ => 0,
+            };
+            Some((owners, at))
         };
-        std::thread::scope(|s| {
+        let told: Vec<(saltydb_core::ShardOwners, u64)> = std::thread::scope(|s| {
             let asking: Vec<_> = others.into_iter().map(|n| s.spawn(move || ask(n))).collect();
             asking.into_iter().filter_map(|a| a.join().ok().flatten()).collect()
-        })
+        });
+        let furthest = told.iter().map(|(_, at)| *at).max().unwrap_or(0);
+        (told.into_iter().map(|(owners, _)| owners).collect(), furthest)
     }
 
     /// The databases served (`None`: not yet, or no more).
@@ -2103,29 +2155,14 @@ impl Remote for Cluster {
     /// a moment ago, is not waited for: what its transactions own lapses
     /// then, as when it is cut off from the leader. Done as soon as the node
     /// leads (see `settle_led`); a grant or write that comes first waits.
+    ///
+    /// Nor does it take a write before its catalog is as far as that of any
+    /// node it asked: a cube may have been moved to another shard in what it
+    /// lacks. (It took the cube to be on the shard still. The write was
+    /// acknowledged, dropped by every other node, which had the move, and
+    /// gone here too once this node had it.)
     fn settle_owners(&self, database: &str, shard: u32) -> Result<()> {
-        let Some(raft) = self.raft(database, Some(shard)) else { return Ok(()) };
-        let term = {
-            let m = raft.metrics();
-            let m = m.borrow_watched();
-            if m.current_leader != Some(self.me()) {
-                return Ok(());
-            }
-            m.current_term
-        };
-        let key = (database.to_string(), shard);
-        if self.settled.lock().get(&key) == Some(&term) {
-            return Ok(());
-        }
-        let one = self.settling.lock().entry(key.clone()).or_default().clone();
-        let _settling = one.lock();
-        if self.settled.lock().get(&key) == Some(&term) {
-            return Ok(());
-        }
-        let db = self.database(database)?;
-        self.take_up_owners(&db, shard, || self.ask_owners(database, shard));
-        self.settled.lock().insert(key, term);
-        Ok(())
+        self.settle_owners_within(database, shard, CATALOG_ASK)
     }
 
     fn leads_shard(&self, database: &str, shard: u32) -> bool {

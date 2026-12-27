@@ -238,6 +238,12 @@ cubes that exceed one machine.
   that takes up to 1 s to a node that is gone, and 3 s to one that is silent (it takes the
   connection and says nothing): the first write or cube taken through a new leader waits so
   long beyond the election, once.
+  Each node tells how far its catalog is too, and the new leader takes no write and grants no cube
+  before its own is as far as the furthest: a cube may have left the shard in what it lacks. (It
+  acknowledged a write of such a cube, which every other node dropped, and so did it later.) Such a
+  write is sent on for 10 s, then answered `503` with nothing done. A query through a node whose
+  catalog lacks a move still reads the cube as it was on its old shard, as it reads the model of
+  before a change it has yet to be told of.
 
 ## Consensus and failover
 
