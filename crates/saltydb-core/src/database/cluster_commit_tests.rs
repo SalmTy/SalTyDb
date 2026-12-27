@@ -1472,10 +1472,12 @@ fn two_commits_in_two_phases_waiting_on_each_others_cube_both_give_up() {
         if let Some(both) = both {
             both.wait();
         }
-        t.commit()
+        let began = std::time::Instant::now();
+        (t.commit(), began.elapsed())
     };
+    let machine = crate::test_lateness::Lateness::begin();
     let both = std::sync::Barrier::new(2);
-    let (a, b) = std::thread::scope(|s| {
+    let ((a, took_a), (b, took_b)) = std::thread::scope(|s| {
         let a = s.spawn(|| run("Sales", "Costs", Some(&both)));
         let b = s.spawn(|| run("Costs", "Sales", Some(&both)));
         (a.join().unwrap(), b.join().unwrap())
@@ -1485,10 +1487,12 @@ fn two_commits_in_two_phases_waiting_on_each_others_cube_both_give_up() {
     assert!(matches!(a, Ok(_) | Err(Error::LockTimeout(_))), "{a:?}");
     assert!(matches!(b, Ok(_) | Err(Error::LockTimeout(_))), "{b:?}");
     assert!(a.is_err() || b.is_err(), "both commits went through");
-    // (Of the leaders' answers, not of the commits: these send each prepare
-    // from a new thread, which on a busy machine began up to 6 s late.)
+    // (A commit sends each prepare from a new thread, which on a busy machine
+    // began up to 6 s late: it is allowed as much as threads are late there. The
+    // leaders' answers alone do not show one that goes on trying.)
     let slowest = *led.slowest.lock();
     assert!(slowest < Duration::from_secs(10), "a leader held a commit up for {slowest:?}");
+    machine.allows(took_a.max(took_b), "a commit that waits a second for a cube");
     assert_eq!(db.prepared_transactions(), 0);
     let north = |c: &str| db.read_cell(c, &["North".into(), "Units".into()]).unwrap().as_number().unwrap_or(0.0);
     let seen = match (a.is_ok(), b.is_ok()) {
@@ -1497,8 +1501,8 @@ fn two_commits_in_two_phases_waiting_on_each_others_cube_both_give_up() {
         _ => (0.0, 0.0),
     };
     assert_eq!((north("Sales"), north("Costs")), seen);
-    run("Sales", "Costs", None).unwrap();
-    run("Costs", "Sales", None).unwrap();
+    run("Sales", "Costs", None).0.unwrap();
+    run("Costs", "Sales", None).0.unwrap();
     // (The second wrote its own cube over the first one's increment.)
     assert_eq!((north("Sales"), north("Costs")), (11.0, 1.0));
     assert_eq!(db.prepared_transactions(), 0);

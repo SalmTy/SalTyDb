@@ -1264,21 +1264,25 @@ fn thousands_of_small_jobs_started_read_and_deleted() {
     small(&s);
     // (Each hundred within 100 s, not all of them: a job takes 2 ms alone and
     // 14 ms where 24 of these tests run at once, the slowest of 48,000 took
-    // 64 ms. On a busier machine the 2,000 took longer than 100 s, with none
-    // standing still.)
+    // 64 ms. On a busier machine the 2,000 took longer than 100 s. And each
+    // job within what the machine's own lateness explains: one that stands
+    // still for less than the 100 s is found by that.)
+    let machine = Arc::new(crate::lateness::Lateness::begin());
     let mut first = None;
     for hundred in 0..20 {
-        let s2 = s.clone();
+        let (s2, machine) = (s.clone(), machine.clone());
         let job = within_on(100, "100 jobs", Some(&s), move || {
             let s = &*s2;
             let mut first = None;
             for i in hundred * 100..(hundred + 1) * 100 {
                 let el = ["a", "b", "c", "Tot"][i % 4];
                 let path = format!("Dimensions('A')/Hierarchies('A')/Elements('{el}')?$select=Name");
+                let began = Instant::now();
                 let job = later(s, "GET", &path, &[], &Value::Null);
                 let a = json_result(s, &job, &[]);
                 assert_eq!((a.status, &a.body["Name"]), (200, &json!(el)), "job {i}: {}", a.text);
                 assert_eq!(call(s, "DELETE", &job, &[], &Value::Null).status, 204, "job {i}");
+                machine.allows(began.elapsed(), &format!("job {i}"));
                 first.get_or_insert(job);
             }
             first.unwrap()
