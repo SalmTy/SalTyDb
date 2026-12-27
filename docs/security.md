@@ -59,13 +59,14 @@ user it was made for (see [Application tokens](#application-tokens)).
   where they are of the kind that opened it, for the same user in the same groups: the user's
   password, a later OAuth token of theirs, the same application token, the same administrator
   acting as them. Any other opens a session of its own, with its own cookie. A session that has
-  ended (its user disabled, deleted or of another password since) is not opened again by
-  credentials either: the answer has the cookie of a new one. A session opened [acting as another
-  user](#acting-as-another-user) ends too when who opened it may not act as that user any more, is
-  disabled or deleted, or has another password. A change of a user's password closes the user's
-  other sessions; the session that changed it goes on. A request already admitted keeps the rights
-  it was admitted with to its end: the requests of a `$batch` and a request answered later
-  (`respond-async`) are one request, and what changed reaches the session's next request.
+  ended (its user, or who acts as them, disabled, deleted or of another password since) is not
+  opened again by credentials either: the answer has the cookie of a new one. A session opened
+  [acting as another user](#acting-as-another-user) ends too when who opened it may not act as that
+  user any more, is disabled or deleted, or has another password. A change of a user's password
+  closes the user's other sessions; the session that changed it goes on. A request already admitted
+  keeps the rights it was admitted with to its end: the requests of a `$batch` and a request
+  answered later (`respond-async`) are one request, and what changed reaches the session's next
+  request.
 * A token sent with every request (an application token, an OAuth token) has one session: its
   requests share it instead of opening one each, so a client that never keeps the cookie does
   not fill the session list. The session is per token and per user acted as.

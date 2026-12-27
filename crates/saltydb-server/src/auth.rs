@@ -380,16 +380,18 @@ impl Sessions {
     /// `Open::by_credential`): its cookie, and whether it was opened just
     /// now. The session is the identity's as it is at this request (the
     /// user's groups may have changed since the last one).
-    fn for_credential(&self, key: &str, identity: &Identity, password: u64) -> (String, bool) {
+    fn for_credential(&self, key: &str, identity: &Identity, password: u64, means: &Means) -> (String, bool) {
         let mut open = self.open.lock();
         let now = Instant::now();
         open.sweep(self.timeout, self.lifetime, now, false);
         if let Some((sid, token)) = open.by_credential.get(key).cloned() {
             // (Past its lifetime: a new session, the credential being proved
             // again with each request.)
-            // Of an earlier password of its user, likewise.
+            // Of an earlier password of its user, or of who acts as them,
+            // likewise.
             let expired = past(&open.opened, sid, self.lifetime, now)
-                || open.password_at.get(&sid).is_some_and(|known| *known != password);
+                || open.password_at.get(&sid).is_some_and(|known| *known != password)
+                || open.means.get(&sid).is_some_and(|held| !means.those_of(held));
             if let Some((held, last)) =
                 open.map.get_mut(&sid).filter(|(_, last)| !expired && now.duration_since(*last) < self.timeout)
             {
@@ -1163,7 +1165,7 @@ pub fn authenticate(
                     // Keyed by the credential and who it acts as (an
                     // administrator's token acts as several users).
                     let key = format!("{}\n{}", token_hash(value), identity.user.to_lowercase());
-                    let (token, opened) = sessions.for_credential(&key, &identity, password);
+                    let (token, opened) = sessions.for_credential(&key, &identity, password, &means);
                     if opened {
                         sessions.pin(&token, password);
                         sessions.name_client(&token, headers);
@@ -1827,16 +1829,16 @@ mod tests {
         let mut s = sessions(Duration::from_secs(3600));
         s.lifetime = Some(Duration::from_millis(150));
         let token = s.create(user("kim"));
-        let (by_key, new) = s.for_credential("key", &user("kim"), 0);
+        let (by_key, new) = s.for_credential("key", &user("kim"), 0, &Means::default());
         assert!(new);
         for _ in 0..2 {
             std::thread::sleep(Duration::from_millis(40));
             assert!(s.get(&token).is_some(), "in use, within its lifetime");
-            assert_eq!(s.for_credential("key", &user("kim"), 0), (by_key.clone(), false));
+            assert_eq!(s.for_credential("key", &user("kim"), 0, &Means::default()), (by_key.clone(), false));
         }
         std::thread::sleep(Duration::from_millis(120));
         assert!(s.get(&token).is_none(), "past its lifetime, however busy");
-        let (again, new) = s.for_credential("key", &user("kim"), 0);
+        let (again, new) = s.for_credential("key", &user("kim"), 0, &Means::default());
         assert!(new && again != by_key);
         let later = Instant::now() + Duration::from_secs(1);
         s.open.lock().sweep(s.timeout, s.lifetime, later, true);
@@ -1877,10 +1879,10 @@ mod tests {
         s.proved(&token);
         assert!(s.proved_within(&token, minute));
         // A credential sent with every request proves itself each time.
-        let (t, _) = s.for_credential("k", &user("bo"), 0);
+        let (t, _) = s.for_credential("k", &user("bo"), 0, &Means::default());
         s.age_proofs(Duration::from_secs(120));
         assert!(!s.proved_within(&t, minute));
-        let (again, opened) = s.for_credential("k", &user("bo"), 0);
+        let (again, opened) = s.for_credential("k", &user("bo"), 0, &Means::default());
         assert!(!opened && again == t);
         assert!(s.proved_within(&t, minute));
         assert!(!s.proved_within("not a token", minute));
@@ -1902,29 +1904,29 @@ mod tests {
     #[test]
     fn a_credential_sent_with_every_request_has_one_session() {
         let s = sessions(Duration::from_millis(80));
-        let (first, opened) = s.for_credential("a", &user("kim"), 0);
+        let (first, opened) = s.for_credential("a", &user("kim"), 0, &Means::default());
         assert!(opened);
-        assert_eq!(s.for_credential("a", &user("kim"), 0), (first.clone(), false));
+        assert_eq!(s.for_credential("a", &user("kim"), 0, &Means::default()), (first.clone(), false));
         // Another credential, or the same acting as someone else, is another.
-        assert!(s.for_credential("b", &user("kim"), 0).1);
-        let (other, opened) = s.for_credential("a", &user("lee"), 0);
+        assert!(s.for_credential("b", &user("kim"), 0, &Means::default()).1);
+        let (other, opened) = s.for_credential("a", &user("lee"), 0, &Means::default());
         assert!(opened && other != first);
         assert_eq!(s.list().len(), 3);
         // The session is the identity as it is now.
         let mut grown = user("lee");
         grown.groups.push("tide-watchers".into());
-        assert_eq!(s.for_credential("a", &grown, 0), (other.clone(), false));
+        assert_eq!(s.for_credential("a", &grown, 0, &Means::default()), (other.clone(), false));
         assert_eq!(s.get(&other), Some(grown));
         // Idle past its time: a new one, and the sweep forgets the old.
         std::thread::sleep(Duration::from_millis(100));
-        let (again, opened) = s.for_credential("b", &user("kim"), 0);
+        let (again, opened) = s.for_credential("b", &user("kim"), 0, &Means::default());
         assert!(opened && s.get(&again).is_some());
         assert_eq!(s.list().len(), 1);
         assert_eq!(s.open.lock().by_credential.len(), 1);
         // Closed by an administrator: the next request opens another.
         let number = s.number(&again).unwrap();
         assert!(s.close_number(number) && s.get(&again).is_none());
-        assert!(s.for_credential("b", &user("kim"), 0).1);
+        assert!(s.for_credential("b", &user("kim"), 0, &Means::default()).1);
     }
 
     #[test]
@@ -2226,7 +2228,10 @@ mod tests {
         let open = |name: &'static str, credential: Option<&str>, as_user: &str| {
             let identity = who(as_user);
             let (a, b) = match credential {
-                Some(key) => (now.for_credential(key, &identity, 0).0, before.for_credential(key, &identity, 0).0),
+                Some(key) => (
+                    now.for_credential(key, &identity, 0, &Means::default()).0,
+                    before.for_credential(key, &identity, 0, &Means::default()).0,
+                ),
                 None => (now.create(identity.clone()), before.create(identity)),
             };
             (name, a, b)

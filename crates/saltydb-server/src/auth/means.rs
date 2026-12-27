@@ -82,11 +82,15 @@ impl Means {
     /// Whether these are the means a session was opened with (`held`): its
     /// cookie is everybody's who has its token, and would be of the
     /// password, or of another token, once that was given beside it. (A
-    /// provider gives another token for one that ends: the same means.)
+    /// provider gives another token for one that ends: the same means. Its
+    /// users have no password here, so that a password is never beside one
+    /// of its tokens' sessions.) Of who acts as another user, the password
+    /// is that of then too, whatever they sign in with: see `lasts`; the
+    /// session's own user's is looked at by `Sessions::is_of`.
     pub(super) fn those_of(&self, held: &Means) -> bool {
         self.token == held.token
-            && self.until.is_some() == held.until.is_some()
             && (self.acting, &self.by) == (held.acting, &held.by)
+            && (!self.acting || self.password == held.password)
     }
 
     /// Whether the credential still lets its user in: a token neither

@@ -257,10 +257,15 @@ fn application_token(s: &Server, user: &str, days: Value) -> (String, Value) {
 
 /// The cookie of the session a request with these headers opens.
 fn opened_with(s: &Server, headers: &[(&str, &str)]) -> String {
+    cookie_given(s, headers).expect("a session")
+}
+
+/// The cookie a request with these headers is answered with, if it gets one.
+fn cookie_given(s: &Server, headers: &[(&str, &str)]) -> Option<String> {
     let url = format!("{}/{D}/api/v1/Configuration", s.origin);
     let r = http::request(&http::agent(), "GET", &url, headers, None).unwrap();
     assert_eq!(r.code(), 200);
-    r.header("Set-Cookie").expect("a session").split(';').next().unwrap().to_string()
+    Some(r.header("Set-Cookie")?.split(';').next().unwrap().to_string())
 }
 
 /// A session opened by an application token and gone on with by its cookie
@@ -371,6 +376,33 @@ fn a_session_acting_as_another_ends_with_who_acts() {
         if what != "deleted" {
             s.ok(D, "DELETE", "Users('a')", Value::Null);
         }
+    }
+}
+
+/// A session of an administrator acting as a user, from before the
+/// administrator's password changed, does not go on where its cookie comes
+/// with what they sign in with now: whoever else has the cookie would go on
+/// in it. One of the same password and one of the same token do go on.
+#[test]
+fn a_session_acting_as_another_does_not_go_on_past_the_password_of_who_acts() {
+    let s = model();
+    let header = saltydb_server::compat::IMPERSONATE_HEADER;
+    let status = |cookie: &str| who(&s, D, &[("Cookie", cookie)]).0;
+    s.user(D, "a", &["DataAdmin"]);
+    let (bearer, _) = application_token(&s, "a", Value::Null);
+    for (password, new_password) in [("pw", "pw2"), ("pw2", "pw3")] {
+        let by_token = password == "pw2";
+        let auth = |password: &str| if by_token { bearer.clone() } else { basic("a", password) };
+        let old = opened_with(&s, &[("Authorization", &auth(password)), (header, "u")]);
+        let beside = |auth: &str| {
+            let sent = [("Cookie", old.as_str()), ("Authorization", auth), (header, "u")];
+            cookie_given(&s, &sent)
+        };
+        assert_eq!(beside(&auth(password)), None, "the same session");
+        s.ok(D, "PATCH", "Users('a')", json!({ "Password": new_password }));
+        let new = beside(&auth(new_password)).expect("a session of its own");
+        assert_ne!(new, old);
+        assert_eq!((status(&new), status(&old)), (200, 401), "by a token: {by_token}");
     }
 }
 
