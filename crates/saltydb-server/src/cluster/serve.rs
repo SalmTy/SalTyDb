@@ -800,8 +800,13 @@ fn consensus(cluster: &Cluster, db: &str, group: Group, to: NodeId) -> Result<Ra
 /// (elected while the read was routed), is answered here too.
 pub(super) fn answer(cluster: &Cluster, msg: Msg, to: NodeId) -> Result<Msg> {
     Ok(match msg {
-        Msg::Append { db, group, req } => {
+        #[cfg_attr(not(feature = "test-support"), allow(unused_mut))]
+        Msg::Append { db, group, mut req } => {
             let raft = consensus(cluster, &db, group, to)?;
+            #[cfg(feature = "test-support")]
+            if group.is_none() && cluster.catalog_commits_held.load(Ordering::Acquire) {
+                req.leader_commit = None;
+            }
             // Word from the leader only once the consensus has taken the
             // request as its leader's (a heartbeat of an old term, refused
             // with a higher vote, is not): taken as sent when it came, and
@@ -909,7 +914,10 @@ pub(super) fn answer(cluster: &Cluster, msg: Msg, to: NodeId) -> Result<Msg> {
             let nodes = cluster.membership().nodes;
             Msg::NodesAre(nodes.into_iter().chain(cluster.leaving()).collect())
         }
-        Msg::ShardOwners { db, shard } => Msg::Owners(cluster.database(&db)?.owners_of_shard(shard)),
+        Msg::ShardOwners { db, shard } => {
+            let owners = cluster.database(&db)?.owners_of_shard(shard);
+            Msg::Owners { owners, catalog: cluster.catalog_logged(&db)? }
+        }
         Msg::ReadCells { db, cube, coords, sandbox, catalog } => {
             let refs = coords.refs();
             let db = cluster.database(&db)?;

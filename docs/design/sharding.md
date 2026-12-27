@@ -238,10 +238,21 @@ cubes that exceed one machine.
   that takes up to 1 s to a node that is gone, and 3 s to one that is silent (it takes the
   connection and says nothing): the first write or cube taken through a new leader waits so
   long beyond the election, once.
-  Each node tells how far its catalog is too, and the new leader takes no write and grants no cube
-  before its own is as far as the furthest: a cube may have left the shard in what it lacks. (It
-  acknowledged a write of such a cube, which every other node dropped, and so did it later.) Such a
-  write is sent on for 10 s, then answered `503` with nothing done. A query through a node whose
+  With what it knows owned, each node tells the last entry of its log of the catalog, committed as
+  far as it knows or not. The new leader takes no write and grants no cube before a majority of the
+  catalog's voters has told that (itself among them) and it has applied the catalog that far: every
+  entry committed before it led is in the log of one of them, and by such an entry a cube may have
+  left the shard. (It asked how far the others had applied the catalog, and took no answer for one
+  that was not ahead. A cube moved by a node that led everything and died before the others heard
+  that the move was committed was taken to be on the shard still: a write of it was acknowledged,
+  and gone on every node once the move was applied.) The nodes are asked again until enough have
+  answered; meanwhile a write is sent on for 10 s, then answered `503` with nothing done. So a shard
+  whose copies have a majority, in a cluster whose catalog has none (three of five nodes down), goes
+  on under the leader it has, and takes no write under a new one until the catalog's majority is back.
+  Known limit: a node that moves a cube and is cut off from the new leader of the cube's old shard,
+  but not from the catalog's leader, may make the switch for up to a lease (`LockLeaseSeconds`) after
+  it last kept the cube; a write of the cube the new leader took meanwhile is lost with the switch.
+  A query through a node whose
   catalog lacks a move still reads the cube as it was on its old shard, as it reads the model of
   before a change it has yet to be told of.
 

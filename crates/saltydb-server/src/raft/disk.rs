@@ -6,6 +6,12 @@ use super::*;
 const TIMED_FILE: &str = "timed";
 
 impl LogStore {
+    /// The last entry of the log (of one that starts with a snapshot, what
+    /// that is of).
+    pub fn last(&self) -> Option<LogId> {
+        self.inner.lock().last_log_id
+    }
+
     /// How long the last vote took to be written to disk, or the last write
     /// timed since (without a lock: one is held while a vote is written).
     pub fn vote_saved_in(&self) -> std::time::Duration {
