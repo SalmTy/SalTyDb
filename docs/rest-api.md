@@ -500,7 +500,7 @@ may read their own user. Changes need `ADMIN` or `SecurityAdmin` (else `400`, co
 | `DELETE Users(u)/Groups?$id=Groups(g)` | Takes the user out of that group (`204`; `404` when not in it) |
 | `POST Users(u)/tm1.Disconnect` | Ends every session of the user (`204`); operations administrators only |
 | `DELETE Users(u)` | |
-| `GET Groups`, `GET Groups(g)` | `Name`; navigation `Users`. An ordinary user is shown the groups they are in, `ADMIN` and `SecurityAdmin` all of them |
+| `GET Groups`, `GET Groups(g)` | `Name`; navigation `Users`. `ADMIN` and `SecurityAdmin` are shown all of them, everybody else (`DataAdmin` too) the groups they are in |
 | `POST Groups`, `DELETE Groups(g)` | Built-in groups cannot be deleted |
 | `GET ActiveUser` | The authenticated user; `Groups` include those the provider's token they signed in with gives (`GET Users(u)` of another user: those of the database) |
 | `POST ActiveUser/saltydb.CreateApiToken`, `POST Users(u)/saltydb.CreateApiToken` | `{"Name", "ExpiresInDays", "CurrentPassword"}`: an [application token](security.md#application-tokens). `Expires` in the answer is when it ends: no later than the token the request signed in with |

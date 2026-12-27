@@ -370,8 +370,22 @@ server: a client obtains the token from the provider and sends it.
     longer sees even that, so write those rights too. To show everybody to a group, give it `READ`
     on every user (a rule of the cube does it: `['Staff'] = S: 'READ';`). The cube deleted, each user
     is alone with themselves again.
-* **The groups are named to everybody in queries.** Over REST `Groups` lists an ordinary user the
-  groups they are in, and `Dimensions('}Groups')` is not found, but a query or a set expression over
+* **Where users' names still show.** The rule above is about the elements of `}Clients`. A name shows
+  where it stands in something else a user may read, or is asked for by name:
+  * the author of an annotation, and who changed it last (`Creator`, `LastUpdatedBy`), to whoever
+    reads its cell;
+  * who holds the lock of a cube or a dimension, in the `LOCK` cell of `}CubeProperties` and
+    `}DimensionProperties`, to whoever may read that cube (everybody while there is no
+    `}CubeSecurity`; keep it from them with `NONE` there);
+  * the owner of a shared sandbox and those it is shared with (`Owner`, `SharedWith`), to each of
+    them;
+  * `saltydb.Share` and `saltydb.CopyTo` answer `404` for a name that is no user's, and `CopyTo`
+    `400`, code `63`, for an administrator's: a user with a sandbox may try names;
+  * a name somebody wrote into data, or gave an object: a cell, an element of another dimension, a
+    group (below).
+* **The groups are named to everybody in queries.** Over REST `Groups` lists the groups a user is
+  in, to all but `ADMIN` and `SecurityAdmin` (a data administrator too, who reads the elements of
+  `}Groups` all the same). An ordinary user does not find `Dimensions('}Groups')`, but a query or a set expression over
   `}Groups` shows the names of all groups and their attributes, as on the reference server. **It cannot be
   closed**: element security of the groups would be a cube over `}Groups` twice, which is refused. So
   give groups names and attributes that everybody may know: a group named after its one member

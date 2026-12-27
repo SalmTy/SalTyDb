@@ -285,6 +285,8 @@ fn the_groups_are_named_to_everybody_in_queries_alone() {
     for who in [ADMIN, "sa"] {
         assert!(s.names(who, "Groups").contains(&"G2".to_string()));
     }
+    // (So it is for a data administrator, who reads the dimension.)
+    assert_eq!((s.names("da", "Groups"), s.get("da", "Groups('G2')").status), (vec!["DataAdmin".into()], 404));
     for who in [ADMIN, "sa", "da"] {
         assert!(s.names(who, &format!("{}/Elements", hier("}Groups"))).contains(&"G2".to_string()), "{who}");
     }
@@ -292,4 +294,42 @@ fn the_groups_are_named_to_everybody_in_queries_alone() {
     let body = json!({ "Name": "}ElementSecurity_}Groups",
         "Dimensions@odata.bind": ["Dimensions('%7DGroups')", "Dimensions('%7DGroups')"] });
     s.by(ADMIN, "POST", "Cubes", body).refused(400, "11");
+}
+
+/// Where a user's name stands in what others may read, or is asked for by
+/// name, it shows: see "Where users' names still show" in
+/// `docs/security.md`.
+#[test]
+fn the_names_that_still_show_are_those_documented() {
+    let s = with_users();
+    // Who wrote an annotation, to whoever reads its cell.
+    let id = s.by("u2", "POST", "Annotations", note("mine", &[("A", "a"), ("M", "v")])).ok().body["ID"].clone();
+    let seen = s.get("u1", &format!("Annotations('{}')", id.as_str().unwrap()));
+    assert_eq!(seen.ok().body["Creator"], "u2");
+    s.by("u2", "POST", "Annotations", note("hidden", &[("A", "b"), ("M", "v")])).ok();
+    s.elements("A", "G1", "a:WRITE");
+    s.get("u1", "Annotations").silent_of("hidden");
+    s.cube("K", &["A", "M"]);
+    // Who holds the lock of a cube or a dimension, to whoever reads the
+    // cube of properties.
+    s.group("Lockers");
+    s.user("locker", &["Lockers", "G1"]);
+    s.rights("}CubeSecurity", "Lockers", "K:LOCK");
+    s.rights("}CubeSecurity", "G1", "C:WRITE K:READ }CubeProperties:READ");
+    s.by("locker", "POST", &act("Cubes('K')", "Lock"), Value::Null).ok();
+    let holder = "SELECT {[}CubeProperties].[LOCK]} ON 0, {[}Cubes].[K]} ON 1 FROM [}CubeProperties]";
+    assert_eq!(s.grid("u1", holder), [json!("locker")]);
+    s.rights("}CubeSecurity", "G1", "C:WRITE K:READ }CubeProperties:NONE");
+    assert_eq!(s.mdx("u1", "Cells", holder).status, 400);
+    // Whose a shared sandbox is, to who it is shared with; and whether a
+    // name is a user's, or an administrator's, to who has a sandbox.
+    s.by("u1", "POST", "Sandboxes", json!({ "Name": "plan" })).ok();
+    let share = |with: &str| s.by("u1", "POST", "Sandboxes('plan')/saltydb.Share", json!({ "Users": [with] })).status;
+    assert_eq!((share("nobody"), share("u2")), (404, 204));
+    let whose = s.get("u2", "Sandboxes('plan')?$select=Owner,SharedWith").ok().body.clone();
+    assert_eq!((&whose["Owner"], &whose["SharedWith"]), (&json!("u1"), &json!(["u2"])));
+    let copy = |to: &str| s.by("u1", "POST", "Sandboxes('plan')/saltydb.CopyTo", json!({ "User": to, "Name": "p" }));
+    assert_eq!(copy("nobody").status, 404);
+    copy(ADMIN).refused(400, "63");
+    copy("u3").ok();
 }
