@@ -142,8 +142,8 @@ before its writes were prepared is aborted by the shard the cube left, and commi
 is.
 
 The mover's hold is a lease (`LockLeaseSeconds`) kept by a thread of its own every third of
-its length, by a call that fails once the cube is not the mover's (the lease lapsed, or the
-shard has another leader, which knows no owner); a move whose cube is not kept stops, and is not
+its length, by a call that fails once the cube is not the mover's (the lease lapsed). A new leader
+of the shard takes the hold up, told of it by the mover's node, or by the leader before it; a move whose cube is not kept stops, and is not
 let close the cube. A leader that takes ownership of a cube waits for the writes it has already taken
 for the cube and not applied yet.
 

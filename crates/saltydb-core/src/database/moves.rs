@@ -74,6 +74,20 @@ impl Database {
             }
         };
         lock(self)?;
+        // (Told to a node that comes to lead the shard meanwhile, which takes
+        // the hold up: with the leader gone that had granted it nobody told
+        // of it, and the move was given up. Gone with the guard.)
+        struct Told<'a>(&'a Database, u64);
+        impl Drop for Told<'_> {
+            fn drop(&mut self) {
+                self.0.owned_elsewhere.lock().retain(|(tx, _, _)| *tx != self.1);
+                self.0.owner_ended(self.1);
+            }
+        }
+        let _told = remote.as_ref().map(|_| {
+            self.owned_elsewhere.lock().push((holder, c.name().to_string(), from));
+            Told(self, holder)
+        });
         let unsure = std::cell::Cell::new(false);
         let result = self.move_cube_owned(&c, to, holder, &lock, &renew, &remote, &unsure);
         // A completed move replaced the cube everywhere: the owned object is
@@ -291,7 +305,13 @@ impl Database {
             if e.of_the_cluster() {
                 self.abort_two_phase(remote, &txid, &[], &[from], false);
             }
-            return Err(nothing_moved(e));
+            // (Refused, as the hold ran out: the cluster's doing too, and not
+            // of what was asked. It can be asked again.)
+            let message = match e {
+                Error::Cluster { message, .. } => message,
+                e => format!("{e} Move it again"),
+            };
+            return Err(nothing_moved(Error::Cluster { sent: false, message }));
         }
         #[cfg(test)]
         moving(self, "closed");

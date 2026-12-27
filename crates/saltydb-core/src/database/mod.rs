@@ -2207,15 +2207,21 @@ impl MoveHold {
     /// Whether the cube is still the move's.
     fn kept(&self, cube: &str) -> Result<()> {
         if let Some(why) = self.lost.lock().clone() {
-            return Err(Error::invalid(format!(
-                "the move of cube '{cube}' lost its hold on the cube ({why}): nothing was moved; move it again"
-            )));
+            return Err(Error::Cluster {
+                sent: false,
+                message: format!(
+                    "the move of cube '{cube}' lost its hold on the cube ({why}): nothing was moved; move it again"
+                ),
+            });
         }
         if self.renewed.lock().elapsed() >= self.lease {
-            return Err(Error::invalid(format!(
-                "the move of cube '{cube}' could not keep the cube for longer than {}s: nothing was moved; move it again",
-                self.lease.as_secs()
-            )));
+            return Err(Error::Cluster {
+                sent: false,
+                message: format!(
+                    "the move of cube '{cube}' could not keep the cube for longer than {}s: nothing was moved; move it again",
+                    self.lease.as_secs()
+                ),
+            });
         }
         Ok(())
     }

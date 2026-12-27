@@ -54,13 +54,32 @@ fn a_move_whose_hold_ran_out_at_a_new_leader_loses_no_write() {
         hold_lost(db);
         write(db, "South", 2.0);
     });
-    let e = db.move_cube("Sales", 1).unwrap_err().to_string();
-    assert!(e.contains("was not moved, move it again"), "{e}");
+    let e = db.move_cube("Sales", 1).unwrap_err();
+    assert!(matches!(&e, Error::Cluster { sent: false, message } if message.contains("was not moved")), "{e}");
     assert_eq!((sales(&db), db.prepared_transactions()), ((0, 1.0, 2.0), 0));
     assert!(staging_gone(&db));
     db.move_cube("Sales", 1).unwrap();
     write(&db, "South", 3.0);
     assert_eq!((sales(&db), db.prepared_transactions()), ((1, 1.0, 3.0), 0));
+}
+
+/// A node that comes to lead the shard during the move is told that the move
+/// holds the cube, by the node that moves it: the leader that granted the hold
+/// may be gone. The move goes on.
+#[test]
+fn a_new_leader_of_the_shard_takes_up_a_moves_hold() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = leader(dir.path());
+    write(&db, "North", 1.0);
+    at_step("copied", |db| {
+        let c = db.model().cube("Sales").unwrap().clone();
+        let holder = c.owner();
+        hold_lost(db);
+        db.adopt_owners(0, &db.owners_of_shard(0));
+        assert_eq!(c.owner(), holder);
+    });
+    db.move_cube("Sales", 1).unwrap();
+    assert_eq!((sales(&db), db.owned_at_leader(0).len()), ((1, 1.0, 0.0), 0));
 }
 
 /// Once the cube is closed no write of it is taken on its old shard, though
