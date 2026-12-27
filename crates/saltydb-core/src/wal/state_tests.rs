@@ -321,6 +321,7 @@ pub(crate) fn samples() -> Vec<Op> {
             CellWrite { coords: vec![1, 3], value: CellValue::String(s("t")) },
         ],
         add: false,
+        clear: false,
         meant: vec![
             vec![AddressedElement { id: 1, name: s("a"), element_type: ElementType::Numeric, hierarchy: None }],
             vec![

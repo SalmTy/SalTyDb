@@ -514,6 +514,10 @@ node left on another release stays out of the cluster until it runs the same one
   writes to cubes that were deleted or re-created since (they would have been purged), so all
   replicas converge; the shard record is tagged with the catalog position at apply time,
   which is where recovery replays it.
+* A clear of a data cube (`Op::ClearCube`) is an entry of its cube's shard, not of the catalog,
+  though it names no cell: only the shard's log says which writes came before it. (As an entry of
+  the catalog it was applied by a node that lagged behind on the shard before the writes it was to
+  clear.)
 * Leaders prepare transactions (placement of new cubes, validation) before proposing them.
   A shard's leader checks a write of its cubes against their rules on the data the rules
   read: where those rules read a cube that another node leads (through `DB`, directly or

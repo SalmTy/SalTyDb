@@ -513,15 +513,7 @@ fn stage_cubes(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_limi
             grant_on_making(model, name, effects)?;
         }
         Op::ClearCube { cube } => {
-            let c = model.cube(cube)?.clone();
-            if c.attribute_dimension().is_some() {
-                return Err(Error::invalid("attribute cubes are cleared through their attributes"));
-            }
-            if model.has_locks() {
-                let dims = model.cube_dims(&c)?;
-                check_cell_locks(model, &c, &dims, &[])?;
-            }
-            effects.push(Effect::Clear { cube: c });
+            effects.push(Effect::Clear { cube: clearable(model, cube)? });
         }
         Op::DeleteCube { name } => {
             if is_attribute_object_name(name) {
@@ -1931,6 +1923,21 @@ impl Cells<'_> {
             Cells::Given(cells) => cells,
         }
     }
+}
+
+/// The cube a clear empties, if it may be emptied (an attribute cube may
+/// not, nor a locked one; where a log is replayed, the locks were asked as
+/// the clear was taken).
+pub(super) fn clearable(model: &Model, cube: &str) -> Result<Arc<Cube>> {
+    let c = model.cube(cube)?.clone();
+    if c.attribute_dimension().is_some() {
+        return Err(Error::invalid("attribute cubes are cleared through their attributes"));
+    }
+    if model.has_locks() && !model.replaying {
+        let dims = model.cube_dims(&c)?;
+        check_cell_locks(model, &c, &dims, &[])?;
+    }
+    Ok(c)
 }
 
 /// `validate_writes`, for cells a node applies from its shard's log: the

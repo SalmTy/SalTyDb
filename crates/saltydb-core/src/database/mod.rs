@@ -998,10 +998,11 @@ impl Database {
         self.refuse_if_broken()?;
         // (Attribute and control cube writes go through the catalog: control
         // cubes such as security are kept by every node.)
-        let cells_only = ops.iter().all(twophase::is_data);
         if self.config.sharding.role.is_some() {
+            let cells_only = ops.iter().all(twophase::is_shards);
             return self.execute_on_cluster(ops, cells_only);
         }
+        let cells_only = ops.iter().all(twophase::is_data);
         if ops.iter().all(|op| matches!(op, Op::SandboxWrite { .. })) {
             return self.execute_sandbox_writes(ops, None);
         }
@@ -1019,7 +1020,7 @@ impl Database {
     fn execute_clustered(&self, ops: Vec<Op>, cells_only: bool) -> Result<u64> {
         let remote = self.remote.read().clone().ok_or_else(|| Error::invalid("cluster peers are not connected"))?;
         if !cells_only {
-            if ops.iter().any(twophase::is_data) {
+            if ops.iter().any(twophase::is_shards) {
                 let model = self.model();
                 return self.commit_two_phase(&model, ops);
             }
@@ -1030,7 +1031,7 @@ impl Database {
         let model = self.model();
         let mut shards = BTreeSet::new();
         for op in &ops {
-            if let Some((cube, _)) = op.cell_writes() {
+            if let Some(cube) = op.cells_of() {
                 shards.insert(model.cube(cube)?.shard());
             }
         }
@@ -1054,8 +1055,7 @@ impl Database {
                     }
                     let now = |db: &Database| {
                         let model = db.model();
-                        ops.iter()
-                            .find_map(|o| o.cell_writes().and_then(|(c, _)| model.cube(c).ok().map(|c| c.shard())))
+                        ops.iter().find_map(|o| o.cells_of().and_then(|c| model.cube(c).ok().map(|c| c.shard())))
                     };
                     if now(self) == Some(shard) {
                         self.wait_for_catalog_after(self.wal.last_lsn(), Duration::from_millis(100));
@@ -1076,7 +1076,7 @@ impl Database {
     /// Leader side of a catalog transaction: places new cubes. The result is
     /// what gets proposed to the catalog group.
     pub fn prepare_catalog(&self, ops: Vec<Op>) -> Result<Vec<Op>> {
-        if ops.iter().any(twophase::is_data) {
+        if ops.iter().any(twophase::is_shards) {
             return Err(Error::invalid("a transaction cannot mix model changes and cell writes on a cluster yet"));
         }
         let model = self.model();
@@ -1110,6 +1110,11 @@ impl Database {
                     // (Writes of attribute and control cubes go through the
                     // catalog: these are of data cubes.)
                     self.validate_shard_write(&model, cube, cells, op.adds())?;
+                    let c = self.admit_write(shard, cube, holder, deadline, &mut model, &mut accepted)?;
+                    incarnations.push((c.name().to_string(), c.created_ms()));
+                }
+                Op::ClearCube { cube } => {
+                    stage::clearable(&model, cube)?;
                     let c = self.admit_write(shard, cube, holder, deadline, &mut model, &mut accepted)?;
                     incarnations.push((c.name().to_string(), c.created_ms()));
                 }
@@ -1944,7 +1949,7 @@ impl Database {
         if let Some(lsn) = self.commit_staged_two_phase(staged, &ops)? {
             return Ok(lsn);
         }
-        let (cells, catalog): (Vec<Op>, Vec<Op>) = ops.into_iter().partition(twophase::is_data);
+        let (cells, catalog): (Vec<Op>, Vec<Op>) = ops.into_iter().partition(twophase::is_shards);
         let mut lsn = self.last_lsn();
         if !catalog.is_empty() {
             lsn = self.execute(catalog)?;
@@ -1958,8 +1963,7 @@ impl Database {
         // whole.)
         let (catalog_at, model) = (self.visible_catalog(), self.model());
         for (_, group) in Self::cells_on(staged, &model, &cells) {
-            let cubes: Vec<NameKey> =
-                group.iter().filter_map(|o| o.cell_writes().map(|(c, _)| NameKey::new(c))).collect();
+            let cubes: Vec<NameKey> = group.iter().filter_map(|o| o.cells_of().map(NameKey::new)).collect();
             lsn = match self.execute(group) {
                 Ok(at) => at,
                 // Refused for what the cells meant on a model this node had
@@ -1978,7 +1982,7 @@ impl Database {
                     }
                     let refused: Vec<Op> = cells
                         .iter()
-                        .filter(|o| o.cell_writes().is_some_and(|(c, _)| cubes.contains(&NameKey::new(c))))
+                        .filter(|o| o.cells_of().is_some_and(|c| cubes.contains(&NameKey::new(c))))
                         .cloned()
                         .collect();
                     let mut at = lsn;
@@ -1998,6 +2002,9 @@ impl Database {
     fn cells_on(staged: &Model, model: &Model, cells: &[Op]) -> BTreeMap<u32, Vec<Op>> {
         let mut by_shard: BTreeMap<u32, Vec<Op>> = BTreeMap::new();
         for op in cells {
+            if let Some(c) = op.cells_of().filter(|_| op.cell_writes().is_none()).and_then(|c| model.cube(c).ok()) {
+                by_shard.entry(c.shard()).or_default().push(Op::ClearCube { cube: c.name().to_string() });
+            }
             let Some((cube, cells)) = op.cell_writes() else { continue };
             let (Ok(old), Ok(new)) = (staged.cube(cube), model.cube(cube)) else { continue };
             let (Ok(old_dims), Ok(new_dims)) = (staged.cube_dimensions(old), model.cube_dimensions(new)) else {

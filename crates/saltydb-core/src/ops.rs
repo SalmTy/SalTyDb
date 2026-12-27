@@ -609,6 +609,10 @@ pub struct NamedCells {
     /// made a consolidation is left out). One list a dimension of the
     /// cube: the writes of a list of another length are left out whole.
     pub meant: Vec<Vec<AddressedElement>>,
+    /// The cube is emptied, and nothing written (see [`Op::ClearCube`]), at
+    /// this place among the transaction's writes to the shard.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clear: bool,
 }
 
 /// An edge of [`Op::ReplaceHierarchy`]: parent, child, weight.
@@ -1179,7 +1183,9 @@ pub enum Op {
         all: bool,
     },
     /// Empties a cube: every stored cell goes, the values stored beneath
-    /// cells a rule calculates too (a cell write cannot reach those).
+    /// cells a rule calculates too (a cell write cannot reach those). On a
+    /// cluster it goes through the log of the cube's shard, as the cells do:
+    /// what is cleared is what was written before it there, on every node.
     ClearCube {
         cube: String,
     },
@@ -1226,6 +1232,14 @@ impl Op {
         match self {
             Op::WriteCells { cube, cells } | Op::IncrementCells { cube, cells } => Some((cube, cells)),
             _ => None,
+        }
+    }
+
+    /// The cube whose cells this writes, adds to or empties.
+    pub fn cells_of(&self) -> Option<&str> {
+        match self {
+            Op::ClearCube { cube } => Some(cube),
+            op => op.cell_writes().map(|(cube, _)| cube),
         }
     }
 

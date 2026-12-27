@@ -65,6 +65,11 @@ shards) commits in three steps:
    shard's log order (a cell of an element that no longer has that name, type and hierarchy is
    left out).
 
+A cube a run clears (`CubeClearData`) is cleared the same way: the clear is an entry of its shard's
+log, or part of what is prepared there, at its place among the run's writes to that shard. Every
+node applies a shard's log in its order, so what was written before the clear is gone and what was
+written after it stays, on every node.
+
 A failure before the decision (a shard refuses its writes, a model change fails) records an abort
 decision and drops the prepared writes everywhere. Prepared writes are logged, checkpointed and
 part of shard snapshots, so they survive restarts. If the node running the transaction stops

@@ -158,6 +158,20 @@ pub(super) fn is_data(op: &Op) -> bool {
     op.cell_writes().is_some_and(|(cube, _)| is_data_cube(cube))
 }
 
+/// Whether an operation goes to the log of its cube's shard on a cluster:
+/// cell writes of a data cube, and a data cube's clear. (The clear went to
+/// the catalog, beside whose log each node applies the shards' at a pace of
+/// its own: a node that had the clear before a write that came before it
+/// kept the write's cells.)
+pub(super) fn is_shards(op: &Op) -> bool {
+    op.cells_of().is_some_and(is_data_cube)
+}
+
+/// The clear of a cube among a transaction's writes to a shard.
+fn cleared(cube: &str) -> NamedCells {
+    NamedCells { cube: cube.to_string(), cells: Vec::new(), add: false, meant: Vec::new(), clear: true }
+}
+
 /// Applies a prepared transaction's writes. An id is taken for the element
 /// of the name, type and hierarchy it stood for where the writes were
 /// staged (see [`NamedCells::meant`]), as a commit on one node follows its
@@ -171,6 +185,12 @@ pub(super) fn is_data(op: &Op) -> bool {
 /// (see `validate_writes_as`).
 pub(super) fn stage_commit(model: &mut Model, p: &PreparedTx, effects: &mut Vec<Effect>) -> Result<()> {
     for w in &p.writes {
+        if w.clear {
+            if let Ok(cube) = model.cube(&w.cube) {
+                effects.push(Effect::Clear { cube: cube.clone() });
+            }
+            continue;
+        }
         let Some((c, found)) = followed_here(model, w) else { continue };
         let cells: Vec<CellWrite> = found
             .into_iter()
@@ -226,7 +246,7 @@ pub(super) fn named(model: &Model, cube: &str, cells: &[CellWrite], add: bool) -
     for w in cells {
         transaction::addressed_elements(&dims, &w.coords, &mut seen, &mut meant);
     }
-    Ok(NamedCells { cube: c.name().to_string(), cells: cells.to_vec(), add, meant })
+    Ok(NamedCells { cube: c.name().to_string(), cells: cells.to_vec(), add, meant, clear: false })
 }
 
 pub(super) fn new_txid(db: &str) -> String {
@@ -264,9 +284,14 @@ impl Database {
     /// Commits `ops` (model changes and cell writes, or cell writes of
     /// several shards) atomically; cell coordinates are ids of `model`.
     pub(super) fn commit_two_phase(&self, model: &Model, ops: Vec<Op>) -> Result<u64> {
-        let (cells, catalog): (Vec<Op>, Vec<Op>) = ops.into_iter().partition(is_data);
+        let (cells, catalog): (Vec<Op>, Vec<Op>) = ops.into_iter().partition(is_shards);
         let mut shards: BTreeMap<u32, Vec<NamedCells>> = BTreeMap::new();
         for op in &cells {
+            if let Op::ClearCube { cube } = op {
+                let c = stage::clearable(model, cube)?;
+                shards.entry(c.shard()).or_default().push(cleared(c.name()));
+                continue;
+            }
             let Some((cube, cells)) = op.cell_writes() else { continue };
             // What a write refuses (a cell a rule calculates, a lock, a
             // total), refused here first, on this node's model, before any
@@ -285,7 +310,7 @@ impl Database {
     pub(super) fn commit_staged_two_phase(&self, staged: &Model, ops: &[Op]) -> Result<Option<u64>> {
         let committed = self.model();
         let mut shards: BTreeMap<u32, Vec<NamedCells>> = BTreeMap::new();
-        let catalog: Vec<Op> = ops.iter().filter(|o| !is_data(o)).cloned().collect();
+        let catalog: Vec<Op> = ops.iter().filter(|o| !is_shards(o)).cloned().collect();
         // Cubes the transaction creates are placed now, so their writes can
         // be prepared on their shard before the catalog creates them.
         let catalog = self.place_new_cubes(&committed, catalog);
@@ -298,10 +323,7 @@ impl Database {
             })
         };
         for op in ops {
-            let Some((cube, cells)) = op.cell_writes() else { continue };
-            if !is_data(op) {
-                continue;
-            }
+            let Some(cube) = op.cells_of().filter(|cube| is_data_cube(cube)) else { continue };
             let shard = if created(cube) {
                 match placed(cube) {
                     Some(s) => s,
@@ -314,7 +336,10 @@ impl Database {
                 }
                 c.shard()
             };
-            shards.entry(shard).or_default().push(named(staged, cube, cells, op.adds())?);
+            shards.entry(shard).or_default().push(match op.cell_writes() {
+                Some((cube, cells)) => named(staged, cube, cells, op.adds())?,
+                None => cleared(cube),
+            });
         }
         if shards.len() + usize::from(!catalog.is_empty()) <= 1 {
             return Ok(None);
@@ -538,6 +563,10 @@ impl Database {
     pub(super) fn validate_prepared(&self, model: &Model, shard: u32, writes: &[NamedCells]) -> Result<()> {
         for w in writes {
             if model.cube(&w.cube).map_or(true, |c| c.shard() != shard) {
+                continue;
+            }
+            if w.clear {
+                stage::clearable(model, &w.cube)?;
                 continue;
             }
             let Some((c, cells)) = followed_here(model, w) else { continue };

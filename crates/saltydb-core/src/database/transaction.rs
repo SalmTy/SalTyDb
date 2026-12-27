@@ -1594,7 +1594,7 @@ pub(super) fn followed_on<'a>(model: &Model, op: &'a Op) -> Option<std::borrow::
 /// is committed, as on one node (sent as they were, the ids of the
 /// transaction's model landed on whatever elements have them now).
 fn for_cluster(base: &Model, ops: Vec<Op>, cache_limit: usize, now: u64) -> Result<Vec<Op>> {
-    if !ops.iter().any(|op| addresses(op).is_some()) {
+    if !ops.iter().any(|op| addresses(op).is_some() || matches!(op, Op::ClearCube { .. })) {
         return Ok(ops);
     }
     let mut model = base.clone();
@@ -1603,7 +1603,12 @@ fn for_cluster(base: &Model, ops: Vec<Op>, cache_limit: usize, now: u64) -> Resu
     // staged before them.
     let mut data: Vec<(usize, Arc<Cube>, usize)> = Vec::new();
     let mut meant_at: Vec<(usize, Vec<Vec<AddressedElement>>)> = Vec::new();
+    // Clears of data cubes: their place and their cube there.
+    let mut clears: Vec<(usize, Arc<Cube>)> = Vec::new();
     for (at, op) in ops.iter().enumerate() {
+        if let Op::ClearCube { cube } = op {
+            clears.extend(model.cube(cube).ok().map(|c| (at, c.clone())));
+        }
         if let Some(cube) = addresses(op) {
             if let Ok(c) = model.cube(cube).cloned() {
                 if super::twophase::is_data(op) {
@@ -1652,10 +1657,19 @@ fn for_cluster(base: &Model, ops: Vec<Op>, cache_limit: usize, now: u64) -> Resu
     }
     let mut data = data.into_iter().peekable();
     let mut meant_at = meant_at.into_iter().peekable();
+    let mut clears = clears.into_iter().peekable();
     let mut out = Vec::with_capacity(ops.len());
     for (at, op) in ops.into_iter().enumerate() {
         if let Some((_, meant)) = meant_at.next_if(|(i, _)| *i == at) {
             out.push(Op::Addressed { meant, op: Box::new(op) });
+            continue;
+        }
+        // (A clear of a cube a later operation deleted, or made again, goes
+        // with the cube.)
+        if let Some((_, cube)) = clears.next_if(|(i, _)| *i == at) {
+            if model.cube(cube.name()).is_ok_and(|now| Arc::ptr_eq(now, &cube)) {
+                out.push(op);
+            }
             continue;
         }
         let Some((_, cube, mark)) = data.next_if(|(i, _, _)| *i == at) else {

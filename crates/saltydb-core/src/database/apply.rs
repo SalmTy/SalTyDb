@@ -196,8 +196,8 @@ impl Database {
         LEFT_OUT.lock().iter().cloned().collect()
     }
 
-    /// The cell writes of a shard entry as this node applies them: the
-    /// operations kept (for the log) and their validated cells. Writes to
+    /// The cell writes and clears of a shard entry as this node applies them:
+    /// the operations kept (for the log) and what they do to the cells. Writes to
     /// cubes deleted or re-created since the leader validated them, and
     /// cells of deleted elements, are dropped.
     ///
@@ -215,19 +215,18 @@ impl Database {
     /// written to the cube; and what was written to the cube itself up to
     /// the copy's end is of an earlier stay of the cube on the shard, and
     /// is left out.
-    #[allow(clippy::type_complexity)]
     fn stage_shard_write(
         model: &Model,
         shard: u32,
         lsn: u64,
         write: &ShardWrite,
         ops: &[Op],
-    ) -> Result<(Vec<Op>, Vec<((Arc<Cube>, Writes), bool)>, Option<Error>)> {
+    ) -> Result<(Vec<Op>, Vec<Effect>, Option<Error>)> {
         let mut kept: Vec<Op> = Vec::new();
-        let mut batches: Vec<((Arc<Cube>, Writes), bool)> = Vec::new();
+        let mut batches: Vec<Effect> = Vec::new();
         let mut left: Option<String> = None;
         for op in ops {
-            let Some((cube, cells)) = op.cell_writes() else { continue };
+            let Some(cube) = op.cells_of() else { continue };
             let expected = write.incarnations.iter().find(|(n, _)| names_equal(n, cube)).map(|(_, t)| *t);
             // The cube whose cells a write to staging cube `cube` (made at
             // `created`) is a part of the copy of, for this node: one moved
@@ -289,6 +288,14 @@ impl Database {
                     }
                 },
             };
+            let Some((_, cells)) = op.cell_writes() else {
+                // (A clear: of the cube itself, a copy is written once.)
+                if let Some(c) = to {
+                    kept.push(Op::ClearCube { cube: c.name().to_string() });
+                    batches.push(Effect::Clear { cube: c.clone() });
+                }
+                continue;
+            };
             let Some(any) = to.or(copied) else { continue };
             let Ok(dims) = model.cube_dimensions(any) else { continue };
             let live: Vec<CellWrite> = cells
@@ -311,13 +318,13 @@ impl Database {
                 let cells: Writes =
                     live.iter().map(|w| (w.coords.clone().into_boxed_slice(), w.value.clone())).collect();
                 kept.push(Op::WriteCells { cube: moved.name().to_string(), cells: live.clone() });
-                batches.push(((moved.clone(), cells), false));
+                batches.push(cell_effect(moved.clone(), cells, false));
             }
             if let Some(c) = to {
                 // (Taken by the leader: see `validate_writes_as`.)
-                let b = validate_writes_as(model, c.name(), &live, op.adds())?;
+                let (of, writes) = validate_writes_as(model, c.name(), &live, op.adds())?;
                 kept.push(op.with_cells(c.name().to_string(), live));
-                batches.push((b, op.adds()));
+                batches.push(cell_effect(of, writes, op.adds()));
             }
         }
         // Written again whole, the write is the same where nothing of it
@@ -378,7 +385,7 @@ impl Database {
         let model = self.model();
         let mut outcomes = Vec::with_capacity(writes.len());
         let mut kept: Vec<Op> = Vec::new();
-        let mut staged: Vec<(u64, Vec<((Arc<Cube>, Writes), bool)>)> = Vec::new();
+        let mut staged: Vec<(u64, Vec<Effect>)> = Vec::new();
         // Whose the operations kept are, as runs (see `LogRecord::users`).
         let mut users: Vec<(u32, Option<String>)> = Vec::new();
         for (timestamp_us, write, ops, user) in writes {
@@ -405,8 +412,7 @@ impl Database {
             }
         }
         let log = self.shards.log(shard)?;
-        let mut cubes: Vec<Arc<Cube>> =
-            staged.iter().flat_map(|(_, b)| b.iter().map(|((c, _), _)| c.clone())).collect();
+        let mut cubes: Vec<Arc<Cube>> = staged.iter().flat_map(|(_, b)| b.iter().map(|e| e.cube().clone())).collect();
         Cube::in_lock_order(&mut cubes);
         let _commit = Cube::lock_writers(&cubes);
         let timestamp_us = writes.iter().map(|(t, _, _, _)| *t).max().unwrap_or(0);
@@ -434,9 +440,7 @@ impl Database {
         })?;
         let _applying = crate::cube::Applying::begin();
         for (timestamp_us, batches) in staged {
-            for ((cube, cells), add) in batches {
-                cell_effect(cube, cells, add).apply(timestamp_us / 1000, &self.shards);
-            }
+            batches.into_iter().for_each(|e| e.apply(timestamp_us / 1000, &self.shards));
         }
         Ok(outcomes)
     }
