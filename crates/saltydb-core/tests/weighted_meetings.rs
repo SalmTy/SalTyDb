@@ -291,3 +291,25 @@ fn a_leaf_that_counts_once_is_read_as_itself() {
              FROM [C] WHERE ([Q].[Q].[i])";
     assert_eq!(db.rows(q), ["4 1 5 ci", "2 1 3 bi", "- - - -"]);
 }
+
+/// A rule round in a circle at such a cell, or at an aggregate, leaves that
+/// cell without a value, as it does an element's own cell: the query is
+/// answered, its other cells with theirs. (It failed the whole query.)
+#[test]
+fn a_circle_where_members_meet_is_a_cell_without_a_value() {
+    let db = build();
+    let rules = "['one'] = N: ['one'] + 1; ['cn'] = C: ['cn'] + 1; ['ra'] = C: ['no'] + 1; ['no'] = C: ['ra'];
+        ['plus'] = C: ['P':'Alt':'S', 'plus'] + 1;";
+    db.db.execute(vec![Op::SetRules { cube: "C".into(), rules: Some(rules.into()) }]).unwrap();
+    let columns = ["va", "one", "cn", "ra", "plus"].map(|m| format!("[M].[M].[{m}]")).join(",");
+    let rows = [("X&R", "-2 NaN NaN NaN NaN"), ("Y&N", "-12 NaN NaN NaN 1"), ("b&N", "-2 NaN - - -")];
+    for (both, want) in rows {
+        let q = format!("SELECT {{{columns}}} ON 0, {{({})}} ON 1 FROM [C] WHERE ([Q].[Q].[i])", pair("P", both));
+        assert_eq!(db.rows(&q), [want], "{both}");
+    }
+    let q = format!(
+        "WITH MEMBER [P].[P].[sum] AS Aggregate({{[P].[P].[a], [P].[P].[c]}}) \
+         SELECT {{{columns}}} ON 0, {{[P].[P].[sum]}} ON 1 FROM [C] WHERE ([Q].[Q].[i])"
+    );
+    assert_eq!(db.rows(&q), ["5 NaN NaN NaN NaN"]);
+}

@@ -120,6 +120,39 @@ impl Drop for ActiveGuard {
     }
 }
 
+thread_local! {
+    /// The cells at totals made for a query that are being worked out, the
+    /// last one last: those of a cube (by instance) at an address.
+    static ACTIVE_TOTALS: std::cell::RefCell<Vec<(u64, Box<[ElementId]>, Vec<Option<Total>>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// As `ActiveGuard`, of a cell at totals.
+struct ActiveTotal;
+
+impl ActiveTotal {
+    /// `None`: the cell is being worked out, and leads back to itself.
+    fn enter(cube: &Cube, coords: &[ElementId], totals: &Totals) -> Option<ActiveTotal> {
+        ACTIVE_TOTALS.with(|a| {
+            let mut active = a.borrow_mut();
+            let again = |(c, k, t): &(u64, Box<[ElementId]>, Vec<Option<Total>>)| {
+                *c == cube.instance() && **k == *coords && t[..] == *totals
+            };
+            if active.iter().any(again) {
+                return None;
+            }
+            active.push((cube.instance(), coords.into(), totals.to_vec()));
+            Some(ActiveTotal)
+        })
+    }
+}
+
+impl Drop for ActiveTotal {
+    fn drop(&mut self) {
+        ACTIVE_TOTALS.with(|a| a.borrow_mut().pop());
+    }
+}
+
 /// Guard against runaway recursion between rule cells.
 pub(super) struct DepthGuard;
 
@@ -466,6 +499,8 @@ pub(super) fn read_total_inner(model: &Model, cube: &Cube, coords: &[ElementId],
         false if of_leaves => kind_of(cube, &dims, coords),
         false => CellKind::ConsolidatedNumeric,
     };
+    // (A circle: no value, as of an element's own cell in `read_inner`.)
+    let Some(_active) = ActiveTotal::enter(cube, coords, totals) else { return Ok(CellValue::Number(f64::NAN)) };
     let ctx = Ctx { model, cube, compiled, dims: &dims, coords, leaf: false, totals: Some(totals) };
     let statements = compiled.statements.iter().filter(|s| {
         s.area.iter().all(|(p, ids)| !ctx.total(*p) && ids.binary_search(&coords[*p]).is_ok())
