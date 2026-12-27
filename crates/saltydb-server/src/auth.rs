@@ -21,6 +21,10 @@ use serde_json::Value;
 
 use crate::rest::{Body, Reply};
 
+mod acting;
+pub use acting::Acting;
+use acting::{impersonate, Found};
+
 /// Who a request runs as (sendable; turned into a `Principal` per request).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Identity {
@@ -76,54 +80,11 @@ impl Means {
     }
 }
 
-/// An administrator who acts as another user.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Acting {
-    pub by: String,
-    /// The groups a provider's token gives them (see `Principal::given`).
-    given: Vec<String>,
-    /// Their password as it was when they gave it (see `password_print`;
-    /// `None`: they signed in with an application token, which outlives a
-    /// change of the password).
-    password: Option<u64>,
-}
-
-impl Acting {
-    /// Who acts, with the groups the database has them in now.
-    fn principal(&self, model: &saltydb_core::Model) -> Option<Principal> {
-        let p = Principal::for_user(model, &self.by)?;
-        if self.given.is_empty() {
-            return Some(p);
-        }
-        let groups = [p.groups, self.given.clone()].concat();
-        let admin = p.admin || groups.iter().any(|g| g.eq_ignore_ascii_case(ADMIN));
-        Some(Principal::new(p.user, groups, admin))
-    }
-
-    /// Whether who acts manages security themselves.
-    pub fn manages_security(&self, model: &saltydb_core::Model) -> bool {
-        self.principal(model).is_some_and(|p| p.can_manage_security())
-    }
-
-    /// Whether they may still act as `user`: they are neither deleted nor
-    /// disabled, have the password they gave, and are still an
-    /// administrator who may act as the user, as the user is now (one made
-    /// an administrator since is nobody's to act as).
-    fn holds(&self, model: &saltydb_core::Model, user: &str) -> bool {
-        model.user(&self.by).is_some_and(|u| u.enabled)
-            && self.password.is_none_or(|known| known == password_print(model, &self.by))
-            && self
-                .principal(model)
-                .zip(Principal::for_user(model, user))
-                .is_some_and(|(by, user)| may_act_as(&by, &user))
-    }
-}
-
-/// Whether `by` may act as `user`: administrators and data administrators
-/// may, never as an administrator, and a data administrator not as a
-/// security administrator (rights it does not have).
-fn may_act_as(by: &Principal, user: &Principal) -> bool {
-    by.can_change_model() && !user.admin && (by.admin || !user.in_group(SECURITY_ADMIN))
+/// A user with their groups: a pass over the memberships of all users.
+fn principal_of(model: &saltydb_core::Model, user: &str) -> Option<Principal> {
+    #[cfg(test)]
+    MEMBERSHIPS_READ.with(|n| n.set(n.get() + 1));
+    Principal::for_user(model, user)
 }
 
 impl Identity {
@@ -228,7 +189,7 @@ struct Open {
 /// What a user's groups are read from, as it was when they were read: the
 /// version of the memberships, and the dimensions of users and of groups
 /// (by their addresses, held so that they stay their own).
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 struct Stamp {
     memberships: u64,
     clients: Arc<saltydb_core::Dimension>,
@@ -458,7 +419,7 @@ impl Sessions {
                 Some(s) => (current.user, s),
             }
         };
-        let fresh = Principal::for_user(&model, &identity.0).map(|p| Identity::from_principal(&p))?;
+        let fresh = principal_of(&model, &identity.0).map(|p| Identity::from_principal(&p))?;
         let mut open = self.open.lock();
         if let Some((held, _)) = open.map.get_mut(&sid) {
             *held = fresh.clone();
@@ -592,14 +553,20 @@ impl Sessions {
         }
     }
 
-    /// Notes what a session's user signed in with, with this request.
-    fn signed_in_by(&self, token: &str, means: Means) {
+    /// Notes what a session's user signed in with, with this request:
+    /// answered as the session has it (where it is what it signed in with
+    /// before, with what is known of it: see `Found`).
+    fn signed_in_by(&self, token: &str, means: Means) -> Means {
         if let Some((sid, _)) = self.decode(token) {
             let mut open = self.open.lock();
+            if let Some(held) = open.means.get(&sid).filter(|held| **held == means) {
+                return held.clone();
+            }
             if open.map.contains_key(&sid) {
-                open.means.insert(sid, means);
+                open.means.insert(sid, means.clone());
             }
         }
+        means
     }
 
     /// What an open session's user signed in with last.
@@ -720,7 +687,7 @@ fn api_token(db: &Arc<Database>, token: &str) -> Option<Identity> {
     if !may_sign_in(db, user, None) {
         return None;
     }
-    Principal::for_user(&model, &user.name).map(|p| Identity::from_principal(&p))
+    principal_of(&model, &user.name).map(|p| Identity::from_principal(&p))
 }
 
 /// When an application token ends (`None`: never).
@@ -754,7 +721,7 @@ pub fn judge_accounts_days_ahead(days: u64) {
 /// never disabled or locked out by a rule of the configuration (nobody
 /// could enable it again).
 fn only_administrator(model: &saltydb_core::Model, user: &str) -> bool {
-    let administers = |name: &str| Principal::for_user(model, name).is_some_and(|p| p.admin);
+    let administers = |name: &str| principal_of(model, name).is_some_and(|p| p.admin);
     administers(user) && !model.users().any(|u| u.enabled && !u.name.eq_ignore_ascii_case(user) && administers(&u.name))
 }
 
@@ -841,39 +808,6 @@ fn note_sign_in(db: &Database, user: &saltydb_core::security::UserInfo) {
     }
 }
 
-/// The user an administrator acts as (the impersonation header: see
-/// `compat::IMPERSONATE_HEADER`), or why not, as the reference server
-/// decides (see `may_act_as`).
-fn impersonate(db: &Arc<Database>, caller: &Identity, headers: &HeaderMap) -> Result<Option<Identity>, Reply> {
-    let Some(target) = headers.get(crate::compat::IMPERSONATE_HEADER).and_then(|v| v.to_str().ok()).map(str::trim)
-    else {
-        return Ok(None);
-    };
-    if target.is_empty() {
-        return Ok(None);
-    }
-    let text = |status: u16, text: &str| Reply::new(status, Body::Text(text.to_string()));
-    let caller = caller.principal();
-    if !caller.can_change_model() {
-        return Err(text(
-            403,
-            "Error: Forbidden\nYou need to be a (data-)administrator to be able to impersonate another user.\n",
-        ));
-    }
-    let model = db.model();
-    let Some(user) = model.user(target) else {
-        return Err(text(400, "Error: Bad Request\nThe user specified in the impersonation request does not exist.\n"));
-    };
-    let Some(p) = Principal::for_user(&model, &user.name) else {
-        return Err(text(400, "Error: Bad Request\nThe user specified in the impersonation request does not exist.\n"));
-    };
-    if !user.enabled || !may_act_as(&caller, &p) {
-        return Err(text(403, "Error: Forbidden\nYou have insufficient rights to impersonate the user specified!\n"));
-    }
-    tracing::info!(database = db.name(), administrator = caller.user, user = user.name, "acting as another user");
-    Ok(Some(Identity::from_principal(&p)))
-}
-
 /// Whether a password is the configured administrator's first one
 /// (`AdminPassword`, or the password `AdminPasswordHash` was made from).
 fn is_first_password(cfg: &crate::config::SecurityConfig, password: &str) -> bool {
@@ -924,6 +858,9 @@ thread_local! {
     /// The password checks made on this thread (tests count them: a check
     /// spent where no password is compared takes the time one takes).
     static CHECKS_SPENT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The passes over all memberships made on this thread to read a
+    /// user's groups.
+    static MEMBERSHIPS_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// A turn at checking a password: each check takes a core and some 19 MiB
@@ -1250,7 +1187,8 @@ pub fn authenticate(
             Ok(Some(user)) => {
                 if user.user != caller.user {
                     let password = means.token.is_none().then(|| password_print(&db.model(), &caller.user));
-                    means.acting = Some(Acting { by: caller.user, given: caller.given, password });
+                    means.acting =
+                        Some(Acting { by: caller.user, given: caller.given, password, found: Found::default() });
                 }
                 Some(user)
             }
@@ -1298,7 +1236,7 @@ pub fn authenticate(
             };
             let session = new_session.clone().or_else(|| sessions.id_of(headers));
             if let Some(session) = session {
-                sessions.signed_in_by(&session, means.clone());
+                means = sessions.signed_in_by(&session, means);
             }
             // A sign-in is a new session (a session's later requests, and a
             // token's, are not sign-ins of their own).
@@ -1366,7 +1304,7 @@ pub fn identity_in(
     }
     // (Disabled there, they do not sign in there: nor by this road.)
     let model = target.model();
-    let p = Principal::for_user(&model, &caller.user)?;
+    let p = principal_of(&model, &caller.user)?;
     model.user(&p.user).is_none_or(|u| u.enabled).then(|| Identity::from_principal(&p))
 }
 
@@ -1638,7 +1576,7 @@ fn basic(db: &Arc<Database>, value: &str, peer: Option<std::net::IpAddr>) -> Opt
         // until the first one signed in.)
         None if user.eq_ignore_ascii_case(&cfg.admin_user)
             && is_first_password(cfg, password)
-            && !model.users().any(|u| u.enabled && Principal::for_user(&model, &u.name).is_some_and(|p| p.admin)) =>
+            && !model.users().any(|u| u.enabled && principal_of(&model, &u.name).is_some_and(|p| p.admin)) =>
         {
             let ops = vec![Op::CreateUser {
                 name: cfg.admin_user.clone(),
@@ -1658,7 +1596,7 @@ fn basic(db: &Arc<Database>, value: &str, peer: Option<std::net::IpAddr>) -> Opt
         }
     }
     let model = db.model();
-    Principal::for_user(&model, user).map(|p| Identity::from_principal(&p))
+    principal_of(&model, user).map(|p| Identity::from_principal(&p))
 }
 
 /// A claim of a token by the name the configuration gives it: the claim of
@@ -1771,7 +1709,7 @@ fn bearer(db: &Arc<Database>, jwks: &Jwks, token: &str) -> Option<Identity> {
         None => {}
     }
     // The reference server groups from }ClientGroups plus the token's groups that exist.
-    let mut principal = Principal::for_user(&model, &user)?;
+    let mut principal = principal_of(&model, &user)?;
     let mut given = Vec::new();
     for g in token_groups {
         // (A group given as a path, `/name`, as some providers give theirs:
