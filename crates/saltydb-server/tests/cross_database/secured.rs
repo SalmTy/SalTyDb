@@ -547,6 +547,11 @@ fn members_meet_in_a_cube_there_by_the_rights_there() {
     let q = format!("WITH {SETS} SELECT {{[M].[M].[v]}} ON 0, {{[Over]}} ON 1 FROM [C]");
     let path = "ExecuteMDX?$expand=Cells($select=Value)";
     assert_eq!(cells_read(ok_u(&s, "a", "POST", path, json!({ "MDX": q }))).len(), 1);
+    // Whatever the hidden cell holds: an empty one is not told.
+    s.put("b", "C", &[("P", "c"), ("M", "v")], json!(0));
+    for x in ["Count([Over]) + 1", "Count([Met]) + 1"] {
+        assert_eq!((read(x, false).is_some(), read(x, true)), (true, None), "{x}");
+    }
 }
 
 /// Sets made by cells of `b`, one of which is hidden: c's alone, chosen
