@@ -2760,8 +2760,9 @@ fn a_follower_that_never_heard_it_was_voted_out_shuts_its_member_down() {
 
 /// A node cut off from the others while a node added took a shard of its
 /// over, and which is then given the shard back, deposes nobody: its term is
-/// where it was, and the shard's leader leads on. (It had called elections in
-/// vain meanwhile, each in a later term. Given the shard back, it refused the
+/// where it was, and the shard's leader leads on, in the same term, once the
+/// node is back and has the shard. (It had called elections in vain
+/// meanwhile, each in a later term. Given the shard back, it refused the
 /// leader for that, which stepped down.)
 #[test]
 fn a_node_given_a_shard_back_after_it_was_cut_off_deposes_nobody() {
@@ -2791,24 +2792,34 @@ fn a_node_given_a_shard_back_after_it_was_cut_off_deposes_nobody() {
     std::thread::sleep(Duration::from_secs(3));
     assert_eq!(terms(2), cut_off, "a term of the node that is cut off rose");
     // d goes, and c has the shard again, from the moment it is back.
-    let led = |i: usize| given_up.iter().filter(|s| fleet.n(i).leads(Some(**s))).copied().collect::<Vec<u32>>();
-    let was = [led(0), led(1)];
+    // (Who leads each of them, in which term: all by a or b, as d is to go.)
+    let led = |i: usize, s: u32| -> Option<(usize, u64)> {
+        let term = |i: usize| terms(i).into_iter().find(|(g, _)| *g == json!(s)).map(|(_, t)| t);
+        fleet.n(i).leads(Some(s)).then(|| term(i)).flatten().map(|t| (i, t))
+    };
+    let leaders = || -> Vec<Option<(usize, u64)>> { given_up.iter().map(|s| led(0, *s).or(led(1, *s))).collect() };
+    let was = leaders();
+    assert!(was.iter().all(Option::is_some), "a shard c gave up is not led by a or b: {given_up:?} {was:?}");
     fleet.rejoin(2);
     fleet.n(0).ok_again("POST", "/saltydb.RemoveNode", json!({ "Id": "d" }));
     fleet.stop(3);
     let m = fleet.n(0).registry.cluster().unwrap().membership();
     assert!(given_up.iter().all(|s| m.shards[*s as usize].contains(&c)), "c has not every shard back: {m:?}");
     fleet.settle();
-    let highest = |i: usize| terms(i).into_iter().map(|(_, t)| t).max().unwrap();
-    eprintln!(
-        "led by a and b before {was:?}, after {:?}; terms {:?} {:?} {:?}",
-        [led(0), led(1)],
+    ledger.fill_again(&fleet, &[0, 1, 2], "K0", 8..20);
+    // (Node c has its members of the shards by now: one that calls an
+    // election as it starts has done so.)
+    let c_has = || given_up.iter().all(|s| terms(2).iter().any(|(g, t)| *g == json!(s) && *t > 0));
+    wait_until("c's members of the shards", c_has);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(
+        leaders(),
+        was,
+        "a leader of {given_up:?} was deposed; terms {:?} {:?} {:?}",
         terms(0),
         terms(1),
         terms(2)
     );
-    assert!(highest(2) <= highest(0).max(highest(1)), "c's terms are ahead");
-    ledger.fill_again(&fleet, &[0, 1, 2], "K0", 8..20);
     ledger.check(&fleet, "K0");
 }
 
