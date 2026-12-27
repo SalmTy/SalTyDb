@@ -2758,6 +2758,60 @@ fn a_follower_that_never_heard_it_was_voted_out_shuts_its_member_down() {
     assert!(given_up.iter().all(|s| term(*s) == json!(0)), "c's member started again");
 }
 
+/// A node cut off from the others while a node added took a shard of its
+/// over, and which is then given the shard back, deposes nobody: its term is
+/// where it was, and the shard's leader leads on. (It had called elections in
+/// vain meanwhile, each in a later term. Given the shard back, it refused the
+/// leader for that, which stepped down.)
+#[test]
+fn a_node_given_a_shard_back_after_it_was_cut_off_deposes_nobody() {
+    let fleet = Fleet::new(3, 3);
+    fleet.model(3, 1, 40);
+    let mut ledger = Ledger::default();
+    ledger.fill_again(&fleet, &[0, 1, 2], "K0", 0..8);
+    let terms = |i: usize| -> Vec<(Value, u64)> {
+        let status = fleet.n(i).status().unwrap_or(Value::Null);
+        let groups = status["Groups"].as_array().into_iter().flatten();
+        groups.map(|g| (g["Shard"].clone(), g["Term"].as_u64().unwrap_or(0))).collect()
+    };
+    fleet.isolate(2);
+    // (It led a group or two: the others elect their leaders.)
+    [None, Some(0), Some(1), Some(2)].into_iter().for_each(|g| {
+        wait_until("a leader among the others", || [0, 1].iter().any(|i| fleet.n(*i).leads(g)));
+    });
+    let cut_off = terms(2);
+    fleet.start(3);
+    let (s, b) = fleet.add_node(0, 3);
+    assert_eq!(s, 204, "{b}");
+    let m = fleet.n(0).registry.cluster().unwrap().membership();
+    let c = m.id_of("c").unwrap();
+    let given_up: Vec<u32> = (0..m.shards.len() as u32).filter(|s| !m.shards[*s as usize].contains(&c)).collect();
+    assert!(!given_up.is_empty(), "c gave no replica up: {m:?}");
+    // (Long enough for several elections.)
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(terms(2), cut_off, "a term of the node that is cut off rose");
+    // d goes, and c has the shard again, from the moment it is back.
+    let led = |i: usize| given_up.iter().filter(|s| fleet.n(i).leads(Some(**s))).copied().collect::<Vec<u32>>();
+    let was = [led(0), led(1)];
+    fleet.rejoin(2);
+    fleet.n(0).ok_again("POST", "/saltydb.RemoveNode", json!({ "Id": "d" }));
+    fleet.stop(3);
+    let m = fleet.n(0).registry.cluster().unwrap().membership();
+    assert!(given_up.iter().all(|s| m.shards[*s as usize].contains(&c)), "c has not every shard back: {m:?}");
+    fleet.settle();
+    let highest = |i: usize| terms(i).into_iter().map(|(_, t)| t).max().unwrap();
+    eprintln!(
+        "led by a and b before {was:?}, after {:?}; terms {:?} {:?} {:?}",
+        [led(0), led(1)],
+        terms(0),
+        terms(1),
+        terms(2)
+    );
+    assert!(highest(2) <= highest(0).max(highest(1)), "c's terms are ahead");
+    ledger.fill_again(&fleet, &[0, 1, 2], "K0", 8..20);
+    ledger.check(&fleet, "K0");
+}
+
 /// A node cut off from the others is removed (the removal does not wait for
 /// it), and hears nothing of it: back in touch, the groups it left keep
 /// their leaders, what it reads is what was acknowledged without it, and it

@@ -1156,10 +1156,11 @@ impl Cluster {
 
     /// Whether this node's member of a group is a voter that knows of no
     /// leader.
-    fn calls_in_vain(&self, raft: &Raft) -> bool {
+    pub(super) fn calls_in_vain(&self, raft: &Raft) -> bool {
         let m = raft.metrics();
         let m = m.borrow_watched();
-        m.current_leader.is_none() && m.membership_config.membership().voter_ids().any(|v| v == self.me())
+        let known = elections::known_leader(&m, Duration::from_millis(self.config.election_timeout_ms));
+        known.is_none() && m.membership_config.membership().voter_ids().any(|v| v == self.me())
     }
 
     /// Retires, on a thread of its own, this node's member of a group if it

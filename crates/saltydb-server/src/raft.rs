@@ -963,26 +963,6 @@ impl LogInner {
 }
 
 impl LogStore {
-    /// How long the last vote took to be written to disk (without a lock:
-    /// one is held while a vote is written).
-    pub fn vote_saved_in(&self) -> std::time::Duration {
-        std::time::Duration::from_micros(self.vote_saved_in.load(Ordering::Relaxed))
-    }
-
-    /// Has a vote take so much longer to be written (tests: a slow disk).
-    #[cfg(feature = "test-support")]
-    pub fn save_votes_after(&self, late: std::time::Duration) {
-        self.votes_late.store(late.as_millis() as u64, Ordering::Relaxed);
-    }
-
-    /// How many times this member saved a vote since it was started, and
-    /// how long the last and the slowest took (tests: an election that no
-    /// disk is fast enough for).
-    #[cfg(feature = "test-support")]
-    pub fn vote_saves(&self) -> (u64, std::time::Duration, std::time::Duration) {
-        self.inner.lock().vote_saves
-    }
-
     pub fn open(dir: &Path, sync_mode: SyncMode) -> std::io::Result<LogStore> {
         std::fs::create_dir_all(dir)?;
         if !format_of(dir)? {
@@ -1904,6 +1884,8 @@ impl LogStore {
 pub fn members(ids: &[NodeId]) -> BTreeMap<NodeId, BasicNode> {
     ids.iter().map(|id| (*id, BasicNode::default())).collect()
 }
+
+mod disk;
 
 #[cfg(test)]
 mod staged_tests;

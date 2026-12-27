@@ -191,6 +191,10 @@ pub(super) fn start_group(
             // sent them again; without this its leader stops on finding it
             // behind what it acknowledged.
             allow_log_reversion: Some(true),
+            // A member that hears no leader asks the others first whether
+            // they would vote for it, and raises its term only where a
+            // majority would (see `elections`).
+            enable_pre_vote: Some(true),
             ..Default::default()
         }
         .validate()

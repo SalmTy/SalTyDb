@@ -252,12 +252,18 @@ cubes that exceed one machine.
   1 on a single machine). The shard log *is* the Raft log.
 * Leader failure: a follower that has not heard from its leader for 0.75 to 1 s stands for
   election (twice `Cluster.ElectionTimeoutMs`, during which it would refuse another candidate
-  too, plus a wait of its own drawn between one and two times that value), and a majority elects
-  it in one round trip. A round that fails (two candidates at once, or a candidate whose log is
-  an entry behind) is followed by the next after the same wait, and by each after that after a
+  too, plus a wait of its own drawn between one and two times that value). It asks the others
+  first whether they would vote for it (a pre-vote: nothing is written and no term rises), and
+  where a majority would, that majority elects it in one more round trip. They would not where
+  they hear from a leader, or have more of the log; it asks again after the same wait. A round that
+  fails all the same (two candidates at once, or votes that come too late) is followed by the next
+  after the same wait, and by each after that after a
   longer one: two to four times `Cluster.ElectionTimeoutMs` after the second round without a
   leader, doubled up to eight to sixteen times (2 to 4 s), and on a disk that is slow eight to
-  sixteen times as long as the member's last vote took to be written (40 s at most). A vote is
+  sixteen times as long as the member's last vote took to be written (40 s at most). The disk is
+  timed again while a member waits for it (a small file written as a vote is, every half second or
+  as often as the disk lets it, once for the groups of a database): once it is fast, the wait is the
+  one of a fast disk, so that a disk slow for a moment costs a group seconds. A vote is
   written to disk on both nodes before it counts; where that and the message take longer than the
   time between two rounds, each round was ended by the next and no leader came for as long as the
   nodes were slow. A vote that comes late still counts while a member waits. A node is asked for
@@ -271,9 +277,15 @@ cubes that exceed one machine.
   the median, the kill itself included; it was 1.4 to 4.2 s (median 3.5 s) with timeouts of 400
   to 800 ms. Routing follows the catalog's leader hints, clients retry transparently on the
   server side.
-* A node that comes back must hear from its leaders at once: a node left without word for
-  an election timeout stands for election itself, with a higher term, and unseats every
-  healthy leader. Other nodes therefore never skip a node they failed to reach: they try it
+* A node that was cut off comes back without unseating a leader: it asked for votes in vain and
+  never gave itself one, so its terms are where they were, also where a shard was placed elsewhere
+  and back on it meanwhile. (Each vote for itself raised its term. Back in touch, it refused its
+  leaders for their lower one, and every one of them stepped down.) What it can still have is a
+  vote of the moment it was cut off, for an election that a majority agreed to and it did not
+  finish: then the group elects once more. No vote given is ever forgotten for this. A member that
+  has not heard from its leader for a second names none (`ClusterStatus` and the requests it
+  routes).
+  It must also hear from its leaders at once, or it serves nothing: other nodes therefore never skip a node they failed to reach: they try it
   with a short timeout (100 ms instead of a second), and replication to it is tried again
   every 150 ms. A restarted node is caught up 0.4 s after it starts and no leader changes.
   (Before, a node that had failed was left alone for a second, renewed by every failed
@@ -603,12 +615,14 @@ node left on another release stays out of the cluster until it runs the same one
   From the moment the catalog places the shard elsewhere, a member that hears from a leader calls
   no elections until it is shut down, or until nobody says that it is left out and it has no
   leader: a vote for itself in a later term, saved in that time, deposed the group's leader once
-  the shard was placed back on the node. A shard placed back on a node
+  the shard was placed back on the node. (Since then a pre-vote comes before, see "Consensus and
+  failover"; the others may still agree to one while the group changes its members.) A shard placed back on a node
   whose member is still being shut down is started there once that member has applied what it had
   begun. A removed node's member of the catalog's group is shut down the same
   way once the catalog's members leave the node out (its process is meant to stop; left
   running, it called elections and its own term rose). A node removed while it was down or cut
-  off is sent neither: after four terms without a leader a voter asks the group's other members
+  off is sent neither: after 16 election timeouts (4 s) without a leader, and again after as long, a
+  voter asks the group's other members
   the same question, and shuts its member down where members
   that came after those it knows leave it out. Of the catalog's group, that is a removed node: its
   event log says so, with an error, and what is to be done before its folders are emptied. Of a

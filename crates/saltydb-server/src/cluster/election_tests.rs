@@ -2,6 +2,7 @@
 
 use super::elections::{anywhere, pause};
 use super::founding_tests::{cluster, led, said, wait_led, Nodes};
+use super::members_tests::with_b_at;
 use super::number_tests::stopped;
 use super::tests::*;
 use super::*;
@@ -64,6 +65,69 @@ fn groups_whose_votes_are_written_slowly_have_leaders() {
     }
     running.iter().for_each(|n| cluster(n).save_votes_after(Duration::ZERO));
     running.into_iter().for_each(stopped);
+}
+
+/// A disk that takes seconds for a vote and is well again keeps no member from
+/// calling its next election for longer than it took: it is timed again while
+/// the member waits. (The wait went by the last vote written: one that took
+/// 2.5 s, 20 to 40 s to the next election.)
+#[test]
+fn a_disk_slow_for_a_moment_delays_no_election_for_long() {
+    // Node b would vote for a, and what it answers to the vote is lost.
+    let b = node_b_answering(|asked| match asked {
+        Msg::PreVote { req, .. } => Msg::VoteOk(VoteResponse { vote: req.vote, vote_granted: true, last_log_id: None }),
+        _ => Msg::Ok,
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let (registry, cluster) = registry(dir.path(), 1, &["a", "b"], WIRE_SECRET);
+    with_b_at(&cluster, &b.peer(2).unwrap().address);
+    start_group(&cluster, registry.get("P").unwrap(), None, None).unwrap();
+    cluster.save_votes_after(Duration::from_millis(2500));
+    let raft = cluster.raft("P", None).unwrap();
+    let term = || raft.metrics().borrow_watched().current_term;
+    let slow = || cluster.logs.lock().values().any(|log| log.vote_saved_in() >= Duration::from_secs(2));
+    wait_for(slow);
+    // (An election that comes to nothing with the disk known for slow.)
+    let known = term();
+    wait_for(|| term() > known);
+    std::thread::sleep(Duration::from_millis(200));
+    cluster.save_votes_after(Duration::ZERO);
+    let (before, began) = (term(), Instant::now());
+    while term() == before && began.elapsed() < Duration::from_secs(12) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(term() > before, "no election for 12 s after the disk was well");
+    registry.shutdown();
+}
+
+/// A member cut off from the others calls no election: it asks whether they
+/// would vote for it, and its term stays where it was. (It rose with every
+/// election called in vain: back in touch, the member refused its leader for
+/// the leader's lower term, and a healthy leader stepped down.)
+#[test]
+fn a_member_that_reaches_nobody_keeps_its_term() {
+    let nodes = Nodes::new(&["a", "b", "c"], 3);
+    let running = ["a", "b", "c"].map(|n| nodes.start(n, &["a", "b", "c"]));
+    wait_led(&running.each_ref());
+    let [a, b, c] = running;
+    let groups = [None, Some(0), Some(1), Some(2)];
+    let of = |g: Group| cluster(&c).raft("P", g).unwrap();
+    let term = |g: Group| of(g).metrics().borrow_watched().current_term;
+    let leads = |g: Group| cluster(&c).is_leader(&of(g));
+    std::thread::scope(|s| {
+        s.spawn(|| cluster(&a).stop());
+        s.spawn(|| cluster(&b).stop());
+    });
+    let before = groups.map(term);
+    std::thread::sleep(Duration::from_secs(6));
+    assert_eq!(groups.map(term), before, "{}", said(&[&c]));
+    // It knows no leader but itself, and says so.
+    for g in groups {
+        let known = cluster(&c).raft_leader(&of(g));
+        assert_eq!(known, leads(g).then(|| cluster(&c).me()), "{g:?}");
+        assert!(leads(g) || cluster(&c).calls_in_vain(&of(g)));
+    }
+    [a, b, c].into_iter().for_each(stopped);
 }
 
 /// A node that is late with its votes is asked for one of a group at a time,
@@ -149,6 +213,10 @@ fn a_member_with_more_of_the_log_asks_again_soon() {
     static ASKED: AtomicUsize = AtomicUsize::new(0);
     // Node b, of an empty log, has voted for itself in each term by then.
     let b = node_b_answering(|asked| {
+        // (Asked whether it would vote for it: it has yet to give one.)
+        if let Msg::PreVote { req, .. } = asked {
+            return Msg::VoteOk(VoteResponse { vote: req.vote, vote_granted: true, last_log_id: None });
+        }
         let Msg::Vote { req, .. } = asked else { return Msg::Ok };
         ASKED.fetch_add(1, Ordering::SeqCst);
         let vote = Vote::new(req.vote.leader_id.term, 2);

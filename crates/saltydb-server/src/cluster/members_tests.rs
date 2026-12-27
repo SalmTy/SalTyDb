@@ -9,7 +9,7 @@ fn members_at(index: u64, members: &[NodeId]) -> Msg {
 }
 
 /// The membership of two nodes with node b at `address`.
-fn with_b_at(cluster: &Cluster, address: &str) -> ClusterMembership {
+pub(super) fn with_b_at(cluster: &Cluster, address: &str) -> ClusterMembership {
     let mut m = cluster.membership();
     m.nodes.iter_mut().find(|n| n.name == "b").unwrap().address = address.into();
     cluster.apply_membership(&m);
@@ -375,17 +375,11 @@ fn alone_with_b(
         let sent = handle(&cluster, Msg::Append { db: "P".into(), group, req }, 1);
         assert!(matches!(sent, Ok(Msg::AppendOk(_))), "{sent:?}");
         let raft = cluster.raft("P", group).unwrap();
-        // (An election of its own in vain, with which it knows no leader.)
-        wait_for(|| {
-            let m = raft.metrics();
-            let m = m.borrow_watched();
-            m.current_term > 1 && m.current_leader.is_none()
-        });
+        // (Not heard from b for a while, it knows no leader.)
+        wait_for(|| cluster.calls_in_vain(&raft));
         cluster.hold("P", group, true).unwrap();
         assert!(cluster.left_out(&raft).is_none());
     }
-    // (Nor have they heard from b a moment ago.)
-    std::thread::sleep(CONTACT_FRESH + Duration::from_millis(100));
     (registry, cluster, 0)
 }
 

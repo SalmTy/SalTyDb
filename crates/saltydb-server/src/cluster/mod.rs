@@ -695,6 +695,8 @@ pub struct Cluster {
     waits: Mutex<String>,
     /// The votes being asked of the other nodes (see `elections`).
     votes: elections::VoteTurns,
+    /// How long the databases' disks take (see `elections`).
+    disks: elections::Disks,
     /// Per group started here, what its elections go by.
     campaigns: Mutex<HashMap<(String, Group), Arc<elections::Campaign>>>,
     /// See `answer_votes_after`.
@@ -826,6 +828,7 @@ impl Cluster {
             catalogs_led: Mutex::new(HashMap::new()),
             waits: Mutex::new(String::new()),
             votes: elections::VoteTurns::default(),
+            disks: elections::Disks::default(),
             campaigns: Mutex::new(HashMap::new()),
             #[cfg(feature = "test-support")]
             votes_late: Mutex::default(),
@@ -1414,11 +1417,12 @@ impl Cluster {
     /// of members dropped steps down and still names itself, and was asked
     /// again and again until the request gave up), another only while it is
     /// a voter of the group's members as last committed here or while the
-    /// change that drops it has yet to commit (it leads until then).
+    /// change that drops it has yet to commit (it leads until then), and
+    /// heard from lately (see `elections::known_leader`).
     fn raft_leader(&self, raft: &Raft) -> Option<NodeId> {
         let m = raft.metrics();
         let m = m.borrow_watched();
-        let leader = m.current_leader?;
+        let leader = elections::known_leader(&m, Duration::from_millis(self.config.election_timeout_ms))?;
         if leader == self.me() {
             return (m.state == openraft::ServerState::Leader).then_some(leader);
         }
