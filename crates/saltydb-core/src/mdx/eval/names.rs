@@ -355,7 +355,14 @@ impl<'a> Evaluator<'a> {
         self.making_sets.push(key.clone());
         let in_value = std::mem::replace(&mut self.in_value, false);
         let in_formula = std::mem::replace(&mut self.in_formula, false);
+        // (It is made here for the whole query: of the cells as they are
+        // where the formula that asks for it first is only looked through
+        // for the cells it reads, and in the query's cube where that is
+        // worked out in another.)
+        let (collecting, noted) = (self.collecting.take(), std::mem::take(&mut self.noted));
+        let elsewhere = self.elsewhere.take();
         let made = crate::with_stack(|| self.set_kept(|me| me.eval_set(&expr, &ctx, None)));
+        (self.collecting, self.noted, self.elsewhere) = (collecting, noted, elsewhere);
         (self.in_value, self.in_formula) = (in_value, in_formula);
         self.making_sets.pop();
         let set = made?;

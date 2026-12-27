@@ -604,6 +604,52 @@ fn query_sets_are_worked_out_once() {
     assert_eq!(values(&r), ["8", "8", "8"]);
 }
 
+/// A set of the query that only calculated members read holds what it is
+/// made by, in a grid large enough for its cells to be read ahead too. (It
+/// was made while they were noted, every cell not read yet an empty one, and
+/// kept: a count of it was 0.)
+#[test]
+fn a_set_first_read_by_a_large_grid_is_the_same_set() {
+    let (_d, db) = db();
+    let model = db.model();
+    let sets = [
+        // (Jan: North 10, South 5, West nothing.)
+        (format!("Filter({{{R}.[North],{R}.[South],{R}.[West]}}, [Sales].({MO}.[Jan],{ME}.[Sales]) > 7)"), "1", "10"),
+        (format!("Filter({{{R}.[North],{R}.[South],{R}.[West]}}, {ME}.[Twice] > 7)"), "2", "15"),
+        (format!("TopCount({{{R}.[West],{R}.[South],{R}.[North]}}, 1, {ME}.[Sales])"), "1", "10"),
+        (format!("NonEmpty({{{R}.[West],{R}.[South],{R}.[North]}}, {{{ME}.[Sales]}})"), "2", "15"),
+    ];
+    for (set, count, sum) in sets {
+        for rows in [1, 4, 40] {
+            let q = format!(
+                "WITH SET [Over] AS {set} MEMBER {ME}.[Twice] AS {ME}.[Sales] * 2 \
+                 MEMBER {ME}.[N] AS Count([Over]) MEMBER {ME}.[S] AS Sum([Over], {ME}.[Sales]) \
+                 MEMBER {ME}.[N2] AS Count([Over]) + 0 MEMBER {ME}.[S2] AS Sum([Over], {ME}.[Sales]) + 0 \
+                 SELECT {{{ME}.[N],{ME}.[S],{ME}.[N2],{ME}.[S2]}} ON 0, {{{}}} ON 1 FROM [Sales] WHERE ({MO}.[Jan])",
+                vec![format!("{R}.[North]"); rows].join(",")
+            );
+            for cell_by_cell in [false, true] {
+                let opts = MdxOptions { cell_by_cell, ..MdxOptions::default() };
+                let r = mdx::execute(&model, &mdx::parse_query(&q).unwrap(), opts, &AllowAll).unwrap();
+                assert_eq!(values(&r), [count, sum, count, sum].repeat(rows), "{set} {rows}");
+            }
+        }
+    }
+    // Read first by a member worked out in another cube, where Jan's sales
+    // are none: the set is that of the query's.
+    let ops = vec![Op::CreateCube {
+        name: "Plan".into(),
+        dimensions: vec!["Region".into(), "Month".into(), "Measure".into()],
+    }];
+    db.execute(ops).unwrap();
+    let q = format!(
+        "WITH SET [Over] AS Filter({{{R}.[North],{R}.[South]}}, {ME}.[Sales] > 7) MEMBER {ME}.[N] AS Count([Over]) \
+         MEMBER {ME}.[There] AS [Plan].({ME}.[N]) SELECT {{{ME}.[There],{ME}.[N]}} ON 0 FROM [Sales] WHERE ({MO}.[Jan])"
+    );
+    let r = mdx::execute(&db.model(), &mdx::parse_query(&q).unwrap(), MdxOptions::default(), &AllowAll).unwrap();
+    assert_eq!(values(&r), ["1", "1"]);
+}
+
 /// A set written out inside a condition or a calculated member is
 /// evaluated at every tuple or cell. When it is the same wherever it is
 /// evaluated (members named outright, the query's sets, functions of
