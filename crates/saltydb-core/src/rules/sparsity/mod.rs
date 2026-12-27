@@ -11,6 +11,7 @@ pub(crate) mod kept;
 mod preds;
 pub(crate) mod stored;
 mod support;
+mod totals;
 
 pub(in crate::rules) use expand::*;
 pub(in crate::rules) use inter::*;
@@ -18,6 +19,7 @@ pub(in crate::rules) use kept::*;
 pub(in crate::rules) use preds::*;
 pub(in crate::rules) use stored::*;
 pub(in crate::rules) use support::*;
+pub(in crate::rules) use totals::*;
 
 /// Leaf cells in `region` that may be non-zero: stored cells plus what the
 /// leaf statements can produce. `None` when unbounded (a region dimension

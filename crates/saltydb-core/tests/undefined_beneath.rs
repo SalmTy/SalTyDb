@@ -760,6 +760,57 @@ fn a_numeric_attribute_given_by_a_rule_is_followed() {
     told_apart(&db, "DB('Mid', 'North', 'sum')", "DB('Mid', 'South', 'sum')");
 }
 
+/// Arithmetic without a value because of what a rule gives a total, beneath
+/// which nothing is held: it was looked for where the leaves of that total
+/// hold something, and nowhere else.
+#[test]
+fn arithmetic_that_rests_on_a_total_a_rule_gives() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = wharf(dir.path());
+    write(&db, "Log", &["b2", "qty"], -0.25);
+    let given = "['sum'] = C: ['qty'] * 2;";
+    for (n, ratio) in [
+        "1 / (1 + {sum})",
+        "{sum} / ['none']",
+        "MAX(1 / (1 + {sum}), 0)",
+        "(1 + {sum}) ^ -1",
+        "IF({sum} = -1, 1 / (1 + {sum}), 0)",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let rule = |sum: &str| {
+            let ratio = ratio.replace("{sum}", sum);
+            format!(
+                "['ratio'] = N: {ratio}; ['hide'] = N: IF(['ratio'] > 5, 1, 2); ['open'] = N: IF(['on'] > 5, 1, 2);"
+            )
+        };
+        for (cube, sum) in [("Mid", "DB('Log', 'All', 'sum')"), ("Log", "['All', 'sum']")] {
+            rules(&db, "Log", given);
+            write(&db, "Log", &["b1", "qty"], -0.25);
+            rules(&db, cube, &format!("{} {}", if cube == "Log" { given } else { "" }, rule(sum)));
+            assert_eq!(number(&db, "Log", &["All", "sum"]), -1.0);
+            let figure = |at: &str, item: &str| format!("DB('{cube}', '{at}', '{item}')");
+            told_apart(&db, &figure("b1", "hide"), &figure("b1", "open"));
+            told_apart(&db, &figure("All", "hide"), &figure("All", "open"));
+            // (The second is without a value whatever the total.)
+            write(&db, "Log", &["b1", "qty"], if n == 1 { 0.25 } else { 1.0 });
+            assert_eq!(levels(&db), [READ, READ, READ], "{cube} {ratio}");
+            write(&db, "Log", &["b1", "qty"], -0.25);
+            assert_eq!(levels(&db), [NONE, NONE, READ], "{cube} {ratio}");
+        }
+    }
+    // What the total is divided by changes it too.
+    rules(&db, "Log", "['sum'] = C: ['on'] / ['qty'];");
+    rules(&db, "Mid", "['ratio'] = N: 1 / (1 + DB('Log', 'All', 'sum')); ['hide'] = N: IF(['ratio'] > 5, 1, 2);");
+    write(&db, "Log", &["b3", "on"], 0.5);
+    secure(&db, "DB('Mid', 'All', 'hide')", "DB('Mid', 'All', 'open')");
+    for (qty, level) in [(1.0, READ), (-0.25, NONE), (1.0, READ)] {
+        write(&db, "Log", &["b1", "qty"], qty);
+        assert_eq!(levels(&db), [level, level, READ], "{qty}");
+    }
+}
+
 /// Cube Zones of Zone x Item: North, South and b4 (a leaf of Berth) are
 /// leaves under Coast, South under Shore too.
 fn zones(db: &Db) {

@@ -318,6 +318,10 @@ pub(in crate::rules) fn retain_projected(
     let mut sets: Vec<(Vec<usize>, FxHashSet<u64>)> = Vec::with_capacity(gens.len());
     for g in gens {
         let Gen::Same(subst) = g else { unreachable!() };
+        // (What rules give a total is not beneath it: see `totals`.)
+        if gives_totals(compiled, dims, &Stand::replaced(region, subst)) {
+            return Ok(false);
+        }
         let mut src_region = region.clone();
         for (p, id) in subst {
             src_region[*p] = Some(Arc::new(leaves_of(&dims[*p], *id)));
@@ -564,6 +568,12 @@ pub(in crate::rules) fn gen_keys(
                         for (p, id) in subst {
                             src_region[*p] = Some(Arc::new(leaves_of(&dims[*p], *id)));
                         }
+                        // What rules give the totals among them, which their
+                        // leaves need not show.
+                        let at = Stand::replaced(region, subst);
+                        let Some(given) = given_to_totals(model, cube, Some(compiled), dims, &at, depth)? else {
+                            return Ok(None);
+                        };
                         // Listed under a cap (an intersection trying its
                         // parts): stored cells no rule adds to are counted
                         // first, up to the cap, instead of listed in full
@@ -594,8 +604,17 @@ pub(in crate::rules) fn gen_keys(
                         };
                         let positions: Vec<usize> = subst.iter().map(|(p, _)| *p).collect();
                         // Source cells lie in the region everywhere else.
-                        let Some(mapped) = expand(&src, &positions, region, false, filter) else { return Ok(None) };
-                        mapped
+                        let Some(mapped) = expand(&src, &positions, region, false, filter.as_deref_mut()) else {
+                            return Ok(None);
+                        };
+                        if given.is_empty() {
+                            mapped
+                        } else {
+                            let Some(more) = expand(&given, &positions, region, false, filter) else {
+                                return Ok(None);
+                            };
+                            mapped.union(more)
+                        }
                     }
                     Gen::Other { cube: name, args } => {
                         let Ok(other) = model.cube(name) else { return Ok(None) };
@@ -698,6 +717,19 @@ pub(in crate::rules) fn gen_keys(
                                 odims.len(),
                                 std::iter::once((*src).clone()).chain(texts).collect(),
                             )),
+                        };
+                        // What rules give the totals read there.
+                        let at = Stand::of(region);
+                        let loosely = stands_loosely(dims, args, &odims, &at);
+                        let src = match ocomp {
+                            Some(c) if !doubting() && gives_totals(c, &odims, &loosely) => {
+                                let there = stands(model, cube, compiled, dims, args, &odims, &at);
+                                let Some(there) = there else { return Ok(None) };
+                                let given = given_to_totals(model, other, ocomp, &odims, &there, depth)?;
+                                let Some(given) = given else { return Ok(None) };
+                                with_given(src, &given)
+                            }
+                            _ => src,
                         };
                         // Map source keys back to this cube's coordinates:
                         // (source position, position here) per argument that

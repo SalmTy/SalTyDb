@@ -193,7 +193,7 @@ Each leaf statement is analysed for where it can be non-zero:
 | `['a'] \ ['b']` | both are non-zero (`\` gives 0 over zero) |
 | `ABS(['a'])`, `ROUND(['a'])`, `SQRT(['a'])`, `['a'] ^ k` (k > 0) | `a` is non-zero |
 | `MIN(['a'], ['b'])`, `MAX(['a'], ['b'])` | either is non-zero |
-| `DB('C', !Dim, 'e', <expression>)` | the referenced cells of `C` are non-zero (a consolidated element stands for its leaves). An argument computed from one dimension, such as `DIMNM('Period', DIMIX('Period', !Period) - 1)` or `ATTRS('Product', !Product, 'Group')`, is evaluated per element of that dimension and followed exactly; other computed arguments leave their position open |
+| `DB('C', !Dim, 'e', <expression>)` | the referenced cells of `C` are non-zero (a consolidated element stands for its leaves, and, where a rule gives the total, for what that rule reads). An argument computed from one dimension, such as `DIMNM('Period', DIMIX('Period', !Period) - 1)` or `ATTRS('Product', !Product, 'Group')`, is evaluated per element of that dimension and followed exactly; other computed arguments leave their position open |
 | `STET` | the cell is stored |
 | `CONTINUE` | nowhere: later statements and stored values are accounted for separately |
 | constants, other functions | anywhere in the area |
