@@ -678,9 +678,10 @@ pub struct Cluster {
     /// (see `hold_retirement`).
     #[cfg(feature = "test-support")]
     retire_held: AtomicBool,
-    /// The groups a thread is retiring this node's member of (see
+    /// The groups a thread is retiring this node's member of, and whether it
+    /// was told to again since it began (see
     /// `retire_later`).
-    retiring: Mutex<std::collections::HashSet<(String, Group)>>,
+    retiring: Mutex<HashMap<(String, Group), bool>>,
     /// Per shard this node leads, the term in which it took up the cube
     /// ownerships granted before it led (see `settle_owners`).
     settled: Mutex<HashMap<(String, u32), u64>>,
@@ -818,7 +819,7 @@ impl Cluster {
             tls: std::sync::OnceLock::new(),
             #[cfg(feature = "test-support")]
             retire_held: AtomicBool::new(false),
-            retiring: Mutex::new(std::collections::HashSet::new()),
+            retiring: Mutex::new(HashMap::new()),
             settled: Mutex::new(HashMap::new()),
             settling: Mutex::new(HashMap::new()),
             turned: Turned::default(),

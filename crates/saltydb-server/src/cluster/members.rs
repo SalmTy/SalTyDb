@@ -253,9 +253,13 @@ impl Cluster {
         }
         // (Asked first: no number is spent on a node that is not there, or
         // has one for good, however often it is tried.)
-        if let Some(number) = self.number_at(&node)?.used {
+        let told = self.number_at(&node)?;
+        if let Some(number) = told.used {
+            self.refuse_a_member(m, &told, address)?;
             // (Emptied now, it may take the only copy of a shard with it.)
-            if self.leaving().iter().any(|n| n.id == number && n.name == name) {
+            let of_this = told.held.cluster == m.cluster;
+            if let Some(gone) = self.leaving().iter().find(|n| n.id == number && (of_this || n.name == name)) {
+                let name = &gone.name;
                 return Err(Error::invalid(format!(
                     "node '{name}' is on its way out of the cluster, and may hold what no other node has: finish its removal first (RemoveNode), then empty all its data folders, start it and add it again"
                 )));
@@ -277,6 +281,19 @@ impl Cluster {
         self.change_groups(&joined).map(|_| true)
     }
 
+    /// Refuses the address of a node that is one of the cluster's: it runs,
+    /// with what it holds of the cluster, and its folders are nothing to
+    /// empty (as is asked where a node that is no member has a number).
+    fn refuse_a_member(&self, m: &ClusterMembership, told: &NumberTold, address: &str) -> Result<()> {
+        match m.node(told.held.number).filter(|_| told.held.cluster == m.cluster) {
+            Some(there) => Err(Error::invalid(format!(
+                "what runs at {address} is node '{}', a member of the cluster: give the address of the node to be added. Nothing is wrong with that one, and its data folders are to be left as they are",
+                there.name
+            ))),
+            None => Ok(()),
+        }
+    }
+
     /// Finishes the adding of a node that is one of the recorded membership's
     /// already, and records its address where it has another: `false` as
     /// `add_new` has it. Never gives it a number: what runs there without the
@@ -286,6 +303,9 @@ impl Cluster {
         let told = self.number_at(&at)?;
         let lacks = |db: &Arc<Database>| told.without.iter().any(|w| w.eq_ignore_ascii_case(db.name()));
         let known = Numbered { cluster: m.cluster, number: there.id };
+        if told.held != known {
+            self.refuse_a_member(m, &told, address)?;
+        }
         if told.held != known || self.databases()?.iter().any(lacks) {
             return Err(Error::invalid(format!(
                 "node '{}' is number {} of the cluster, and what runs at {address} does not hold it: remove the node (RemoveNode), empty all its data folders, start it and add it again (AddNode)",
@@ -1052,7 +1072,7 @@ impl Cluster {
     /// (`RemoveNode` right after `AddNode`), it refused the group's leader,
     /// which stepped down, and the group elected another. With much to do
     /// that took longer than the change waited for it.
-    fn retire_if_removed(&self, db: &str, group: Group) -> bool {
+    pub(super) fn retire_if_removed(&self, db: &str, group: Group) -> bool {
         let placed = self.members(group).contains(&self.me());
         if placed && !self.raft(db, group).is_some_and(|raft| self.calls_in_vain(&raft)) {
             return true;
@@ -1096,12 +1116,22 @@ impl Cluster {
         if !placed && self.members(group).contains(&self.me()) {
             return true;
         }
-        if placed {
-            tracing::error!(
+        match group.filter(|_| placed) {
+            // (A shard's alone: the shard was given to another node and back
+            // to this one, say, and the group has yet to be changed again.)
+            Some(_) => tracing::warn!(
                 group = %group_name(db, group),
                 node = %self.config.node_id,
-                "this node was removed from the group while it was down or cut off: it takes no more part in it. Stop the node, or empty its data folders and add it again (AddNode)"
-            );
+                "the other members of the group leave this node out of it, as its members are being changed: its member here is shut down until they take it in again"
+            ),
+            // (The catalog's group has every node of the cluster, no node
+            // is given back a number, and its members are changed last.)
+            None if placed => tracing::error!(
+                group = %group_name(db, group),
+                node = %self.config.node_id,
+                "this node was removed from the cluster while it was down or cut off: it takes no more part in it. Stop it. To add it again, send another node its removal once more first (RemoveNode, which finishes one that stopped halfway, and answers 404 where none did), then empty all its data folders, start it and add it (AddNode)"
+            ),
+            None => {}
         }
         self.groups.write().remove(&key);
         self.contact.lock().remove(&key);
@@ -1137,20 +1167,28 @@ impl Cluster {
     /// runtime, whose threads the shutdown needs.
     pub(super) fn retire_later(&self, db: &str, group: Group) {
         let Some(this) = self.this.upgrade() else { return };
-        // (One thread a group: it asks again until it is done.)
-        if !self.retiring.lock().insert((db.to_string(), group)) {
-            return;
-        }
+        // (One thread a group: it asks again until it is done, and once more
+        // where it was told to meanwhile. What it looked at last may be from
+        // before: a member asking whether it is left out of a group it is
+        // placed in still was through with it as the catalog placed the
+        // group elsewhere, and went on calling elections.)
+        match self.retiring.lock().entry((db.to_string(), group)) {
+            std::collections::hash_map::Entry::Occupied(mut running) => {
+                running.insert(true);
+                return;
+            }
+            std::collections::hash_map::Entry::Vacant(none) => none.insert(false),
+        };
         let db = db.to_string();
         let key = (db.clone(), group);
-        // Left out by joint members: given a few election timeouts first,
-        // in which the leader commits the final members (were it to fail
-        // before that, the next leader needs the old members' majority, this
-        // node's vote among them).
-        let joint = self.raft(&db, group).and_then(|r| self.left_out(&r)).unwrap_or(false);
+        let of = key.clone();
         let grace = Duration::from_millis(self.config.election_timeout_ms * 4);
-        let started = std::thread::Builder::new().name("saltydb-retire".into()).spawn(move || {
-            if joint {
+        let started = std::thread::Builder::new().name("saltydb-retire".into()).spawn(move || loop {
+            // Left out by joint members: given a few election timeouts first,
+            // in which the leader commits the final members (were it to fail
+            // before that, the next leader needs the old members' majority, this
+            // node's vote among them).
+            if this.raft(&db, group).and_then(|r| this.left_out(&r)).unwrap_or(false) {
                 this.leaves(&db, group, true);
                 std::thread::sleep(grace);
             }
@@ -1163,10 +1201,17 @@ impl Cluster {
             }
             // (Kept, as the group is placed here again.)
             this.leaves(&db, group, false);
-            this.retiring.lock().remove(&(db, group));
+            let mut retiring = this.retiring.lock();
+            match retiring.get_mut(&key) {
+                Some(again) if *again && !this.stop.load(Ordering::Acquire) => *again = false,
+                _ => {
+                    retiring.remove(&key);
+                    return;
+                }
+            }
         });
         if let Err(e) = started {
-            self.retiring.lock().remove(&key);
+            self.retiring.lock().remove(&of);
             tracing::warn!(error = %e, "a group this node left is not shut down: its thread could not be started");
         }
     }

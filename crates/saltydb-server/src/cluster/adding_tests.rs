@@ -530,6 +530,19 @@ fn a_removed_node_is_not_added_with_its_old_folder() {
         });
         assert!(e.contains(&format!("is number {first} of a cluster already")) && e.contains("empty all"), "{e}");
         assert_eq!(next(&running[0]), before, "a number spent on a folder that has one");
+        // The address of a node that is a member, given for a new one or for
+        // another member: which one runs there is said, and nothing about its
+        // folders. (It was said to be a node of a cluster already, all of
+        // whose data folders are to be emptied.)
+        for new in ["d", "c"] {
+            let through = cluster(&running[2]);
+            let e = again(|| match through.add_node(new, &address(&nodes, "b")) {
+                Err(e) if !is_transport(&e) => Ok(e.to_string()),
+                other => other.map(|()| panic!("{new} added at the address of b")),
+            });
+            assert!(e.contains("is node 'b', a member of the cluster") && !e.contains("empty"), "{e}");
+            assert_eq!(next(&running[0]), before);
+        }
         let d = emptied(&nodes, d, "d", &list);
         add(&nodes, &running[2], "d");
         assert!(number(&d) > first);

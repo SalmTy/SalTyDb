@@ -345,6 +345,103 @@ fn a_member_placed_here_again_that_reads_of_its_removal_is_not_shut_down() {
     drop(registry);
 }
 
+/// Node a's member of the catalog and of a shard it and b hold, with b
+/// answering what the members of a group are (asked for `Group`): a voter
+/// of each that calls no election and knows no leader.
+fn alone_with_b(
+    dir: &std::path::Path,
+    told: impl Fn(Group) -> Msg + Send + Sync + 'static,
+) -> (Arc<Registry>, Arc<Cluster>, u32) {
+    let (registry, cluster) = registry(dir, 1, &["a", "b"], WIRE_SECRET);
+    // (The groups are b's, which sends their first entries and is gone.)
+    cluster.places.lock().get_mut("P").unwrap().founds.clear();
+    let answering = node_b_answering(move |asked| match asked {
+        Msg::GroupMembers { group, .. } => told(*group),
+        _ => Msg::Ok,
+    });
+    let address = answering.peers.read().get(&2).unwrap().address.clone();
+    let mut m = with_b_at(&cluster, &address);
+    m.shards[0] = vec![1, 2];
+    cluster.apply_membership(&m);
+    for group in [None, Some(0)] {
+        let at = |index| LogId { leader_id: crate::raft::leader(1, 2), index };
+        let entries = [0, 1].map(|index| {
+            let both = openraft::Membership::new_with_defaults(vec![BTreeSet::from([1, 2])], [1, 2]);
+            crate::raft::Entry { log_id: at(index), payload: openraft::EntryPayload::Membership(both) }
+        });
+        let vote = Vote::new_committed(1, 2);
+        let req =
+            AppendEntriesRequest { vote, prev_log_id: None, entries: entries.to_vec(), leader_commit: Some(at(1)) };
+        let sent = handle(&cluster, Msg::Append { db: "P".into(), group, req }, 1);
+        assert!(matches!(sent, Ok(Msg::AppendOk(_))), "{sent:?}");
+        let raft = cluster.raft("P", group).unwrap();
+        // (An election of its own in vain, with which it knows no leader.)
+        wait_for(|| {
+            let m = raft.metrics();
+            let m = m.borrow_watched();
+            m.current_term > 1 && m.current_leader.is_none()
+        });
+        cluster.hold("P", group, true).unwrap();
+        assert!(cluster.left_out(&raft).is_none());
+    }
+    // (Nor have they heard from b a moment ago.)
+    std::thread::sleep(CONTACT_FRESH + Duration::from_millis(100));
+    (registry, cluster, 0)
+}
+
+/// A node left out of a shard's group whose catalog has it hold the shard is
+/// told that its member is shut down, and nothing about its folders: it may
+/// be one of the cluster's still, with the shard given to another node and
+/// back to it while it was cut off, and the group yet to be changed again.
+/// (It was told to empty its data folders, a good copy of every shard it
+/// held among them.) One left out of the catalog's group is out of the
+/// cluster, and is told so, and what comes before its folders are emptied.
+#[test]
+fn only_a_node_out_of_the_cluster_is_told_to_empty_its_folders() {
+    let dir = tempfile::tempdir().unwrap();
+    let (registry, cluster, shard) = alone_with_b(dir.path(), |_| members_at(5, &[2, 3]));
+    let (done, said) = logged(|| cluster.retire_if_removed("P", Some(shard)));
+    assert!(done && cluster.raft("P", Some(shard)).is_none(), "{said}");
+    assert!(said.contains("until they take it in again") && !said.to_lowercase().contains("empty"), "{said}");
+    let (done, said) = logged(|| cluster.retire_if_removed("P", None));
+    assert!(done && cluster.raft("P", None).is_none(), "{said}");
+    let (removal, empty) = (said.find("RemoveNode"), said.find("empty all its data folders"));
+    assert!(said.contains("removed from the cluster") && removal.is_some() && removal < empty, "{said}");
+    drop(registry);
+}
+
+/// A group placed elsewhere while its member here asks the others whether it
+/// is left out, which it does where no election brings a leader though the
+/// group is placed here, is retired for that too. (The request was passed
+/// over, as the group was being asked about, and what came of the asking was
+/// of before: the member went on, its elections raising its term, until its
+/// next four failed.)
+#[test]
+fn a_group_placed_elsewhere_while_it_is_asked_about_is_retired() {
+    static ASKED: AtomicBool = AtomicBool::new(false);
+    static MOVED: AtomicBool = AtomicBool::new(false);
+    let dir = tempfile::tempdir().unwrap();
+    let (registry, cluster, shard) = alone_with_b(dir.path(), |_| {
+        if MOVED.load(Ordering::SeqCst) {
+            return members_at(5, &[2, 3]);
+        }
+        ASKED.store(true, Ordering::SeqCst);
+        wait_for(|| MOVED.load(Ordering::SeqCst));
+        // (As it was before: this one is one of them.)
+        members_at(5, &[1, 2])
+    });
+    cluster.retire_later("P", Some(shard));
+    wait_for(|| ASKED.load(Ordering::SeqCst));
+    let mut m = cluster.membership();
+    m.shards[shard as usize] = vec![2];
+    cluster.apply_membership(&m);
+    MOVED.store(true, Ordering::SeqCst);
+    // (It calls no elections here, whose failing has it ask again.)
+    wait_for(|| cluster.raft("P", Some(shard)).is_none());
+    wait_for(|| cluster.retiring.lock().is_empty());
+    drop(registry);
+}
+
 /// Which changes of the nodes are kept from being made by nodes that run
 /// without a database: those that would leave a group with no majority that
 /// has it, or give one of them a group it never catches up with. None that

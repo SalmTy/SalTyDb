@@ -1233,7 +1233,7 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Logged {
 }
 
 /// Runs `what` and returns what it logged on this thread with its answer.
-fn logged<T>(what: impl FnOnce() -> T) -> (T, String) {
+pub(super) fn logged<T>(what: impl FnOnce() -> T) -> (T, String) {
     let written = Logged::default();
     let subscriber = tracing_subscriber::fmt().with_writer(written.clone()).with_ansi(false).finish();
     // (A second subscriber beside this one while it listens. With one

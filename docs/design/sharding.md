@@ -609,8 +609,13 @@ node left on another release stays out of the cluster until it runs the same one
   way once the catalog's members leave the node out (its process is meant to stop; left
   running, it called elections and its own term rose). A node removed while it was down or cut
   off is sent neither: after four terms without a leader a voter asks the group's other members
-  the same question, and shuts its member down (with an error in the event log) where members
-  that came after those it knows leave it out. A removed node still answering requests
+  the same question, and shuts its member down where members
+  that came after those it knows leave it out. Of the catalog's group, that is a removed node: its
+  event log says so, with an error, and what is to be done before its folders are emptied. Of a
+  shard's, it may be one of the cluster's still (the shard given to another node and back while it
+  was cut off, the group yet to be changed again): it warns that the member is down until its group
+  takes it in again, and says nothing of the folders, which hold good copies. A group the catalog
+  places elsewhere while it is asked about is asked about once more. A removed node still answering requests
   serves its catalog as it was when it left. A
   node that does not lead a group never takes itself for the leader from an old vote, nor a
   node the group's committed members leave out. Consensus groups a node is newly placed in
