@@ -760,6 +760,34 @@ fn a_numeric_attribute_given_by_a_rule_is_followed() {
     told_apart(&db, "DB('Mid', 'North', 'sum')", "DB('Mid', 'South', 'sum')");
 }
 
+/// A numeric attribute whose own rule divides by an empty cell has no value,
+/// which its element's cells rest on.
+#[test]
+fn a_numeric_attribute_whose_rule_gives_none_is_followed() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = wharf(dir.path());
+    let (name, kind) = ("Score".to_string(), saltydb_core::dimension::AttributeKind::Numeric);
+    db.execute(vec![Op::AddAttribute { dimension: "Berth".into(), name, kind }]).unwrap();
+    for b in ["b2", "b3", "b4"] {
+        write(&db, "Log", &[b, "qty"], 2.0);
+    }
+    for area in ["['Score']", "[]"] {
+        rules(&db, "}ElementAttributes_Berth", &format!("{area} = S: 10 / DB('Log', !Berth, 'qty');"));
+        for score in ["ATTRN('Berth', !Berth, 'Score')", "DB('}ElementAttributes_Berth', !Berth, 'Score')"] {
+            rules(&db, "Mid", &format!("['sum'] = N: IF({score} > 6, 1, 2);"));
+            assert_eq!(number(&db, "Mid", &["All", "sum"]), 7.0, "{score}");
+            told_apart(&db, "DB('Mid', 'b1', 'sum')", "DB('Mid', 'b2', 'sum')");
+            told_apart(&db, "DB('Mid', 'North', 'sum')", "DB('Mid', 'South', 'sum')");
+            told_apart(&db, "DB('Mid', 'All', 'sum')", "DB('Mid', 'b3', 'sum')");
+            // (Something to divide by, and none again.)
+            write(&db, "Log", &["b1", "qty"], 2.0);
+            assert_eq!(levels(&db), [READ, READ, READ], "{score}");
+            write(&db, "Log", &["b1", "qty"], 0.0);
+            assert_eq!(levels(&db), [NONE, NONE, READ], "{score}");
+        }
+    }
+}
+
 /// Arithmetic without a value because of what a rule gives a total, beneath
 /// which nothing is held: it was looked for where the leaves of that total
 /// hold something, and nowhere else.

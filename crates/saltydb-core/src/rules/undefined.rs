@@ -595,13 +595,28 @@ fn work_out(model: &Model, here: &[Here<'_>]) -> Doubts {
             (at.iter().all(|n| read[i][*n].0.certain), if clean { State::default() } else { known })
         })
     };
+    // (A statement for text gives the attributes of numbers theirs.)
+    let numbers: Vec<bool> = all
+        .iter()
+        .map(|&(own, s)| {
+            let Some(d) = here[own].dims.last().filter(|_| here[own].is_attributes()) else { return false };
+            let number = |e: ElementId| d.element_type(e) != ElementType::String;
+            match s.area.iter().find(|(p, _)| p + 1 == here[own].dims.len()) {
+                Some((_, ids)) => ids.iter().any(|e| number(*e)),
+                None => alive(d).any(number),
+            }
+        })
+        .collect();
     loop {
         let mut changed = false;
         for i in 0..all.len() {
             let text = all[i].1.qualifier == Qualifier::Str;
             let s = told(i, &states, false);
             // (Text does not show it.)
-            let s = if text { State { bad: false, cell: if s.cell > 0 { 2 } else { 0 } } } else { s };
+            let s = match text {
+                true => State { bad: s.bad && numbers[i], cell: if s.cell > 0 { 2 } else { 0 } },
+                false => s,
+            };
             let was = states[i];
             let now = State { bad: was.bad || s.bad, cell: was.cell.max(s.cell) };
             changed |= now.bad != was.bad || now.cell != was.cell;
