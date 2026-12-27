@@ -282,7 +282,7 @@ fn a_request_for_another_number_is_not_done() {
     for (to, why) in
         [(Numbered { number: 2, ..NODE_A }, "not number 2"), (Numbered { cluster: 2, ..NODE_A }, "another cluster")]
     {
-        let e = cluster.is_for_us(&Caller { node: "b".into(), to }, &Msg::Clock).unwrap_err().to_string();
+        let e = cluster.is_for_us(&Caller { node: "b".into(), to, number: 2 }, &Msg::Clock).unwrap_err().to_string();
         assert!(e.contains(why) && e.contains("nothing was done with the request"), "{e}");
     }
     *cluster.held.write() = NO_NUMBER;
@@ -312,8 +312,10 @@ fn a_proof_is_for_the_node_it_was_made_for() {
             write_hello(&mut s, &Hello::Greet { node: "b".into(), nonce: ours.clone() }).unwrap();
             s.read_exact(&mut [0u8; 8]).unwrap();
             let Ok(Ok(Hello::Prove { nonce: theirs, .. })) = read_hello(&mut s) else { panic!("no proof") };
-            let mac = proof(WIRE_SECRET, CLIENT_ROLE, "b", &theirs, &ours, Some(made)).as_ref().to_vec();
-            write_hello(&mut s, &Hello::Proof { mac, cluster: said.cluster, to: said.number }).unwrap();
+            let mut side = Vec::new();
+            ciborium::into_writer(&Side::default(), &mut side).unwrap();
+            let mac = proof(WIRE_SECRET, CLIENT_ROLE, "b", &theirs, &ours, Some(made), &side).as_ref().to_vec();
+            write_hello(&mut s, &Hello::Proof { mac, cluster: said.cluster, to: said.number, side }).unwrap();
             read_hello(&mut s).unwrap().unwrap().kind()
         });
         let (s, _) = listener.accept().unwrap();
@@ -365,7 +367,7 @@ fn a_vote_under_another_nodes_number_is_refused() {
     let mut m = cluster.membership();
     m.nodes.push(MemberNode { id: 3, name: "c".into(), address: "127.0.0.1:3".into() });
     cluster.apply_membership(&m);
-    let (db, group, from_b) = ("P".to_string(), Some(0), Caller { node: "b".into(), to: NODE_A });
+    let (db, group, from_b) = ("P".to_string(), Some(0), Caller { node: "b".into(), to: NODE_A, number: 2 });
     let messages = |id: NodeId| {
         let vote = openraft::Vote::new_committed(5, id);
         let req = VoteRequest::new(openraft::Vote::new(5, id), None);
@@ -405,7 +407,7 @@ fn a_group_is_not_started_for_a_number_the_node_no_longer_has() {
     let vote =
         || Msg::Vote { db: "P".into(), group: Some(mine), req: VoteRequest::new(openraft::Vote::new(9, 2), None) };
     // (Between the check of the message and the start.)
-    assert!(cluster.is_for_us(&Caller { node: "b".into(), to: NODE_A }, &vote()).is_ok());
+    assert!(cluster.is_for_us(&Caller { node: "b".into(), to: NODE_A, number: 2 }, &vote()).is_ok());
     let mut m = cluster.membership();
     m.nodes[0].id = 7;
     m.shards[mine as usize] = vec![7];

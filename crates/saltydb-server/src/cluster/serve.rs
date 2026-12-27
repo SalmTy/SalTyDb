@@ -10,6 +10,8 @@ pub fn start(registry: &Arc<Registry>, cluster: &Arc<Cluster>) -> Result<()> {
     // what counts.
     let recorded = members::newest(registry.databases().cloned().collect());
     cluster.refuse_old_data(registry)?;
+    // (Before this node listens: nobody declared lost is let in.)
+    cluster.learn_the_lost();
     cluster.keep_known();
     for db in registry.databases().filter(|db| cluster.has_lost(db.name())) {
         tracing::error!("{}", cluster.lost(db.name()));
@@ -40,7 +42,10 @@ pub fn start(registry: &Arc<Registry>, cluster: &Arc<Cluster>) -> Result<()> {
     let clocks = std::thread::Builder::new().name("saltydb-clocks".into()).spawn(move || loop {
         std::thread::sleep(CLOCK_EVERY);
         match watched.upgrade() {
-            Some(c) if !c.stop.load(Ordering::Acquire) => c.measure_clocks(),
+            Some(c) if !c.stop.load(Ordering::Acquire) => {
+                c.measure_clocks();
+                c.meet_the_lost();
+            }
             _ => return,
         }
     });
@@ -100,10 +105,23 @@ pub fn start(registry: &Arc<Registry>, cluster: &Arc<Cluster>) -> Result<()> {
         })
         .map_err(io_err)?;
 
+    if let Some(why) = cluster.out_text() {
+        tracing::error!("{why}.");
+    }
+    cluster.meet_the_others();
+    if cluster.is_out() {
+        return Ok(());
+    }
     if let Some(m) = recorded {
         cluster.apply_membership(&m);
     }
-    registry.databases().filter(|db| cluster.has_place(db.name())).try_for_each(|db| cluster.start_groups(db))?;
+    let started =
+        registry.databases().filter(|db| cluster.has_place(db.name())).try_for_each(|db| cluster.start_groups(db));
+    // (Found out meanwhile: it stands still.)
+    if cluster.is_out() {
+        return Ok(());
+    }
+    started?;
     cluster.found_or_wait(registry)?;
     // (Said here: who asks for the database is not told.)
     for db in registry.databases() {
@@ -144,6 +162,9 @@ pub(super) fn start_group(
     // other: the group stopped on the node, and the shard's change of
     // members waited out its time).
     let _starting = cluster.starting.lock();
+    if cluster.is_out() {
+        return Err(io_err("this node was declared lost for good, and takes part in nothing"));
+    }
     let held = cluster.me();
     if let Some(to) = addressed.filter(|to| *to != held) {
         return Err(unsent(io_err(format!("this node is number {held} of its cluster, not number {to}"))));
@@ -218,6 +239,7 @@ pub(super) fn start_group(
     }
     #[cfg(test)]
     let dir = crate::raft::group_dir(db, group);
+    let ran = cluster.places.lock().get(db.name()).is_some_and(|p| p.started.contains(&group));
     let (log, first) = cluster.open_log(db, group)?;
     cluster.keep_known();
     if log.is_empty() && db.applied_lsn(group) > 0 {
@@ -261,7 +283,8 @@ pub(super) fn start_group(
         cluster.handle.spawn(watch_log_size(raft.clone(), log, after));
     }
     let timeout = Duration::from_millis(cfg.election_timeout_ms);
-    let campaign = Arc::new(elections::Campaign::default());
+    let campaign =
+        Arc::new(elections::Campaign { level: lost::Level::of(ran, db, &log_of_group), ..Default::default() });
     cluster.campaigns.lock().insert((db.name().to_string(), group), campaign.clone());
     let of = (db.name().to_string(), group);
     cluster.handle.spawn(elections::space_elections(
@@ -275,6 +298,7 @@ pub(super) fn start_group(
     // A group that stops on this node (a storage error) takes part in nothing
     // more until the server restarts: said, not left silent (robustness D1).
     let watched = raft.clone();
+    let level = campaign.level.clone();
     let name = group_name(db.name(), group);
     let stopping = Arc::downgrade(cluster);
     let database = db.name().to_string();
@@ -301,6 +325,10 @@ pub(super) fn start_group(
                         format!("{name}: {:?} in term {}, leader {:?}", m.state, m.current_term, m.current_leader)
                     });
                     was = now;
+                }
+                let own = m.last_applied.is_some_and(|at| at.leader_id.term == m.current_term);
+                if own && m.state == openraft::ServerState::Leader {
+                    level.set_level();
                 }
             }
             let state = metrics.borrow_watched().running_state.clone();
@@ -643,9 +671,12 @@ pub(super) fn serve(
         let read =
             fill(&mut s, &mut len[1..], &mut timed_out).and_then(|()| read_body(&mut s, len, MAX_FRAME, timed_out));
         let Ok(msg) = read else { return };
-        if cluster.stop.load(Ordering::Acquire) {
+        // (One declared lost since it connected is told so as it connects
+        // again.)
+        if cluster.stop.load(Ordering::Acquire) || cluster.is_lost(caller.number) {
             return;
         }
+        cluster.heard_from(caller.number, true);
         // (Looked at with every request, not only as the connection is
         // opened: the connection stays as this node becomes another.)
         let reply = cluster.is_for_us(&caller, &msg).and_then(|()| match msg {
@@ -813,8 +844,14 @@ pub(super) fn answer(cluster: &Cluster, msg: Msg, to: NodeId) -> Result<Msg> {
             // the position committed never lowered by a late one.
             let (came, commit) = (Instant::now(), req.leader_commit);
             let led = commit.filter(|at| group.is_none() && at.leader_id.term == req.vote.leader_id.term);
+            let own = commit.filter(|at| at.leader_id.term == req.vote.leader_id.term);
             let r = cluster.run(async move { raft.append_entries(req).await })?.map_err(io_err)?;
             let taken = !matches!(r, Err(AppendError::HigherVote(_)));
+            if let (Some(own), Ok(Some(upto))) = (own, &r) {
+                if upto.index >= own.index {
+                    cluster.is_level(&db, group);
+                }
+            }
             if let Some(at) = led.filter(|_| taken) {
                 cluster.catalog_led(&db, at.index);
             }
@@ -1026,6 +1063,13 @@ pub(super) fn answer(cluster: &Cluster, msg: Msg, to: NodeId) -> Result<Msg> {
                 (result, _) => result?,
             };
             Msg::Cellset(Box::new(WireCellset { positions: db.positions_read(&read), ..result.into() }))
+        }
+        Msg::LookFor { number, name, addresses, for_ms } => {
+            Msg::Looked(cluster.look_for(number, &name, &addresses, Duration::from_millis(for_ms)))
+        }
+        Msg::CopiesLeft => Msg::CopiesAre(Box::new(cluster.copies_here())),
+        Msg::GoOn { db, group, lost, may_lack, by } => {
+            Msg::WentOn(cluster.go_on_alone(&db, group, &lost, may_lack, &by)?)
         }
         other => return Err(io_err(format!("unexpected request {}", other.kind()))),
     })

@@ -144,6 +144,9 @@ pub(super) struct Campaign {
     /// Nor is it here: the catalog has placed the group elsewhere, and a
     /// leader was heard a moment ago (see `Cluster::retire_if_removed`).
     pub(super) leaves: AtomicBool,
+    /// Whether the member is known to have all it once acknowledged (see
+    /// `lost`).
+    pub(super) level: Arc<lost::Level>,
 }
 
 impl Campaign {

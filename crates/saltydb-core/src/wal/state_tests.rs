@@ -334,6 +334,7 @@ pub(crate) fn samples() -> Vec<Op> {
         next: 2,
         nodes: vec![crate::config::MemberNode { id: 1, name: s("n1"), address: s("10.0.0.1:9000") }],
         shards: vec![vec![1]],
+        lost: Vec::new(),
     };
     let write = Op::WriteCells { cube: s("C"), cells: cells.clone() };
     vec![

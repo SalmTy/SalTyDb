@@ -432,6 +432,7 @@ fn headers_of_random_contents_read_back_as_written() {
                 next: 2,
                 nodes: vec![crate::config::MemberNode { id: 1, name: g.text(5), address: "a:1".into() }],
                 shards: vec![vec![1]],
+                lost: Vec::new(),
             });
         }
         for c in &mut h.cubes {

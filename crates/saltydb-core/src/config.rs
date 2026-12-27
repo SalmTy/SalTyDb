@@ -341,6 +341,25 @@ pub struct MemberNode {
     pub address: String,
 }
 
+/// A node that was declared lost for good: its number is barred. What it
+/// holds may never be counted, led by or read again, whenever it turns up.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LostNode {
+    pub id: u64,
+    pub name: String,
+    pub address: String,
+    pub declared_ms: u64,
+    /// Who declared it.
+    pub by: String,
+    /// Drawn at random: two declarations of one number, each on a side of a
+    /// cluster that came apart, are not the same.
+    pub mark: u64,
+}
+
+/// Most nodes a cluster can declare lost: two nodes tell each other which, as
+/// they connect.
+const MOST_LOST: usize = 1000;
+
 /// The nodes of a cluster and where each shard's replicas are: catalog
 /// state (`Op::SetClusterMembership`), so a node that joins or leaves is
 /// known everywhere; the configuration file only seeds it.
@@ -358,6 +377,10 @@ pub struct ClusterMembership {
     /// Per shard, the ids of the nodes holding it (the first leads it at
     /// first).
     pub shards: Vec<Vec<u64>>,
+    /// The nodes declared lost for good, in the order they were: every later
+    /// membership has the list as it was, and what was added to it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lost: Vec<LostNode>,
 }
 
 /// A membership as it is read. One stored before the cluster's nodes were
@@ -369,6 +392,8 @@ struct StoredMembership {
     next: Option<u64>,
     nodes: Vec<MemberNode>,
     shards: Vec<Vec<u64>>,
+    #[serde(default)]
+    lost: Vec<LostNode>,
 }
 
 impl TryFrom<StoredMembership> for ClusterMembership {
@@ -376,7 +401,9 @@ impl TryFrom<StoredMembership> for ClusterMembership {
 
     fn try_from(m: StoredMembership) -> std::result::Result<ClusterMembership, &'static str> {
         match (m.cluster, m.next) {
-            (Some(cluster), Some(next)) => Ok(ClusterMembership { cluster, next, nodes: m.nodes, shards: m.shards }),
+            (Some(cluster), Some(next)) => {
+                Ok(ClusterMembership { cluster, next, nodes: m.nodes, shards: m.shards, lost: m.lost })
+            }
             _ => Err("the cluster's nodes were stored by a release that did not number them: make the data folders of the cluster's nodes again with this version"),
         }
     }
@@ -398,13 +425,26 @@ impl ClusterMembership {
     /// later one put back the node the other had removed, or gave its node
     /// the number the other had just given out, and two nodes voted as one.
     /// The very same one is refused too: two nodes that each made it would
-    /// both take themselves for the one that had.)
+    /// both take themselves for the one that had.) Nor does it take one that
+    /// forgets a node declared lost, or has it among the nodes again.
     pub fn may_follow(&self, now: Option<&ClusterMembership>) -> Result<()> {
         if let Some(now) = now {
             let passed_on = self.nodes.iter().any(|n| now.node(n.id).is_some_and(|was| was.name != n.name));
             if self.next <= now.next || self.cluster != now.cluster || passed_on {
                 return Err(Error::invalid("the cluster's nodes were changed meanwhile: send the request again"));
             }
+            if !self.lost.starts_with(&now.lost) {
+                return Err(Error::invalid("the cluster's nodes are not changed: a node declared lost is forgotten"));
+            }
+        }
+        if let Some(l) = self.lost.iter().find(|l| self.node(l.id).is_some()) {
+            return Err(Error::invalid(format!(
+                "the cluster's nodes are not changed: number {} was declared lost for good",
+                l.id
+            )));
+        }
+        if self.lost.len() > MOST_LOST {
+            return Err(Error::invalid(format!("the cluster has declared {MOST_LOST} nodes lost, and no more can be")));
         }
         let ids: BTreeSet<u64> = self.nodes.iter().map(|n| n.id).collect();
         let names: BTreeSet<&str> = self.nodes.iter().map(|n| n.name.as_str()).collect();

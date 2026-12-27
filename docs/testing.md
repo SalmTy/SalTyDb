@@ -112,6 +112,12 @@ These expectations are a contract: if one changes, client compatibility has chan
 HTTP servers): routed writes, MDX pushdown, remote cell reads, transaction limits, catch-up
 of a restarted node, and leader failover (the leader of the catalog and a shard is stopped;
 writes and reads continue on the other nodes and the old leader rejoins).
+A node declared lost for good is tested in the server's unit tests (`cluster/lost_tests.rs`,
+`lost_refused_tests.rs`, `lost_back_tests.rs`, `alone_tests.rs`, `copies_tests.rs`): two and three nodes with
+two copies, the request stopped before each of its steps with the lost node back in between, every
+refusal with the logs compared before and after, the old folder started again, and two nodes each told
+to go on without the other.
+
 The `on_a_cluster` tests replay the whole blackbox suite through the node
 of a two-node cluster that did not found it; expected outputs are the same as on a single node.
 

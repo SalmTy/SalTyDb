@@ -428,6 +428,9 @@ write goes to another node, and is not one of which it is not known whether it w
 consensus message that carries a vote with a number known here as another node's is refused in the
 same way; a number not known here passes, as a node added while this one was away may lead and is
 to bring it up to date.
+The node connecting says its own number too, and each side tells which nodes it knows to be declared
+lost (see [One copy left](#one-copy-left)): a request of a barred number is never done, by whatever
+name it comes.
 Before a node has a number, a connection to it is for number 0, and carries nothing but the
 question for its number (`Number`) and the giving of one (`TakeNumber`); it is not kept.
 
@@ -597,7 +600,8 @@ node left on another release stays out of the cluster until it runs the same one
   of its own members neither, so `RemoveNode` and `AddNode` do not mend it, though the other copy has
   every entry that was committed; and every later request to change the nodes makes its change in the
   other groups and ends in `503` for that shard. In a cluster of two nodes that is so of the catalog
-  too, and no node can be removed. There is no way to go on with the one copy that is left.
+  too, and no node can be removed. An administrator can have it go on with the copy that is left: see
+  [One copy left](#one-copy-left).
   A node that lost the folder of one of its databases (the
   folders of the others say that it had it), or that does not have one another node has, refuses a
   change of the nodes (`503`): that database would go on with the nodes of before.
@@ -673,6 +677,80 @@ node left on another release stays out of the cluster until it runs the same one
   lose unsynced log entries on a crash (`SyncMode: Never`): the leader sends them again (openraft's
   `allow_log_reversion`; without it a leader stops on finding a follower behind what it
   acknowledged).
+
+### One copy left
+
+`saltydb.DeclareNodeLost` (`cluster/lost.rs`, `copies.rs`, `alone.rs`, `lineage.rs`): an administrator
+states that node L is gone for good, and every group that lost its majority with it goes on with the
+one copy left, on node S.
+
+**Which copy can go on.** S may go on alone if every set of voters in the last members its log has,
+committed or not, has S in it and at most two voters. While such members are in force nothing is
+committed that is not on S's disk. To leave them the group first logs the old voters and the new
+ones, both, which the old ones commit too, so S; the new ones alone are logged only after that. So S has
+that entry before anything can be committed without it, and its last members then have a set without
+S, or one of three, and do not pass. That is why every change of voters takes that step (see above).
+Two copies of one group can never both pass; it is checked all the same, as is that no copy that is
+told is further. A learner does not pass, nor a copy that was being sent a snapshot, one whose group
+stopped or whose database is damaged, or a node the catalog's log has removed. Copies that do not run
+(the shard was placed elsewhere) are read from their files.
+
+Two cases in which S may lack what it acknowledged: `SyncMode: Never` and a start since, and an end
+of its log that was damaged and cut away. Both are over once a leader that has committed an entry of
+its own finds S's log as far as that, or S has led and applied one. Else the request is refused, unless
+its confirmation says that changes may be missing.
+
+**How it goes on.** The consensus library changes members through a leader only, and S cannot be
+elected. But a member takes what a leader sends it. S sends its own member, through the library's
+`append_entries`:
+
+1. An append without entries, with the vote of a leader in the next term. S follows it from then on,
+   and a leader L could send it nothing more: S's log has an end that stays.
+2. That end, and the members, are looked at once more; for a catalog L is looked for once more, and its
+   number barred in S's folder.
+3. One entry after that end: the members are S. No learners.
+4. S calls an election, is its own majority, and with its first entry commits all before it.
+
+No file is written but by the library, and no group is stopped. The leader's number in 1 and 3 is
+2^32 and S's own: a number no node has (they end at 65,535). S's own would make S a leader at once, L may
+have asked for votes in that very term, and two nodes that each did this would write different
+entries under one id. The entry's term is above any L can have logged in: every leader of the group
+needed S's vote. So S refuses L its vote by the logs alone, whatever becomes of the bar. An append that
+is refused for a later vote begins again from 1. A crash leaves the entry whole or not at all.
+
+**The bar.** `ClusterMembership.lost` lists the nodes declared lost, each with who, when and a random
+mark, and only grows: the catalog refuses a membership that forgets one or has its number among the
+nodes. Before a catalog without a majority can record it, the bar is in `raft/node` of S's folders. A
+node knows it before it listens. Each side of a connection tells its number and its list inside the
+proof of the secret, and judges by itself:
+
+| The two lists | Then |
+| --- | --- |
+| one begins with the other (or they are the same), and neither number is in them | they go on: one is only behind |
+| one begins with the other, and one side's number is in it | that node is out: the other refuses it, and it takes itself out |
+| neither begins with the other | the cluster came apart: both refuse, for good, and nobody is out |
+
+A node that finds itself out writes that into `raft/node` of all its databases, shuts its groups down
+and answers `503` for every database; started again it starts no group. A node that starts asks the
+others once before it serves anybody. Every node looks once a minute at the addresses of the lost: one
+that is back is told, and two sides find out about each other, though neither counts the other.
+
+**The request**, on the node asked. It passes over every step that is done, so it is repeated after a
+crash, through any node.
+
+| Step | A crash right after leaves |
+| --- | --- |
+| The other nodes answer, have every database, and look for L for 10 s; every node tells its copies; the groups are planned, or the request refused. A preview ends here | nothing |
+| **The decision**, after one more look. A catalog without a majority (a cluster of two): the bar in S's folder. Else: the record in the first catalog, which a majority takes | L barred |
+| Catalogs without a majority go on alone, one after the other | some do; L barred |
+| The cluster without L, L among the lost, each shard that goes on alone placed on its S: recorded in every catalog | the newest record counts, and the others are brought level |
+| Those shards go on, each on its S, which does it only once its own catalog says that L is lost | the rest stands still as before |
+| Every group gets its members, as after any change of the nodes | finished |
+
+Of three nodes or more a majority of the catalog records the loss, so two sides cannot both do it. In
+a cluster of two they can, if each node is told so while they do not reach each other: it cannot be
+prevented, only shown (the table above), and one side's changes are lost. `AddNode` is refused while a
+group counts a lost number; `RemoveNode` is not, as it may be what is needed to finish.
 
 ## Staging
 

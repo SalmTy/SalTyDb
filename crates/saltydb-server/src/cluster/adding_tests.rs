@@ -1157,7 +1157,9 @@ fn a_shard_that_lost_its_majority_keeps_no_other_group_from_being_changed() {
     });
     assert!(!e.contains("shard 1 (") && !e.contains("catalog ("), "{e}");
     assert_eq!(number(&a), 5);
-    assert_eq!((voters("P"), voters("Q")), (vec![2, 3, 5], vec![2, 3, 5]));
+    // (Committed by the others, it may have yet to reach node b.)
+    let changed = || ["P", "Q"].iter().all(|db| voters(db) == [2, 3, 5]);
+    wait_long("the catalogs without the lost number", changed, || said(&[&a, &b, &c]));
     let m = cluster(&b).membership();
     assert!(m.shards[1].contains(&5), "{m:?}");
     let shard_1 = |db: &str| {

@@ -347,7 +347,8 @@ the cells read from it are not what was stored: it is logged as an error, and fr
 database takes no change, merges nothing, writes no checkpoint (which would carry the damaged
 cells into new files with checksums that match) and answers every request with an error naming
 the file. Restore the data folder from a backup, or on a cluster remove the node
-(`RemoveNode`), empty its data folders, start it and add it again (`AddNode`). Runs built after startup live on the heap until the next restart. A mapped
+(`RemoveNode`), empty its data folders, start it and add it again (`AddNode`; where a group has two
+copies and the other node is gone too, see [configuration](configuration.md#a-node-is-gone-for-good)). Runs built after startup live on the heap until the next restart. A mapped
 file cannot be deleted on Windows while a reader still holds its run; the next checkpoint
 removes it.
 
@@ -381,7 +382,10 @@ When whole records follow a bad frame, the segment is damaged in its middle: cut
 would drop records that were acknowledged, so the open stops and the file is left as it is (the
 same holds for a consensus group's log). A tail that is cut because its bytes are wrong, not
 because it is short, is kept beside the segment as `<segment>.damaged`; these files are not
-read again and can be removed once looked at.
+read again and can be removed once looked at. (Of a consensus group's log the end is cut and not
+kept; the file `cut` in the group's folder says so until a leader has found the copy to be level with
+the group again: until then the group does not go on with this copy alone without a confirmation that
+says what may be missing, see [configuration](configuration.md#a-node-is-gone-for-good).)
 
 In a consensus group's log a frame of zeros (a length and a checksum of zero, as a file grown and
 not yet written leaves it) is no entry: zeros at the end are cut away as a write cut short is,
@@ -412,7 +416,8 @@ whose checksum still matches, or a file written by something else.
 An entry is checked against its checksum again whenever it, or its id alone, is read from the
 file. Every such refusal names the file (and, in a log, the offset) and what to do: remove
 the node from the cluster (`RemoveNode`), empty its data folders, start it and add it again
-(`AddNode`). The log takes no entry whose index is
+(`AddNode`); where that is refused because a group has lost one of its two copies, declare the node
+lost (`DeclareNodeLost`: [configuration](configuration.md#a-node-is-gone-for-good)). The log takes no entry whose index is
 not after its last entry's, and none of an earlier term than its last entry's: such an append is
 refused and nothing of it is written.
 
@@ -424,7 +429,17 @@ server started on the folder does not open it. A database that is shut down take
 older vote and a shorter log than the node has already acknowledged to the others, and nothing
 reports it. To bring a node back, remove it from the cluster (`RemoveNode`), empty its data
 folders, start it and add it again (`AddNode`): it gets a number no node had, and is sent a
-snapshot. Started on emptied folders alone it takes part in nothing.
+snapshot. Started on emptied folders alone it takes part in nothing. Where a group of two copies
+lost one of them, the other goes on once the node is declared lost
+([configuration](configuration.md#a-node-is-gone-for-good)). The entries at the end of that copy which
+were not known to be committed are kept and made: the node cannot tell them from committed ones, and
+dropping them could drop a change that was acknowledged. So a change answered `503` may be made after
+all.
+
+`<database folder>/raft/node` keeps, beside the node's number, the nodes it ever knew by their
+numbers, those this node declared lost before a catalog could record it, and whether the node was
+declared lost itself. A node that was starts no consensus group and serves nothing, whatever else is
+in its folder.
 
 **A whole cluster is restored** from copies of all its nodes' data folders, all made while every
 node was stopped. Put each node's copy in the place of its folder; no node goes on with the folder

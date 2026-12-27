@@ -300,6 +300,53 @@ A native view's axis subsets can be had by reference:
 `$expand=tm1.NativeView/Columns/Subset/$ref` gives each subset's `@odata.id` alone. An
 unnamed subset shows `Alias` (empty) when it is selected.
 
+### Declaring a node lost
+
+What it is for, and how to make sure that a node is gone, is in
+[configuration](configuration.md#a-node-is-gone-for-good). `POST /api/v1/saltydb.DeclareNodeLost`,
+through any node that is left and whichever database the address names, takes one of
+
+```json
+{ "Id": "b", "Preview": true }
+{ "Id": "b", "Number": 2, "Confirm": "b is lost for good" }
+{ "Id": "b", "Number": 2, "Confirm": "b is lost for good and the last changes may be missing" }
+```
+
+and no other property. `Preview` does all the checks and changes nothing; its `Send` is the request
+to send. `Number` is the node's number: a node added later under the same name has another one, so the
+request found in a shell's history months later does nothing to it. The longer sentence is taken only
+where the preview asks for it. The request takes ten seconds at least. An answer:
+
+```json
+{
+  "@odata.context": "$metadata#saltydb.NodeLost",
+  "Done": false,
+  "Node": { "Id": "b", "Number": 2, "LastHeardSeconds": 5400 },
+  "LookedForSeconds": 10,
+  "NewestChange": "2026-12-27T09:58:12.000Z",
+  "Groups": [
+    { "Database": "Plan", "Group": "catalog", "Then": "GoesOnWithTheOthers", "Copy": null },
+    { "Database": "Plan", "Group": "shard 1", "Then": "GoesOnAlone", "Copy": "a", "LastEntry": 4711, "NotKnownCommitted": 2 }
+  ],
+  "Warnings": ["..."],
+  "Send": { "Id": "b", "Number": 2, "Confirm": "b is lost for good" }
+}
+```
+
+`Groups` are those that count the node, in every database: `GoesOnAlone` with the copy on node
+`Copy`, `NotKnownCommitted` of whose entries at its end were not known to be committed (they are
+made), or `GoesOnWithTheOthers`. `LastHeardSeconds` is `null` where no node heard of it since it was
+started. `NewestChange` is one date for all groups.
+
+| Status | When |
+| --- | --- |
+| `200` | The preview, or it is done (`Done`): every group has a leader and none counts the node. A second copy that is still being made is a warning: send the same request again to finish it. Sent again when all is done, it answers `200` with no groups |
+| `400` | `Nothing was changed.` The request is not whole, has another property, both `Preview` and `Confirm`, or not the sentence asked for; or it names the node that was asked. Also (code 63) where the user is no full administrator, as for `RemoveNode` |
+| `401` | `Security.ReauthMinutes`: the credentials are to be sent again |
+| `404` | No node of that name or number |
+| `409` | `Nothing was changed.` The node answers, or something at its address does, or it was heard; every group has a majority without it (`RemoveNode` is the way); another node does not answer, or lacks a database; a group cannot go on: its only copy was there, it had three copies and most are gone, its copies were being changed, the copy left was not complete, is damaged or has stopped, or may lack the last changes (the answer has the longer sentence); another change of the nodes is running through the node asked. The answer says what can be done instead |
+| `503` | `Nothing was changed.`: this node cannot change the nodes for now, with the reason. Or: the number is barred for good, and the groups named are not done: send the same request again, through any node |
+
 ## Cell actions
 
 A cell address is either TM1's `Tuple@odata.bind` (one element path per dimension, any
@@ -316,9 +363,10 @@ default hierarchy by its name, a consolidation of another hierarchy as `Hierarch
 | --- | --- |
 | `POST Cubes('c')/tm1.Update` | `{"Cells":[<address>...], "Value": v}`. Like TM1, every address is validated but only the **first** cell is written. A list of such objects writes each one's value to its first cell: all of them, or none when one cannot be written. |
 | `POST Cubes('c')/tm1.UpdateCells` | `{"Updates":[{"Tuple@odata.bind":[...], "Value": v}, ...]}` writes individual values in one transaction. Other properties are rejected. The body is read update by update as it comes (no tree of the whole body); a body that is not JSON is refused as such wherever it goes wrong, and otherwise the first update refused is the answer. |
-| `POST saltydb.AddNode` | `{"Id": "d", "Address": "host:port"}` adds a running node, started with empty data folders, to the cluster (administrators, `ADMIN`, only; not data administrators; an address other machines reach is refused (`400`) unless the cluster has `Cluster.Tls` or `Cluster.AllowUnencrypted`); `POST saltydb.RemoveNode {"Id": "d"}` removes one. Both answer `204` once every consensus group has its new members. A request that was answered `503` may be half made: the same request again, to any node of the cluster, finishes it (`204`; `RemoveNode` answers `404` once nothing is left to do). Where the shards or the catalog of a database could not be changed, the answer (`503`) names them, with the reason, and every other one has its new members; a shard that lost one of two copies for good is not changed any more (see [configuration](configuration.md#cluster)). `AddNode` answers `400` where the node's data folders are those of a node that was removed: empty them first; and where the cluster has a node of that name that is not the one running there; and where the address is another member's, which it names (that one's folders are to be left as they are); and where the new node's own `Nodes` list does not name the node the request was sent to: send it to one that is named there. A node that lost its data folders, or one database's, is removed and added again: until it is, a change of the other nodes that would leave a database without a majority of nodes that have it is answered `503`, with the node and the database named, and nothing is changed; so is one that would leave most of a group's members with nodes that do not answer (the node that does not answer is itself removed). A node of a cluster that has no number yet, or has yet to get the model (the cluster's first start, a node being added), answers every request for the database with `503`, without a sign-in (the reason is in its event log): a health probe through the REST API sees it. See [sharding](design/sharding.md). |
+| `POST saltydb.AddNode` | `{"Id": "d", "Address": "host:port"}` adds a running node, started with empty data folders, to the cluster (administrators, `ADMIN`, only; not data administrators; an address other machines reach is refused (`400`) unless the cluster has `Cluster.Tls` or `Cluster.AllowUnencrypted`); `POST saltydb.RemoveNode {"Id": "d"}` removes one. Both answer `204` once every consensus group has its new members. A request that was answered `503` may be half made: the same request again, to any node of the cluster, finishes it (`204`; `RemoveNode` answers `404` once nothing is left to do). Where the shards or the catalog of a database could not be changed, the answer (`503`) names them, with the reason, and every other one has its new members; a shard that lost one of two copies for good is not changed any more until the node is declared lost (`DeclareNodeLost`). `AddNode` answers `400` where the node's data folders are those of a node that was removed: empty them first; and where the cluster has a node of that name that is not the one running there; and where the address is another member's, which it names (that one's folders are to be left as they are); and where the new node's own `Nodes` list does not name the node the request was sent to: send it to one that is named there; and where what runs there was declared lost. While a group counts a node that was declared lost it answers `503`: finish that first. A node that lost its data folders, or one database's, is removed and added again: until it is, a change of the other nodes that would leave a database without a majority of nodes that have it is answered `503`, with the node and the database named, and nothing is changed; so is one that would leave most of a group's members with nodes that do not answer (the node that does not answer is itself removed). A node of a cluster that has no number yet, or has yet to get the model (the cluster's first start, a node being added), answers every request for the database with `503`, without a sign-in (the reason is in its event log): a health probe through the REST API sees it. See [sharding](design/sharding.md). |
+| `POST saltydb.DeclareNodeLost` | A node is gone for good, and groups that had one of their two copies there go on with the other (full administrators, `ADMIN`, only; see [Declaring a node lost](#declaring-a-node-lost)). |
 | `POST saltydb.AccessReview` | `{}`: who may do what, for a periodic review of access (administrators and security administrators): `Users`, each with `Name`, `Enabled`, `Groups`, `Roles` (the administrator groups it is in), `ApplicationTokens` (how many), `LastActive` (its last use: a sign-in, noted at most once a day, its password set, or being made or enabled again) and `PasswordSet` (`null` without a password), as UTC times, and the right its groups give on each of `Cubes`, `Dimensions`, `Processes` and `Chores` (`READ` to `ADMIN`; objects without a right and control objects are left out); `ElementSecurity` and `CellSecurity`: the dimensions and cubes whose rights are set finer, per element or cell, in their security cubes |
-| `POST saltydb.ClusterStatus` | `{}`: the cluster as the node asked knows it (administrators and operations administrators): `Node` (the node asked), `Nodes` (`Id`, `Address`, `ClockOffsetMs`: how far that node's clock was from the node asked's when last compared, every minute; positive when ahead), and `Groups`, one for the catalog and one per shard, each with its `Members`, its `Leader`, `LedHere` (whether the node asked leads it), and how far the node asked has got in it: `Term`, `LastLogIndex` and `AppliedIndex`. `400` on a server that is not part of a cluster. |
+| `POST saltydb.ClusterStatus` | `{}`: the cluster as the node asked knows it (administrators and operations administrators): `Node` (the node asked), `Nodes` (`Id`, `Address`, `ClockOffsetMs`: how far that node's clock was from the node asked's when last compared, every minute; positive when ahead), and `Groups`, one for the catalog and one per shard, each with its `Members` (where the catalog places it), its `Voters` (the nodes it counts, as the node asked last knew: another thing while its members could not be changed; `null` where that node has no copy), its `Leader`, `LedHere` (whether the node asked leads it), and how far the node asked has got in it: `Term`, `LastLogIndex` and `AppliedIndex`; `Lost`: the nodes declared lost (`Id`, `Number`, `Since`, `By`); `Apart`: nodes met of the other side of a cluster of two whose nodes were each declared lost on the other (`Id`, `Number`, `Met`, `WentOnWithout`), empty in a cluster that is well. `400` on a server that is not part of a cluster. |
 | `POST saltydb.Backup` | `{}`: writes a backup of the database into `Storage.BackupDirectory`, checks it and answers with `Path`, `Position`, `Files`, `Bytes` and `ElapsedMs` (full administrators only; `400` without a backup folder, on a cluster, or while another backup of the database is being written). See [storage-and-recovery](storage-and-recovery.md#backups). |
 | `POST saltydb.ForgetUser` | `{"Name": "..."}`: replaces a deleted user's name by a stand-in made for the occasion in the audit log (whose chain is made again), the event log's files but the newest, and as the author of annotations; answers with `StandIn`, `AuditLogEntries` (changed), `ChainFrom` (the first entry changed), `EventLogLines`, `EventLogLeft` (the file being written, not reached) and `Annotations`. Full administrators only; `400` while the user exists and on a cluster. See [security](security.md#forgetting-a-deleted-user). |
 | `POST saltydb.PurgeDeleted` | `{}`: removes deleted and overwritten cell values from the data folder's files at once (merges every cube's runs, writes a checkpoint, removes the files that held them); answers with `Position`, `Cubes` (merged), `Removed`, `Left` (files that could not be removed yet) and `ElapsedMs`. Full administrators only; `400` on a cluster. See [storage-and-recovery](storage-and-recovery.md#removing-deleted-data-from-disk). |

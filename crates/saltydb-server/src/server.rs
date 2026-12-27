@@ -450,7 +450,9 @@ impl Registry {
     /// Why this node does not serve a database yet (see
     /// `cluster::Cluster::closed`): never, on a server that is no cluster's.
     fn closed(&self, hosted: &Hosted) -> Option<String> {
-        if hosted.open.load(Ordering::Acquire) {
+        // (A node declared lost serves none any more.)
+        let out = self.cluster.as_ref().is_some_and(|c| c.is_out());
+        if hosted.open.load(Ordering::Acquire) && !out {
             return None;
         }
         let why = self.cluster.as_ref().and_then(|c| c.closed(&hosted.db));

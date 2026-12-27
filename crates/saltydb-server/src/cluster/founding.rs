@@ -39,6 +39,7 @@ impl Cluster {
                 .map(|n| MemberNode { id: id(&n.id), name: n.id.clone(), address: n.address.clone() })
                 .collect(),
             shards: (0..config.shard_count()).map(|s| config.replicas(s).iter().map(|n| id(&n.id)).collect()).collect(),
+            lost: Vec::new(),
         }
     }
 
@@ -380,6 +381,9 @@ impl Cluster {
                     counted: m.nodes.clone(),
                     gone: BTreeMap::new(),
                     had: BTreeSet::new(),
+                    names: BTreeMap::new(),
+                    lost: Vec::new(),
+                    out: None,
                 };
                 place.write(db)?;
                 places.insert(db.name().to_string(), place);
@@ -439,6 +443,9 @@ impl Cluster {
     /// password of the configuration.) A node that was that far serves what
     /// it has, though nobody else runs.
     pub(crate) fn closed(&self, db: &Database) -> Option<String> {
+        if self.is_out() {
+            return self.out_text();
+        }
         // (One that has a number and is not founded has yet to hear of it.)
         let place = self.places.lock().get(db.name()).map(|p| (p.caught_up, p.number));
         let number = match place {
@@ -534,4 +541,4 @@ pub(super) fn text_of(e: &Error) -> String {
 }
 
 /// What to do about a node whose folders are not those the cluster knows.
-const AFRESH: &str = "Where one of the two lost its data folders, remove that node (RemoveNode), empty all its data folders, start it and add it again (AddNode)";
+const AFRESH: &str = "Where one of the two lost its data folders, remove that node (RemoveNode), empty all its data folders, start it and add it again (AddNode); where that is refused because a group has lost one of its two copies: DeclareNodeLost, through another node";

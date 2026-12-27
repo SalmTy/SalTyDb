@@ -706,6 +706,9 @@ pub fn group_dir(db: &Database, group: Group) -> PathBuf {
 // ---------------------------------------------------------------------------
 
 const LOG_FILE: &str = "raft.log";
+/// What is to be done about a node that cannot go on with its folders.
+pub(crate) const ADD_AGAIN: &str = "remove the node from the cluster (RemoveNode), empty its data folders, start it and add it again (AddNode). Where that is refused because a group has lost one of its two copies: DeclareNodeLost, through another node";
+
 /// What a file of the log's folder keeps (the vote, the purged index):
 /// `None` where there is no such file, and only there. A file that is
 /// there and cannot be read stops the node from starting: read as nothing
@@ -716,10 +719,7 @@ pub(crate) fn read_kept<T: serde::de::DeserializeOwned>(path: &Path) -> std::io:
         Ok(b) => ciborium::from_reader(&b[..]).map(Some).map_err(|e| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                format!(
-                    "{}: the file cannot be read ({e}). It is left as it is; remove the node from the cluster (RemoveNode), empty its data folders, start it and add it again (AddNode)",
-                    path.display()
-                ),
+                format!("{}: the file cannot be read ({e}). It is left as it is; {ADD_AGAIN}", path.display()),
             )
         }),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -747,7 +747,9 @@ pub(crate) fn write_kept(dir: &Path, name: &str, value: &impl Serialize) -> std:
 const FORMAT_FILE: &str = "format";
 const FORMAT: u32 = 7;
 
+mod copy;
 mod frame;
+pub use copy::read_copy;
 use frame::{checked_id, content_at, entry_of, follows, id_bytes, id_of, unreadable, ID_BYTES};
 
 /// Refuses a group's folder written in another format: whether it has this
@@ -1029,11 +1031,12 @@ impl LogStore {
             let whole = |content: &[u8]| entry_of(content).is_ok();
             if let Some(later) = frame_after(&path, pos, whole)? {
                 return Err(std::io::Error::other(format!(
-                    "{}: a damaged entry at offset {pos}, and whole entries after it (from offset {later}): the consensus log is damaged in its middle. It is left as it is; remove the node from the cluster (RemoveNode), empty its data folders, start it and add it again (AddNode)",
+                    "{}: a damaged entry at offset {pos}, and whole entries after it (from offset {later}): the consensus log is damaged in its middle. It is left as it is; {ADD_AGAIN}",
                     path.display()
                 )));
             }
             tracing::warn!(path = %path.display(), offset = pos, "truncating damaged raft log tail");
+            copy::note_cut(dir)?;
             set_len(&path, pos)?;
         }
         let vote = read_kept(&dir.join(VOTE_FILE))?;

@@ -1,0 +1,250 @@
+//! A group goes on with the copy of one node alone, once the other node of the
+//! two it had is lost for good (see `lost`).
+//!
+//! The consensus library changes a group's members through its leader only,
+//! and a leader needs the majority that is gone. But a node takes what a
+//! leader sends it, and writes it down before it answers. So this node sends
+//! its own member what a leader would: one entry, "the members are this node".
+//! No file is written but by the library, and what is on disk is what a history
+//! of the group could have left.
+//!
+//! The leader it is sent by has a number no node has, `NOBODY` and this node's:
+//! not this node's own, whose member would take itself for the leader at once;
+//! not the lost one's, which may have asked for votes in that very term; and
+//! another one on each node, so that no two such entries, each on a side of a
+//! cluster that came apart, ever pass for one.
+
+use super::copies::{may_go_on, Now, Stuck, Why};
+use super::lost::LossStep;
+use super::*;
+
+/// Above every number a node can have.
+const NOBODY: NodeId = 1 << 32;
+/// How long a member that is the only one left is waited for to lead.
+const LEAD_WAIT: Duration = Duration::from_secs(15);
+/// How long this node waits to hear from its catalog that the node is lost,
+/// and for a member it has yet to start.
+const PLACE_WAIT: Duration = Duration::from_secs(10);
+
+/// What became of a group that went on alone (see `Msg::GoOn`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(super) struct WentOn {
+    /// Its last entry, and how many before it were not known to be committed.
+    pub(super) entry: u64,
+    pub(super) not_known: u64,
+}
+
+impl Cluster {
+    /// Has a group go on with this node's copy alone. `may_lack`: also where
+    /// that may lack the last changes it acknowledged. Asked for again, it
+    /// passes over what was done.
+    ///
+    /// Before the entry is written the member follows the leader that sends
+    /// it: nobody can append to its log between the look at its end and the
+    /// entry after it. (Sent with an end that is not the log's, the library
+    /// would cut the log to it.)
+    pub(super) fn go_on_alone(
+        &self,
+        db: &str,
+        group: Group,
+        lost: &LostNode,
+        may_lack: bool,
+        by: &str,
+    ) -> Result<WentOn> {
+        let name = group_name(db, group);
+        let database = self.database(db)?;
+        let barred = self.is_lost(lost.id);
+        if group.is_some() {
+            self.told_that_it_is_lost(&database, lost)?;
+        }
+        let raft = self.placed_here(&database, group)?;
+        let one = self.changing.lock().entry((db.to_string(), group)).or_default().clone();
+        let _changing = one.lock();
+        let not = |why: &str| {
+            Err(io_err(format!("{name} does not go on with the copy on node {}: {why}", self.config.node_id)))
+        };
+        let alone = [BTreeSet::from([self.me()])];
+        let mut not_known = 0;
+        let mut tries = 0;
+        loop {
+            let now = self.now_of(&raft)?;
+            if now.voters == alone {
+                break;
+            }
+            if let Err(why) = self.may_go_on_here(&database, group, &now) {
+                return not(&why);
+            }
+            if self.doubt_of(db, group).is_some() && !may_lack && !barred {
+                return not("it may lack the last changes that were acknowledged");
+            }
+            tries += 1;
+            if tries > 10 {
+                return not("its member here goes on hearing of later terms");
+            }
+            // The member follows.
+            let leader = Vote::new_committed(now.vote.leader_id.term + 1, NOBODY + self.me());
+            if !self.sent_as_a_leader(&raft, leader, None, None)? {
+                continue;
+            }
+            let now = self.now_of(&raft)?;
+            if now.vote != leader {
+                continue;
+            }
+            if let Err(why) = self.may_go_on_here(&database, group, &now) {
+                return not(&why);
+            }
+            // The number is barred before the group goes on: with that this
+            // node, without which the lost one can do nothing, is through with
+            // it. (A shard's was barred by the catalog.)
+            if group.is_none() && !self.is_lost(lost.id) {
+                self.before(LossStep::Bar)?;
+                let at = self.addresses_of(lost.id, &lost.name, Some(&lost.address));
+                if let Some(found) = self.look_for(lost.id, &lost.name, &at, Duration::ZERO) {
+                    return not(&format!("node {} is there ({found:?})", lost.name));
+                }
+                self.bar(lost)?;
+            }
+            self.before(LossStep::Write)?;
+            let members = openraft::EntryPayload::Membership(crate::raft::members(&[self.me()]).into());
+            let index = now.last.map_or(0, |l| l.index + 1);
+            let entry = crate::raft::Entry {
+                log_id: LogId {
+                    leader_id: crate::raft::leader(leader.leader_id.term, leader.leader_id.node_id),
+                    index,
+                },
+                payload: members,
+            };
+            if self.sent_as_a_leader(&raft, leader, now.last, Some(entry))? {
+                not_known = now.last.map_or(0, |l| l.index).saturating_sub(now.committed.map_or(0, |l| l.index));
+                tracing::warn!(
+                    group = %name,
+                    without = %format!("{} (number {})", lost.name, lost.id),
+                    entry = index,
+                    term = leader.leader_id.term,
+                    not_known_committed = not_known,
+                    asked_by = by,
+                    "a consensus group goes on with the copy here alone"
+                );
+                break;
+            }
+        }
+        self.before(LossStep::Lead)?;
+        self.leads_alone(&raft, &name)?;
+        let entry = raft.metrics().borrow_watched().last_log_index.unwrap_or(0);
+        Ok(WentOn { entry, not_known })
+    }
+
+    /// Why the group cannot go on with the copy here alone, if it cannot.
+    fn may_go_on_here(&self, db: &Database, group: Group, now: &Now) -> std::result::Result<(), String> {
+        may_go_on(self.me(), &now.voters).map_err(|why| match why {
+            Why::MostGone(n) => format!("it had {n} copies"),
+            _ => "its members were changed".to_string(),
+        })?;
+        let log = self.logs.lock().get(&(db.name().to_string(), group)).cloned();
+        let log = log.ok_or("it does not run here")?;
+        match self.stuck_with(db, group, Some((&log, now.last))) {
+            None => Ok(()),
+            Some(Stuck::NotWhole) => Err("the copy is not complete".into()),
+            Some(Stuck::Stopped(e) | Stuck::Damaged(e)) => Err(e),
+            Some(Stuck::Leaves) => Err("this node was being removed from the cluster".into()),
+        }
+    }
+
+    /// Sends this node's member what a leader sends: whether it was taken
+    /// (not where it knows of a later vote).
+    fn sent_as_a_leader(
+        &self,
+        raft: &Raft,
+        vote: Vote,
+        prev_log_id: Option<LogId>,
+        entry: Option<crate::raft::Entry>,
+    ) -> Result<bool> {
+        let req = AppendEntriesRequest { vote, prev_log_id, entries: entry.into_iter().collect(), leader_commit: None };
+        let r = raft.clone();
+        let sent = self.run(async move { tokio::time::timeout(WRITE_TIMEOUT, r.append_entries(req)).await })?;
+        match sent.map_err(|_| io_err("its consensus does not answer"))?.map_err(io_err)? {
+            Ok(_) => Ok(true),
+            Err(AppendError::HigherVote(_)) => Ok(false),
+            // (Never tried again: the library has cut the log. It cannot be,
+            // as nobody appends to the log of a member that follows this.)
+            Err(AppendError::Conflict { log_id, .. }) => Err(io_err(format!(
+                "the member here had not entry {} at the end of its log any more: nothing more is done with this copy",
+                log_id.index
+            ))),
+        }
+    }
+
+    /// Waits until this node's member, the only one its group has, leads it
+    /// and has applied what was before it.
+    fn leads_alone(&self, raft: &Raft, name: &str) -> Result<()> {
+        let deadline = Instant::now() + LEAD_WAIT;
+        let mut called: Option<Instant> = None;
+        loop {
+            let leads = {
+                let m = raft.metrics();
+                let m = m.borrow_watched();
+                m.state == openraft::ServerState::Leader
+                    && m.last_applied.is_some_and(|at| at.leader_id.term == m.current_term)
+            };
+            if leads {
+                return Ok(());
+            }
+            if Instant::now() >= deadline || self.stop.load(Ordering::Acquire) {
+                return Err(io_err(format!(
+                    "the member of {name} on node {} does not lead it yet",
+                    self.config.node_id
+                )));
+            }
+            if !self.is_leader(raft) && called.is_none_or(|at| at.elapsed() > Duration::from_secs(2)) {
+                called = Some(Instant::now());
+                let r = raft.clone();
+                self.run(async move { r.trigger().elect(false).await })?.map_err(io_err)?;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Waits until this node's own catalog says that a node is lost. (A shard
+    /// goes on alone by the catalog's word only: a majority of the nodes has
+    /// it, or the one node that is left.)
+    fn told_that_it_is_lost(&self, db: &Database, lost: &LostNode) -> Result<()> {
+        let deadline = Instant::now() + PLACE_WAIT;
+        while !db.model().cluster.as_ref().is_some_and(|m| m.lost.iter().any(|l| l.id == lost.id)) {
+            if Instant::now() >= deadline || self.stop.load(Ordering::Acquire) {
+                return Err(io_err(format!(
+                    "the catalog on node {} does not say yet that node {} is lost",
+                    self.config.node_id, lost.name
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Ok(())
+    }
+
+    /// This node's member of a group. (One that was not running is started by
+    /// the record that places the shard here.)
+    fn placed_here(&self, db: &Arc<Database>, group: Group) -> Result<Raft> {
+        let deadline = Instant::now() + PLACE_WAIT;
+        loop {
+            if let Some(raft) = self.raft(db.name(), group) {
+                return Ok(raft);
+            }
+            let this = self.this.upgrade().ok_or_else(|| io_err("the node stops"))?;
+            match start_group(&this, db, group, None) {
+                Err(e) if Instant::now() >= deadline || self.stop.load(Ordering::Acquire) => return Err(e),
+                Err(_) => std::thread::sleep(Duration::from_millis(50)),
+                Ok(()) => {}
+            }
+        }
+    }
+
+    /// Where a lost node may be reached: the address the cluster has for it
+    /// (`recorded`), and the one in this node's own list.
+    pub(super) fn addresses_of(&self, number: NodeId, name: &str, recorded: Option<&str>) -> Vec<String> {
+        let listed = self.config.node(name).map(|n| n.address.clone());
+        // (Not where another node is by now.)
+        let taken = |a: &String| self.membership.read().nodes.iter().any(|n| n.address == *a && n.id != number);
+        let all: BTreeSet<String> = [recorded.map(String::from), listed].into_iter().flatten().collect();
+        all.into_iter().filter(|a| !a.is_empty() && !taken(a)).collect()
+    }
+}

@@ -520,11 +520,19 @@ fn hmac(secret: &str, role: &[u8], node: &str, first: &[u8], second: &[u8], to: 
     let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret.as_bytes());
     let mut ctx = ring::hmac::Context::with_key(&key);
     let to = to.map_or(Vec::new(), |to| [to.cluster.to_le_bytes(), to.number.to_le_bytes()].concat());
-    for part in [role, node.as_bytes(), first, second, &to] {
+    let side = if role == CONNECTING { side() } else { Vec::new() };
+    for part in [role, node.as_bytes(), first, second, &to, &side] {
         ctx.update(&(part.len() as u64).to_le_bytes());
         ctx.update(part);
     }
     ctx.sign().as_ref().to_vec()
+}
+
+/// What a peer tells of itself in its proof: no number, no node lost.
+fn side() -> Vec<u8> {
+    let mut out = Vec::new();
+    ciborium::into_writer(&cbor_of(&json!({ "cluster": 0, "number": 0, "lost": [], "last": [] })), &mut out).unwrap();
+    out
 }
 
 const REACHED: &[u8] = b"saltydb peer: the node reached";
@@ -597,7 +605,7 @@ fn bytes_of(v: &Value) -> Vec<u8> {
 
 /// A proof of the secret as it travels, for a connection to the node `to`.
 fn proof_for(mac: Vec<u8>, to: Numbered) -> Value {
-    json!({ "Proof": { "mac": mac, "cluster": to.cluster, "to": to.number } })
+    json!({ "Proof": { "mac": mac, "cluster": to.cluster, "to": to.number, "side": side() } })
 }
 
 impl Raw {
@@ -689,7 +697,8 @@ impl Raw {
         );
         let mac = hmac(secret(), CONNECTING, node, &theirs, &ours, Some(to));
         assert!(raw.send(&proof_for(mac, to)));
-        assert_eq!(raw.recv().unwrap(), Some(json!("Ok")));
+        let answer = raw.recv().unwrap().expect("an answer to the proof");
+        assert!(answer.get("Ok").is_some(), "{answer}");
         raw
     }
 
@@ -2642,7 +2651,7 @@ fn a_peer_that_cannot_prove_the_secret_is_not_admitted() {
             if let Some(next) = second(p) {
                 let _ = raw.send(&next);
                 let answer = raw.recv().unwrap_or(None);
-                assert_ne!(answer, Some(json!("Ok")), "{what}: admitted");
+                assert!(answer.as_ref().is_none_or(|a| a.get("Ok").is_none()), "{what}: admitted");
                 assert!(answer.as_ref().is_none_or(|a| a.get("ClockAt").is_none()), "{what}: answered {answer:?}");
             }
         }
@@ -2686,7 +2695,8 @@ fn a_peer_that_cannot_prove_the_secret_is_not_admitted() {
         let theirs = bytes_of(&prove["Prove"]["nonce"]);
         let mac = hmac(secret(), CONNECTING, "b", &theirs, &nonce, Some(to));
         assert!(raw.send(&proof_for(mac.clone(), to)));
-        assert_eq!(raw.recv().unwrap(), Some(json!("Ok")), "the right proof is taken");
+        let answer = raw.recv().unwrap().unwrap();
+        assert!(answer.get("Ok").is_some(), "the right proof is taken: {answer}");
         *recorded.borrow_mut() = (theirs, mac);
     }
     refused("a recorded proof played again", "b", &nonce, &|p| {

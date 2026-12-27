@@ -226,6 +226,7 @@ SalTyDB is built to spread out:
 | **Mixed hardware** | Commodity machines and large multi-socket servers in one cluster; `saltydb.Rebalance` evens shards out by cells, `saltydb.MoveToShard` moves a cube while it stays readable |
 | **Read scaling** | Followers serve reads once they have applied what their node saw committed (read-your-writes) |
 | **Grow and shrink online** | Nodes join and leave a running cluster (`saltydb.AddNode`, `saltydb.RemoveNode`) |
+| **Going on with one copy** | Where one of two copies is gone for good, an administrator declares its node lost (`saltydb.DeclareNodeLost`): the other goes on with every acknowledged change, and the old one can never take part again |
 
 (NUMA placement and clusters are tested on one machine and in containers; throughput on separate
 multi-socket machines is still to be measured.)

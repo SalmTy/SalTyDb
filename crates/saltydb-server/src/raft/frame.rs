@@ -8,7 +8,7 @@
 //! took nine tenths of the time to open a log of single-cell writes (0.6 s
 //! of 64 MB, 321,000 entries).
 
-use super::{leader, Entry, LogId};
+use super::{leader, Entry, LogId, ADD_AGAIN};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -50,7 +50,7 @@ pub(super) fn unreadable(path: &Path, offset: u64, why: &str) -> std::io::Error 
     std::io::Error::new(
         std::io::ErrorKind::InvalidData,
         format!(
-            "{}: the entry at offset {offset} cannot be read ({why}). It is left as it is; remove the node from the cluster (RemoveNode), empty its data folders, start it and add it again (AddNode)",
+            "{}: the entry at offset {offset} cannot be read ({why}). It is left as it is; {ADD_AGAIN}",
             path.display()
         ),
     )

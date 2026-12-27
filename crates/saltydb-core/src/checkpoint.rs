@@ -2340,6 +2340,7 @@ mod stored_fields_tests {
             next: 2,
             nodes: vec![crate::config::MemberNode { id: 1, name: "a".into(), address: "a:1".into() }],
             shards: vec![vec![1]],
+            lost: Vec::new(),
         };
         let data = super::CheckpointData { lsn: 1, cluster: Some(membership.clone()), ..Default::default() };
         let head = Value::serialized(&super::Head::of(&data)).unwrap();

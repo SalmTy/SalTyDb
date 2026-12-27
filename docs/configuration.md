@@ -305,12 +305,10 @@ A joining node is started with empty data directories and the existing nodes and
 cluster any more, whatever its list says, the `CatalogNode` neither: remove it
 (`saltydb.RemoveNode`), start it with all its data folders empty, and add it again
 (`saltydb.AddNode`). A majority of the nodes must be up for that, and of the nodes that hold each
-shard: **with two copies of a shard (`Replicas` 2, or a cluster of two nodes) a lost one cannot be
-made again this way**. That shard takes no writes and serves no reads any more, `RemoveNode` and
-`AddNode` answer `503` and name it, and only the shards of which a majority of the copies is left get
-their new members; in a cluster of two nodes no node can be removed at all. What brings such a
-shard back is the whole cluster restored from copies of its folders
-([storage](storage-and-recovery.md#recovery)).
+shard. With two copies of a shard (`Replicas` 2, or a cluster of two nodes) both are needed for a
+majority, so a shard that lost one takes no writes and serves no reads any more, `RemoveNode` and
+`AddNode` answer `503` and name it, and in a cluster of two nodes no node can be removed at all: see
+[A node is gone for good](#a-node-is-gone-for-good).
 
 Remove a node that lost its folders before any other one: while a node runs without one of its data
 folders, or without a database the others have, a change of the nodes that would leave that database
@@ -326,6 +324,80 @@ itself is configured at its new address. A node started at a new address asks at
 first, and does not start where a node of its number answers: its data folder is a copy of one that
 runs.
 
+### A node is gone for good
+
+A node may be **down for a while** (it restarts, its machine or its network is being mended): start
+it again, and it catches up by itself. Nothing else is to be done, however long it was away. Or it is
+**gone for good**: its disk is dead, its folder deleted, the machine lost. What that costs, and what
+to do, goes by the copies each shard and the catalog have. (Every node of the cluster has a copy of
+the catalog; a shard has `Replicas`.)
+
+| Copies | One node gone | What to do |
+| --- | --- | --- |
+| three or more | nothing stands still, and nothing is lost | `saltydb.RemoveNode`, through any other node, then `saltydb.AddNode` of a new or emptied one |
+| two | the shard stands still (`503`); in a cluster of two nodes everything does. No change that was acknowledged is lost: both copies had it | `saltydb.DeclareNodeLost`, as below |
+| one | the shard and its cells are gone | start the node again if that is possible at all; else restore the whole cluster from copies of its data folders ([storage](storage-and-recovery.md#recovery)) |
+| three or more, most of them gone at once | the group stands still, and the copy left may lack changes that were acknowledged | as with one |
+
+**Three nodes with three copies are recommended.** They go on without anybody's help when a node
+dies. Two copies protect the data, not the service, and going on with one of them takes a decision
+only a person can make: no node can tell a node that is gone from one that works and is cut off.
+
+`saltydb.ClusterStatus` shows the case for `DeclareNodeLost`: a group with no `Leader` whose
+`Voters` are two, one of them the node that is gone. (`Members` is where the catalog places the
+group. After a `RemoveNode` that ended in `503` the two differ: the node is no member any more and
+is a voter still.)
+
+**Declaring a node lost.** The request goes to any node that is left, from a full administrator
+([REST API](rest-api.md)). In this example node b is gone, and node a is asked.
+
+1. **Make sure that node b does not run and will not start.** Switch its machine off or unplug it,
+   and stop its service from starting by itself. This is the one thing the server cannot check for
+   you. The nodes that are left look for node b for 10 seconds on every address they know and refuse
+   where anything answers there, but a node that works and is cut off from all of them looks like one
+   that is gone.
+2. **Ask what would be done**: `POST /api/v1/saltydb.DeclareNodeLost {"Id": "b", "Preview": true}`.
+   It changes nothing. Read `LastHeardSeconds` (a machine that restarts is silent for minutes),
+   `NewestChange` (when the newest change in the copies left was made: a date long past says that
+   this is an old copy, and not the one to go on with), the groups and the `Warnings`.
+3. **Send what `Send` says**: `{"Id": "b", "Number": 2, "Confirm": "b is lost for good"}`. The
+   groups go on with the copy that is left. Where that copy may lack the last changes (the node was
+   started again since under `SyncMode: Never`, or a damaged end of its log was cut away) the
+   sentence is a longer one that says so; start node b instead if there is any way to.
+4. **Empty or destroy the old data folders of node b** before its machine is used again.
+5. **Get back to two copies.** With three nodes or more the shards get their second copy on the
+   nodes that are left, as part of the request (sent again, where a warning says that a copy was not
+   ready). With two nodes there is one copy until a node is added: start node b with empty data
+   folders, or another node, and `AddNode` it. Do not stop the node that is left before that.
+6. Look at `ClusterStatus` until every group has a leader and two voters.
+
+A request that ends in `503`, or whose answer never came (a proxy or a client gave up), is sent again
+as it was, through any node: it passes over what is done. Once the number of node b is barred, which
+the answer says, the node can never come back with what it has, and finishing is the only way on.
+
+What becomes of changes that were under way: one that was answered with success is there. One that
+was answered `503` with "whether it was made is not known" may have been made after all, as after
+every change of a leader: read it back before it is sent again. What node b had taken and never
+passed on was never acknowledged, and is gone.
+
+Where another program has node b's address by now, the request is refused, as what answers there does
+not say who it is. Make the address unreachable from the nodes while the request runs.
+
+**If node b was not gone after all**, only cut off:
+
+- Alone it had done nothing meanwhile: its groups of two copies need the other one, so it took no
+  write and gave no cell. (It still signs its users in and shows them the model as it was.)
+- As soon as it reaches a node of the cluster, or one reaches it, it learns that it was declared
+  lost, shuts its consensus groups down and answers every request `503`, also after a restart. Its
+  event log says who declared it and when. Stop it, empty all its data folders, start it and add it
+  (`AddNode`): it gets a new number.
+- **In a cluster of two, never declare each node lost on the other**, and never start the old node
+  and follow this procedure on it while the good one is down. Each would go on without the other and
+  take changes, and one side's changes are lost in the end. No check can prevent it. The two never
+  mix: neither speaks to the other, both log it as an error at once and every 10 minutes while they
+  meet, and `Apart` in `ClusterStatus` shows it. Keep one, stop the other, empty its data folders
+  and add it again.
+
 | Field | Default | Description |
 | --- | --- | --- |
 | `NodeId` | required | This node's id (must appear in `Nodes`). |
@@ -335,7 +407,7 @@ runs.
 | `Tls` | none (required when a node is on another machine) | TLS between the nodes, both sides showing a certificate: `CertificateFile` (this node's, which names its `NodeId`), `KeyFile`, `CaFile` (the certificate of the authority that signed every node's); relative paths are the configuration file's folder's. A node that connects checks that the certificate it is shown names the node it meant to reach; a node that is reached checks that the certificate names the node the other says it is, so a certificate taken from one node lets nobody be another. A certificate that does not name its node stops the start. Every node of a cluster has `Tls` or none does. A cluster with an address other machines reach (a node's `Address`, or `Listen`, that is not `127.0.0.1`, `::1` or `localhost`) does not start without `Tls` unless `AllowUnencrypted` is set, and a node at such an address is not added to it (`saltydb.AddNode`) nor spoken to (a member the catalog saved at such an address, added while it was allowed, is refused at each connection); a cluster of one machine starts without either. `saltydb --issue-node-certificate <id> [--ca <folder>] [--out <folder>]` makes the authority (once: `ca.pem`, and `ca.key`, which signs and is to be kept to yourself) and a node's `node.pem`, `node.key` and `ca.pem`. Node ids must then be names a certificate can hold (letters, digits, `-`, `_`, `.`). The certificates do not expire in practice (the authority is your own: replace a node's by issuing another). |
 | `AllowUnencrypted` | `false` | Lets a cluster with nodes on other machines run without `Tls`: what the nodes send each other (cells, the model, forwarded requests) is then neither encrypted nor signed, for a network only the nodes reach. The server logs a warning at every start. Every node of a cluster has it or none does. |
 | `Shards` | number of nodes | Shards per database. Overrides `Databases[].Sharding.Shards`. |
-| `Replicas` | `min(3, nodes)` | Copies of every shard. A group of `r` copies tolerates `(r - 1) / 2` failed nodes: use 3 (or 5) to survive failures. With 2 the loss of either copy is the loss of the shard: it cannot be made again from the other. |
+| `Replicas` | `min(3, nodes)` | Copies of every shard. A group of `r` copies tolerates `(r - 1) / 2` failed nodes: use 3 (or 5) to survive failures. With 2 the data survives the loss of either copy, and the service does not: the shard stands still until the node is back, or an administrator declares it lost ([A node is gone for good](#a-node-is-gone-for-good)). |
 | `FollowerReads` | `true` | A node's replica of a shard serves reads once it has applied the writes that node has seen committed (reads wait up to 500 ms for it, then go to the leader). `false`: every read goes to the shard's leader. |
 | `ElectionTimeoutMs` | `250` | How soon the nodes look for a new leader of a group once its leader has gone silent (at least 150). They wait twice this long, then between one and two times this long more, so that they do not all ask at once: 0.75 to 1 s by default. Leaders send a heartbeat every 100 ms. Raise it where the network or the disks can hold a node up for longer than twice this value, or groups change leaders without need. A leader answers reads only while a majority acknowledged it within 1.2 times this value. |
 | `SnapshotAfterLogMb` | `64` | (At least 1.) A group builds a consensus snapshot once its log has grown by this much since the last one, and by at least what was written for that snapshot; the consensus log up to it is then purged. The catalog's snapshot is an image of the catalog; a shard's is a manifest and other names of its run files, so only the runs written since and the recent cells are written for it. Checked every second. |

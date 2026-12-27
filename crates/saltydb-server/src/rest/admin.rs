@@ -197,6 +197,51 @@ pub(super) fn forget_user(db: &mut dyn Backend, svc: &Services, body: &Value) ->
     ))
 }
 
+/// `saltydb.DeclareNodeLost`: `{"Id": "b", "Preview": true}` tells what would
+/// be done, `{"Id": "b", "Number": 2, "Confirm": "b is lost for good"}` does it
+/// (see `cluster::lost`). Nothing is done where the request is not whole.
+fn declare_node_lost(cluster: &crate::cluster::Cluster, user: &str, body: &Value) -> R<Reply> {
+    let not = |why: String| -> R<Reply> { Err(bad_request(format!("Nothing was changed. {why}"))) };
+    let Some(fields) = body.as_object() else { return not("The request is a JSON object.".into()) };
+    if let Some(k) = fields.keys().find(|k| !matches!(k.as_str(), "Id" | "Number" | "Preview" | "Confirm")) {
+        return not(format!("'{k}' is no property of this request: it takes Id, Number, Preview and Confirm."));
+    }
+    let Some(id) = fields.get("Id").and_then(Value::as_str).filter(|id| !id.is_empty()) else {
+        return not("'Id' is required.".into());
+    };
+    let number = match fields.get("Number") {
+        None => None,
+        Some(n) => match n.as_u64() {
+            Some(n) => Some(n),
+            None => return not("'Number' is the number of a node.".into()),
+        },
+    };
+    let preview = match fields.get("Preview") {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return not("'Preview' is true or false.".into()),
+    };
+    let confirm = match fields.get("Confirm") {
+        None => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => return not("'Confirm' is a sentence.".into()),
+    };
+    if preview && confirm.is_some() {
+        return not("Send either Preview or Confirm.".into());
+    }
+    if !preview && (confirm.is_none() || number.is_none()) {
+        let send = json!({ "Id": id, "Preview": true });
+        return not(format!(
+            "Declaring node {id} lost for good cannot be undone. If it still works and is only cut off, stop it first. Send {send} to see what would be done and what to send to do it."
+        ));
+    }
+    let ask = crate::cluster::Declare { id: id.to_string(), number, confirm, user: user.to_string() };
+    match cluster.declare_lost(&ask) {
+        Ok(answer) => Ok(Reply::json(200, answer)),
+        Err(e) => Err(Reply::error(e.status, "278", e.message)),
+    }
+}
+
 /// The cluster: its status for operations administrators; its membership
 /// and where cubes lie for full administrators only.
 pub(super) fn cluster_action(db: &mut dyn Backend, name: &str, call: &Call<'_>) -> R<Reply> {
@@ -209,6 +254,9 @@ pub(super) fn cluster_action(db: &mut dyn Backend, name: &str, call: &Call<'_>) 
     let p = principal();
     let allowed = if name == "saltydb.clusterstatus" { p.can_operate() } else { p.admin };
     if !allowed {
+        if name == "saltydb.declarenodelost" {
+            tracing::warn!(user = %p.user, "node declared lost for good: refused, as the user is no full administrator");
+        }
         return Err(Error::denied(Denial::NoAdmin).into());
     }
     // (The cluster's status is read, not changed.)
@@ -277,6 +325,9 @@ pub(super) fn cluster_action(db: &mut dyn Backend, name: &str, call: &Call<'_>) 
         let mut v = cluster.status(&svc.database);
         prepend_context(&mut v, "$metadata#saltydb.ClusterStatus".to_string());
         return Ok(Reply::json(200, v));
+    }
+    if name == "saltydb.declarenodelost" {
+        return declare_node_lost(cluster, &p.user, &body);
     }
     let id = body.get("Id").and_then(Value::as_str).ok_or_else(|| bad_request("'Id' is required"))?;
     match name {

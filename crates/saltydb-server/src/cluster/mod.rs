@@ -37,7 +37,8 @@ use openraft::BasicNode;
 use parking_lot::{Mutex, RwLock};
 use saltydb_core::mdx::{self, AxisMember, AxisResult, CellsetResult, MdxOptions};
 use saltydb_core::{
-    CellValue, ClusterMembership, Database, ElementId, Error, MemberNode, Model, Op, Remote, RemoteExecuted, Result,
+    CellValue, ClusterMembership, Database, ElementId, Error, LostNode, MemberNode, Model, Op, Remote, RemoteExecuted,
+    Result,
 };
 use serde::{Deserialize, Serialize};
 
@@ -298,11 +299,40 @@ enum Msg {
         membership: ClusterMembership,
         founding: bool,
     },
+    /// Looks for a node that is said to be lost, for `for_ms` (0: once), at
+    /// these addresses and in what comes in (see `lost`).
+    LookFor {
+        number: NodeId,
+        name: String,
+        addresses: Vec<String>,
+        for_ms: u64,
+    },
+    /// Why the node may not be lost, if anything of it was found.
+    Looked(Option<lost::Found>),
+    /// What the node asked has of every group.
+    CopiesLeft,
+    CopiesAre(Box<Copies>),
+    /// The node asked goes on with its copy of a group alone.
+    GoOn {
+        db: String,
+        group: Group,
+        lost: LostNode,
+        /// The copy may lack the last changes that were acknowledged.
+        may_lack: bool,
+        /// Who asked for it, through which node.
+        by: String,
+    },
+    WentOn(WentOn),
 }
 
+mod alone;
+mod copies;
 mod elections;
 mod founding;
 mod frame;
+mod lineage;
+mod loss_told;
+mod lost;
 mod members;
 mod net;
 mod number;
@@ -314,6 +344,11 @@ mod version;
 mod wire;
 use founding::text_of;
 use frame::*;
+use lineage::{Meets, Out, Side};
+#[cfg(feature = "test-support")]
+pub use lost::LossStep;
+use lost::{Copies, WentOn};
+pub use lost::{Declare, NotDone};
 #[cfg(feature = "test-support")]
 pub use members::AddStep;
 pub use net::{Net, NetFactory};
@@ -352,6 +387,9 @@ struct Peer {
     listed: Option<(String, Arc<resolve::Resolver>)>,
     /// It was reached at that one last.
     moved: AtomicBool,
+    /// It was reached and is not spoken to: it was declared lost, or this
+    /// node was, or the cluster came apart (see `lineage`).
+    barred: AtomicBool,
 }
 
 impl Peer {
@@ -364,6 +402,7 @@ impl Peer {
             resolver: looked_up(&address),
             listed: listed.filter(|a| *a != address).map(|a| (a.to_string(), looked_up(a))),
             moved: AtomicBool::new(false),
+            barred: AtomicBool::new(false),
             address,
             pool: Mutex::new(Vec::new()),
             down_until: Mutex::new(None),
@@ -713,6 +752,20 @@ pub struct Cluster {
     votes_late: Mutex<Duration>,
     /// What its groups went through (tests: see `story`).
     story: story::Story,
+    /// The nodes declared lost for good (see `lineage`).
+    lost: RwLock<Vec<LostNode>>,
+    /// This node was declared lost itself: by whom, and whether at all.
+    out: RwLock<Option<Out>>,
+    is_out: AtomicBool,
+    /// The nodes met of a cluster that came apart, by number.
+    apart: Mutex<BTreeMap<NodeId, lineage::Stranger>>,
+    /// When each number was heard.
+    heard: RwLock<HashMap<NodeId, lineage::Heard>>,
+    /// See `stop_before` and `look_for_only`.
+    #[cfg(feature = "test-support")]
+    loss_stops: Mutex<Option<LossStep>>,
+    #[cfg(feature = "test-support")]
+    look_for: Mutex<Option<Duration>>,
 }
 
 /// A follower out of touch with its leader for longer than this serves no
@@ -788,6 +841,8 @@ impl Cluster {
         let gone: BTreeMap<NodeId, String> = places.values().flat_map(|p| p.gone.clone()).collect();
         let counted: Vec<MemberNode> =
             places.values().flat_map(|p| p.counted.clone()).filter(|n| !gone.contains_key(&n.id)).collect();
+        let names: BTreeMap<NodeId, String> = places.values().flat_map(|p| p.names.clone()).collect();
+        let out = places.values().find_map(|p| p.out.clone());
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("saltydb-raft")
@@ -844,11 +899,22 @@ impl Cluster {
             #[cfg(feature = "test-support")]
             votes_late: Mutex::default(),
             story: story::Story::default(),
+            lost: RwLock::default(),
+            is_out: AtomicBool::new(out.is_some()),
+            out: RwLock::new(out),
+            apart: Mutex::default(),
+            heard: RwLock::default(),
+            #[cfg(feature = "test-support")]
+            loss_stops: Mutex::default(),
+            #[cfg(feature = "test-support")]
+            look_for: Mutex::default(),
         });
         if let Some(m) = known {
             cluster.take_up(held, &m, &counted);
+            cluster.names.write().extend(names);
             cluster.gone.write().extend(gone.keys());
             cluster.names.write().extend(gone);
+            cluster.learn_the_lost();
         }
         cluster
     }
@@ -864,6 +930,7 @@ impl Cluster {
         self.gone.write().clear();
         self.membership.write().clone_from(m);
         *self.held.write() = held;
+        self.learn_the_lost();
     }
 
     /// Another node, to be reached where the catalog has it, or where this
@@ -1126,10 +1193,21 @@ impl Cluster {
             0 => NO_NUMBER,
             number => Numbered { number, ..self.held() },
         };
-        match introduce(&mut s, &self.config, to) {
-            Ok(()) => {
+        match introduce_with(&mut s, &self.config, to, &self.side()) {
+            Ok(theirs) => {
                 peer.wire.clear();
-                Ok(s)
+                match self.meet(&peer.name, &theirs) {
+                    Meets::GoesOn => {
+                        if theirs.cluster == self.held().cluster {
+                            self.heard_from(theirs.number, false);
+                        }
+                        Ok(s)
+                    }
+                    met => {
+                        peer.barred.store(true, Ordering::Release);
+                        Err(io_err(self.not_spoken_to(&peer.name, &theirs, met)))
+                    }
+                }
             }
             Err(Introduced::Version(theirs)) => {
                 Err(peer.wire.refuse(Instant::now(), &peer.name, address, theirs, WIRE_VERSION))
@@ -1165,8 +1243,13 @@ impl Cluster {
     /// stale). Once a request was sent, only an idempotent one is sent
     /// again: of any other it is not known whether the node applied it.
     fn call(&self, node: NodeId, msg: &Msg, idempotent: bool, wait: Wait<'_>) -> Result<Msg> {
-        let peer = self.peer(node).ok_or_else(|| unsent(io_err(format!("no address of node {node} is known"))))?;
-        let node = &peer.name;
+        let peer = self.peer(node).ok_or_else(|| {
+            unsent(io_err(match self.is_lost(node) {
+                true => format!("number {node} was declared lost for good"),
+                false => format!("no address of node {node} is known"),
+            }))
+        })?;
+        let (number, node) = (node, &peer.name);
         let mut last = None;
         for attempt in 0..2 {
             // A kept connection the node has closed is not used.
@@ -1226,6 +1309,7 @@ impl Cluster {
             match reply {
                 Ok(reply) => {
                     peer.pool.lock().push(s);
+                    self.heard_from(number, false);
                     return match reply {
                         Msg::Error(e) => Err(e),
                         reply => Ok(reply),
@@ -1276,6 +1360,14 @@ impl Cluster {
                     let m = m.borrow_watched();
                     (m.current_term, m.last_log_index, m.last_applied.map(|l| l.index))
                 });
+                // (Its voters as the member here last knew them: where the
+                // catalog places the group is another thing, as long as its
+                // members could not be changed.)
+                let voters = self.raft(db, g).map(|r| {
+                    let m = r.metrics();
+                    let m = m.borrow_watched();
+                    m.membership_config.membership().voter_ids().map(|id| self.spoken_of(id)).collect::<Vec<_>>()
+                });
                 serde_json::json!({
                     "Group": match g {
                         None => "catalog".to_string(),
@@ -1283,6 +1375,7 @@ impl Cluster {
                     },
                     "Shard": g,
                     "Members": self.members(g).into_iter().map(name).collect::<Vec<_>>(),
+                    "Voters": voters,
                     "Leader": if leads { Some(self.config.node_id.clone()) } else { self.leader_hint(db, g).map(name) },
                     "LedHere": leads,
                     "Term": term,
@@ -1291,6 +1384,7 @@ impl Cluster {
                 })
             })
             .collect();
+        let (lost, apart) = self.lost_status();
         let addresses = self.peers.read();
         let clocks = self.clocks.lock().clone();
         serde_json::json!({
@@ -1305,6 +1399,8 @@ impl Cluster {
                 })
             }).collect::<Vec<_>>(),
             "Groups": groups,
+            "Lost": lost,
+            "Apart": apart,
         })
     }
 
@@ -1336,6 +1432,13 @@ impl Cluster {
 
     fn node_name(&self, id: NodeId) -> Option<String> {
         self.names.read().get(&id).cloned()
+    }
+
+    /// A node as an operator knows it: its name, or its number where another
+    /// node has the name by now, or where the name is not known.
+    fn spoken_of(&self, id: NodeId) -> String {
+        let named = self.node_name(id).filter(|name| self.membership.read().id_of(name).is_none_or(|now| now == id));
+        named.unwrap_or_else(|| format!("number {id}"))
     }
 
     fn members(&self, group: Group) -> Vec<NodeId> {
@@ -1491,7 +1594,15 @@ impl Cluster {
         });
         loop {
             if Instant::now() > deadline {
-                return Err(last_err.unwrap_or_else(|| io_err(format!("no leader for {}", group_name(db, group)))));
+                let hint = self.where_one_of_two_is_lost(group);
+                return Err(match last_err {
+                    Some(Error::Cluster { sent, message }) if !hint.is_empty() => {
+                        Error::Cluster { sent, message: format!("{message}.{hint}") }
+                    }
+                    Some(e) => e,
+                    None if hint.is_empty() => io_err(format!("no leader for {}", group_name(db, group))),
+                    None => io_err(format!("no leader for {}.{hint}", group_name(db, group))),
+                });
             }
             // (Nobody is heard from any more: it went on for its 10 s, and kept
             // the database of a node that had stopped open for as long.)
@@ -1658,8 +1769,9 @@ impl Cluster {
                 Err(Error::Cluster {
                     sent: true,
                     message: format!(
-                        "{} {what}. Whether it was made is not known: it may still be. Read it back before sending it again",
-                        group_name(db.name(), group)
+                        "{} {what}. Whether it was made is not known: it may still be. Read it back before sending it again.{}",
+                        group_name(db.name(), group),
+                        self.where_one_of_two_is_lost(group)
                     ),
                 })
             }
@@ -1910,6 +2022,24 @@ impl Cluster {
         }
     }
 
+    /// Takes the groups that run here, to be shut down (under `starting`).
+    fn take_groups(&self) -> Vec<Raft> {
+        self.stop_logs();
+        self.groups.write().drain().map(|(_, (r, _))| r).collect()
+    }
+
+    /// Shuts every group here down, and none is started again: this node was
+    /// declared lost (see `lineage`).
+    fn end_groups(&self) {
+        let rafts = {
+            let _starting = self.starting.lock();
+            self.take_groups()
+        };
+        for r in rafts {
+            let _ = self.run(async move { r.shutdown().await });
+        }
+    }
+
     pub fn stop(&self) {
         if self.stop.swap(true, Ordering::AcqRel) {
             return;
@@ -1917,8 +2047,7 @@ impl Cluster {
         let rafts: Vec<Raft> = {
             // (A group being started is done first; none is started after.)
             let _starting = self.starting.lock();
-            self.stop_logs();
-            self.groups.write().drain().map(|(_, (r, _))| r).collect()
+            self.take_groups()
         };
         for r in rafts {
             let _ = self.run(async move { r.shutdown().await });
@@ -2269,9 +2398,19 @@ pub fn send_cellset(result: CellsetResult, model: &Model) -> Result<CellsetResul
 #[cfg(test)]
 mod adding_tests;
 #[cfg(test)]
+mod alone_tests;
+#[cfg(test)]
+mod copies_tests;
+#[cfg(test)]
 mod election_tests;
 #[cfg(test)]
 mod founding_tests;
+#[cfg(test)]
+mod lost_back_tests;
+#[cfg(test)]
+mod lost_refused_tests;
+#[cfg(test)]
+mod lost_tests;
 #[cfg(test)]
 mod measure;
 #[cfg(test)]

@@ -366,19 +366,23 @@ pub(super) fn registry(
     nodes: &[&str],
     secret: &str,
 ) -> (Arc<crate::server::Registry>, Arc<Cluster>) {
+    let registry = Arc::new(crate::server::Registry::open(&config_of(dir, shards, nodes, secret)).unwrap());
+    let cluster = registry.cluster().unwrap().clone();
+    founded_alone(&registry, &cluster);
+    (registry, cluster)
+}
+
+/// The configuration of `registry`.
+pub(super) fn config_of(dir: &std::path::Path, shards: u32, nodes: &[&str], secret: &str) -> crate::config::Config {
     let data = dir.join("p").to_string_lossy().replace('\\', "/");
     let nodes: Vec<String> =
         nodes.iter().enumerate().map(|(i, n)| format!(r#"{{"Id":"{n}","Address":"127.0.0.1:{}"}}"#, i + 1)).collect();
-    let cfg = crate::config::Config::from_json(&format!(
+    crate::config::Config::from_json(&format!(
         r#"{{"Cluster":{{"NodeId":"a","CatalogNode":"a","Secret":"{secret}","Shards":{shards},"Replicas":1,"Nodes":[{}]}},
                 "Databases":[{{"Name":"P","Storage":{{"DataDirectory":"{data}","SyncMode":"Never"}}}}]}}"#,
         nodes.join(",")
     ))
-    .unwrap();
-    let registry = Arc::new(crate::server::Registry::open(&cfg).unwrap());
-    let cluster = registry.cluster().unwrap().clone();
-    founded_alone(&registry, &cluster);
-    (registry, cluster)
+    .unwrap()
 }
 
 /// A member the catalog saved at an address of another machine (added
@@ -413,6 +417,7 @@ fn a_name_that_does_not_resolve_in_time_is_not_waited_for() {
     }
     let cluster = Cluster::new(handshake_config("a", "a-secret-nobody-guesses"));
     let peer = Arc::new(Peer {
+        barred: AtomicBool::new(false),
         number: 2,
         name: "b".into(),
         address: "localhost:2".into(),
@@ -1258,7 +1263,7 @@ fn handshake_between(reached: u32, connecting: u32) -> (bool, String, std::resul
     let client = std::thread::spawn(move || {
         let mut s = Wire::Plain(TcpStream::connect(addr).unwrap());
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        introduce_as(&mut s, &handshake_config("b", SECRET), NODE_A, connecting)
+        introduce_as(&mut s, &handshake_config("b", SECRET), NODE_A, connecting, &Side::default()).map(drop)
     });
     let (admitted, log) = logged(|| {
         let (s, _) = listener.accept().unwrap();
@@ -1623,7 +1628,7 @@ fn a_connection_that_tells_no_version_does_not_take_the_line_of_a_node_of_anothe
         let other = std::thread::spawn(move || {
             let mut s = Wire::Plain(TcpStream::connect(addr).unwrap());
             s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-            introduce_as(&mut s, &handshake_config("b", WIRE_SECRET), NODE_A, WIRE_VERSION + 1)
+            introduce_as(&mut s, &handshake_config("b", WIRE_SECRET), NODE_A, WIRE_VERSION + 1, &Side::default())
         });
         let (s, _) = listener.accept().unwrap();
         assert!(admit(&mut Wire::Plain(s), &cluster, Instant::now() + HANDSHAKE_DEADLINE).is_none());
@@ -1897,17 +1902,21 @@ fn answering(reply: Vec<u8>) -> std::result::Result<(), Introduced> {
 fn a_handshake_reads_its_own_messages_and_no_other() {
     // The handshake's messages are read as they are written.
     let hello = |msg: &Msg| ciborium::from_reader::<Hello, _>(&framed(msg)[4..]);
-    for msg in [Msg::Ok, Msg::Error(Error::Config("refused".into()))] {
-        let read = hello(&msg).unwrap_or_else(|e| panic!("{}: {e}", msg.kind()));
-        assert_eq!(framed(&read), framed(&msg), "{}", msg.kind());
-        assert_eq!(read.kind(), msg.kind());
-    }
+    let msg = Msg::Error(Error::Config("refused".into()));
+    let read = hello(&msg).unwrap_or_else(|e| panic!("{}: {e}", msg.kind()));
+    assert_eq!(framed(&read), framed(&msg), "{}", msg.kind());
+    assert_eq!(read.kind(), msg.kind());
+    let told = Hello::Ok { mac: vec![1; 32], side: vec![2; 9] };
+    let read: Hello = ciborium::from_reader(&framed(&told)[4..]).unwrap();
+    assert_eq!((framed(&read), read.kind()), (framed(&told), "Ok"));
     // No other message is.
     let empty = Msg::CellsAt { cells: vec![CellValue::Number(0.0); 200_000], positions: Vec::new() };
     let cells = framed(&empty);
     assert!(cells.len() < MAX_HELLO, "{} bytes of 200,000 empty cells", cells.len());
     for msg in [
         empty,
+        // (A connection is made with word of the node itself, and no less.)
+        Msg::Ok,
         Msg::CellPage(Vec::new()),
         Msg::Count(3),
         Msg::CubeCount { db: "D".into(), cube: "C".into() },

@@ -1223,6 +1223,7 @@ fn the_model_s_pieces_at_the_size_of_a_frame_read_back_as_written() {
             next: 2,
             nodes: vec![crate::config::MemberNode { id: 1, name: "one".into(), address: "a:1".into() }],
             shards: vec![vec![1], vec![1]],
+            lost: Vec::new(),
         });
         h.cubes[1].rules = Some("SKIPCHECK;".into());
         h.cubes[1].shard = 3;

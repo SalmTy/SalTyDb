@@ -100,7 +100,7 @@ fn a_node_that_started_meanwhile_learns_who_is_on_its_way_out() {
     // Gone, it is refused, though another node has yet to see it go, until it
     // is one of the cluster's again, under another number.
     started.gone_for_good(3);
-    let asks = || started.is_for_us(&Caller { node: "d".into(), to: started.held() }, &Msg::Clock).is_ok();
+    let asks = || started.is_for_us(&Caller { node: "d".into(), to: started.held(), number: 0 }, &Msg::Clock).is_ok();
     let began = Instant::now();
     while began.elapsed() < Duration::from_millis(2500) {
         assert!(!asks(), "a node that has left");
@@ -444,6 +444,7 @@ fn a_group_placed_elsewhere_while_it_is_asked_about_is_retired() {
 fn a_change_is_kept_by_a_node_without_the_database_only_where_a_group_needs_it() {
     use super::members::{kept_by, without_node};
     let of = |nodes: u64, shards: &[&[u64]]| ClusterMembership {
+        lost: Vec::new(),
         cluster: 1,
         next: nodes + 1,
         nodes: (1..=nodes).map(|id| MemberNode { id, name: format!("n{id}"), address: String::new() }).collect(),
@@ -483,6 +484,7 @@ fn a_change_is_kept_by_a_node_without_the_database_only_where_a_group_needs_it()
 fn a_change_is_kept_by_a_silent_node_only_where_a_group_loses_its_majority() {
     use super::members::{stopped_by, without_node};
     let of = |nodes: u64, shards: &[&[u64]]| ClusterMembership {
+        lost: Vec::new(),
         cluster: 1,
         next: nodes + 1,
         nodes: (1..=nodes).map(|id| MemberNode { id, name: format!("n{id}"), address: String::new() }).collect(),

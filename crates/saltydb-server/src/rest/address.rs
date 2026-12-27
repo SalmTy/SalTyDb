@@ -88,6 +88,7 @@ pub(super) fn resolve(model: &Model, svc: &Services, segs: &[Segment]) -> R<Targ
                     "executemdxsetexpression",
                     "saltydb.addnode",
                     "saltydb.removenode",
+                    "saltydb.declarenodelost",
                     "saltydb.rebalance",
                     "saltydb.backup",
                     "saltydb.purgedeleted",

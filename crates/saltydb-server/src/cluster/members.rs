@@ -136,7 +136,7 @@ impl Says {
     /// Why node `n` of cluster `cluster`, which says this, has no place for a
     /// database's groups, if it has none, and what is to be done.
     fn lacks(&self, n: &MemberNode, cluster: u64, db: &str) -> Option<(String, &'static str)> {
-        const AGAIN: &str = "Remove that node first (RemoveNode), empty all its data folders, start it and add it again (AddNode). Where that is refused for another node, add one more node before";
+        const AGAIN: &str = "Remove that node first (RemoveNode), empty all its data folders, start it and add it again (AddNode). Where that is refused for another node, add one more node before; where it is refused because a group has lost one of its two copies: DeclareNodeLost";
         let (node, has) = (&n.name, |of: &[String]| of.iter().any(|name| name.eq_ignore_ascii_case(db)));
         match self {
             Says::Nothing => None,
@@ -195,10 +195,12 @@ impl Cluster {
         }
         self.names.write().extend(m.nodes.iter().map(|n| (n.id, n.name.clone())));
         self.gone.write().retain(|id| m.node(*id).is_none());
+        self.learn_the_lost();
         {
             let mut peers = self.peers.write();
             for n in m.nodes.iter().filter(|n| n.id != self.me()) {
-                if peers.get(&n.id).is_none_or(|p| p.address != n.address || p.name != n.name) {
+                let new = peers.get(&n.id).is_none_or(|p| p.address != n.address || p.name != n.name);
+                if new && !self.is_lost(n.id) {
                     peers.insert(n.id, self.peer_at(n));
                 }
             }
@@ -255,6 +257,7 @@ impl Cluster {
             let m = self.recorded()?;
             let says = self.ask_members(&m);
             self.refuse_in_part(&m, &says)?;
+            self.refuse_while_a_lost_one_counts(&m)?;
             let done = match m.nodes.iter().find(|n| n.name == name) {
                 Some(there) => self.add_member(&m, &says, there, address)?,
                 None => self.add_new(&m, &says, name, address)?,
@@ -340,8 +343,8 @@ impl Cluster {
         }
         if told.held != known || self.databases()?.iter().any(lacks) {
             return Err(Error::invalid(format!(
-                "node '{}' is number {} of the cluster, and what runs at {address} does not hold it: remove the node (RemoveNode), empty all its data folders, start it and add it again (AddNode)",
-                there.name, there.id
+                "node '{}' is number {} of the cluster, and what runs at {address} does not hold it: remove the node (RemoveNode), empty all its data folders, start it and add it again (AddNode). {}",
+                there.name, there.id, lost::LOST_ONE
             )));
         }
         self.refuse_without_majority(says, m, m)?;
@@ -358,7 +361,9 @@ impl Cluster {
 
     /// What the node at an address says of its number.
     fn number_at(&self, node: &MemberNode) -> Result<NumberTold> {
-        match self.ask_unnumbered(node, &Msg::Number) {
+        let peer = Peer::new(&MemberNode { id: 0, ..node.clone() }, None);
+        match self.ask_whoever(&peer, &Msg::Number) {
+            Err(e) if peer.barred.load(Ordering::Acquire) => Err(Error::invalid(text_of(&e))),
             Ok(Msg::NumberIs(told)) => Ok(told),
             // (A node that is new knows those of its own list only.)
             Err(Error::Config(why)) => Err(Error::invalid(format!(
@@ -402,7 +407,14 @@ impl Cluster {
             let left = without_node(&m, id);
             self.refuse_without_majority(&says, &m, &left)?;
             // (Not taken: as in `add_node`.)
-            if self.record(&left)?.is_some() {
+            let recorded = self.record(&left).map_err(|e| match is_transport(&e) && m.nodes.len() == 2 {
+                true => io_err(format!(
+                    "{}. In a cluster of two no node is removed without the other. Where node {name} is gone for good, declare it lost: DeclareNodeLost",
+                    text_of(&e)
+                )),
+                false => e,
+            })?;
+            if recorded.is_some() {
                 return self.change_groups(&left).map(drop);
             }
         }
@@ -615,7 +627,7 @@ impl Cluster {
     /// another: whether one had (`None`: another change came first). Every
     /// node learns it so (the leader of a group needs a new node's address to
     /// add it).
-    fn record(&self, m: &ClusterMembership) -> Result<Option<bool>> {
+    pub(super) fn record(&self, m: &ClusterMembership) -> Result<Option<bool>> {
         let mut changed = false;
         for db in self.databases()? {
             if db.model().cluster.as_ref() != Some(m) {
@@ -645,7 +657,7 @@ impl Cluster {
     /// one where the configuration's is still what counts.) Where another
     /// change was recorded with the same counter in one of them, `m` is
     /// recorded in all of them with a higher one: that catalog refused it.
-    fn level(&self, m: &ClusterMembership) -> Result<(ClusterMembership, bool)> {
+    pub(super) fn level(&self, m: &ClusterMembership) -> Result<(ClusterMembership, bool)> {
         let there: Vec<ClusterMembership> =
             self.databases()?.iter().filter_map(|db| db.model().cluster.clone()).collect();
         if there.is_empty() {
@@ -661,7 +673,7 @@ impl Cluster {
     /// Finishes a change to the membership `m` that was left halfway:
     /// every catalog has it and every group its members. Whether there was
     /// one.
-    fn settle(&self, m: &ClusterMembership) -> Result<bool> {
+    pub(super) fn settle(&self, m: &ClusterMembership) -> Result<bool> {
         let (m, recorded) = self.level(m)?;
         Ok(self.change_groups(&m)? || recorded)
     }
@@ -721,7 +733,7 @@ impl Cluster {
         }
         let which: Vec<String> = failed.iter().map(|(group, e)| format!("{group} ({e})")).collect();
         Err(io_err(format!(
-            "the change of the cluster's nodes is recorded, and every group has its new members but these: {}. Send the request again once most of the members each of them had answer: a group of which so many copies are lost (one of two) is not changed any more",
+            "the change of the cluster's nodes is recorded, and every group has its new members but these: {}. Send the request again once most of the members each of them had answer: a group that has lost one of its two copies for good goes on with the other once that node is declared lost (DeclareNodeLost)",
             which.join("; ")
         )))
     }

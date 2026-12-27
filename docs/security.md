@@ -62,7 +62,7 @@ user it was made for (see [Application tokens](#application-tokens)).
   and groups (a user's own password and name included), change memberships, make application
   tokens, change the elements of `}Clients` or `}Groups`, write the cells or the rules of
   control cubes or delete one (`}ClientGroups`, `}CubeSecurity`, `}ElementSecurity_*`,
-  `}CellSecurity_*`, `}ClientProperties` and the like; attribute cubes are not guarded), take a backup or a purge, add, remove or rebalance cluster nodes, or
+  `}CellSecurity_*`, `}ClientProperties` and the like; attribute cubes are not guarded), take a backup or a purge, add or remove cluster nodes, declare one lost, rebalance the cluster, or
   `PATCH ActiveConfiguration`. It is answered `401` with a `WWW-Authenticate` challenge; the
   same request with the credentials sent again (`Authorization` beside the cookie) is let
   through and counts as giving them from then on. A session opened by credentials counts as
@@ -726,7 +726,9 @@ cluster whose addresses are all this machine's (`127.0.0.1`, `::1`, `localhost`)
 without either. Every connection between nodes proves the cluster's `Secret` first, with or
 without TLS. Before that each side tells its wire version (eight bytes, inside TLS where the
 cluster has it): it is no secret, and whatever connects to the port and tells none, or another,
-is closed before any message of it is read. Until both sides have proven the secret a
+is closed before any message of it is read. In the proof each side says which number of the cluster it
+is and which nodes it knows to be declared lost: a node whose number is among them is refused, and
+its number counts, not its name. Until both sides have proven the secret a
 connection carries the handshake's own messages and no other, on both ends: a frame of more than
 64 KiB is refused by its length with none of it read, and a message of cells is refused as its
 name is read, so what has not shown the secret gets no more memory than a handshake takes. A
@@ -734,6 +736,19 @@ message a node does not expect is named in its error, not written out in it. The
 too: in a cluster without TLS, whatever answers at a node's address with another version is
 named as that node in the warning and not connected to again for 5 seconds (it could as well
 not answer).
+
+**A node declared lost** (`saltydb.DeclareNodeLost`) is out of the cluster for good, and a group may go
+on with one copy: the one request that lets a node change data without a majority of the copies. Only a
+full administrator (`ADMIN`) may send it. Data, security and operations administrators may not, nor an
+administrator who acts as another user (that user's rights count, and nobody can act as an
+administrator); `Security.ReauthMinutes` applies. There is no setting for it, no process function, and
+nothing does it by itself. Every use is in the event log of the node asked, with the user, the node, its
+number and the groups that go on alone (begun, done, not finished, or why it was refused; a preview
+too), each such group in that of the node whose copy it goes on with, and in the audit log of every
+database that has one. The catalog keeps who declared the node lost and when (`Lost` in
+`saltydb.ClusterStatus`). In a cluster of two the first sign-in of an account that day may take ten
+seconds while the other node is gone, as its use cannot be noted; it passes. An account that is past
+`Security.MaxInactiveDays` is refused then as always.
 
 ## Cryptography and FIPS 140-3
 

@@ -2283,6 +2283,7 @@ fn a_membership_follows_the_one_recorded_only() {
         next,
         nodes: nodes.iter().map(|(id, n)| MemberNode { id: *id, name: n.to_string(), address: "x:1".into() }).collect(),
         shards: vec![nodes.iter().map(|(id, _)| *id).collect()],
+        lost: Vec::new(),
     };
     let dir = tempfile::tempdir().unwrap();
     let db = region(dir.path(), true);
@@ -2323,10 +2324,45 @@ fn a_membership_follows_the_one_recorded_only() {
         assert!(e.contains("are not changed"), "{what}: {e}");
         assert_eq!(db.model().cluster.as_ref(), Some(&now), "{what}");
     }
+    // A node declared lost stays lost: no later membership leaves it out,
+    // changes its place in the list or has its number among the nodes.
+    let lost = |id: u64| crate::config::LostNode {
+        id,
+        name: "x".into(),
+        address: "x:1".into(),
+        declared_ms: 5,
+        by: "admin".into(),
+        mark: id * 7,
+    };
+    let of_lost = |next, nodes: &[(u64, &str)], ids: &[u64]| ClusterMembership {
+        lost: ids.iter().map(|id| lost(*id)).collect(),
+        ..of(next, nodes)
+    };
+    set(&of_lost(9, &[(1, "a")], &[5, 6])).unwrap();
+    let now = db.model().cluster.clone().unwrap();
+    let mut marked = of_lost(10, &[(1, "a")], &[5, 6]);
+    marked.lost[1].mark += 1;
+    for (other, what) in [
+        (of(10, &[(1, "a")]), "the lost forgotten"),
+        (of_lost(10, &[(1, "a")], &[5]), "one of them forgotten"),
+        (of_lost(10, &[(1, "a")], &[6, 5]), "in another order"),
+        (marked, "one of another declaration"),
+        (of_lost(10, &[(1, "a"), (7, "b")], &[5, 6, 7]), "a lost number among the nodes"),
+    ] {
+        let e = set(&other).expect_err(what).to_string();
+        assert!(e.contains("are not changed"), "{what}: {e}");
+        assert_eq!(db.model().cluster.as_ref(), Some(&now), "{what}");
+    }
+    set(&of_lost(10, &[(1, "a")], &[5, 6, 2])).unwrap();
+    let now = db.model().cluster.clone().unwrap();
     let config = db.config().clone();
     db.shutdown().unwrap();
     drop(db);
     assert_eq!(Database::open(config).unwrap().model().cluster.as_ref(), Some(&now));
+    // (Stored without the list, a membership has none.)
+    let plain = ciborium::Value::serialized(&of(2, &[(1, "a")])).unwrap();
+    assert!(!format!("{plain:?}").contains("lost"));
+    assert_eq!(plain.deserialized::<ClusterMembership>().unwrap(), of(2, &[(1, "a")]));
 }
 
 /// A shard this node has cells of in its checkpoint is one it keeps, though

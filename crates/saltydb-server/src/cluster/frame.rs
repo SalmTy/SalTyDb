@@ -120,12 +120,13 @@ pub(super) const MAX_HANDSHAKES: usize = 64;
 
 /// What a proof of the secret is over: both nonces and the connecting
 /// node's name, each with its length, and in the connecting node's proof
-/// which node it takes the one reached for (`to`); `role` tells the two
-/// proofs apart, so that neither can stand for the other.
-fn transcript(role: &[u8], node: &str, first: &[u8], second: &[u8], to: Option<Numbered>) -> Vec<u8> {
+/// which node it takes the one reached for (`to`), and what the node that
+/// proves tells of itself (`side`, as it is written out); `role` tells the
+/// proofs apart, so that none can stand for another.
+fn transcript(role: &[u8], node: &str, first: &[u8], second: &[u8], to: Option<Numbered>, side: &[u8]) -> Vec<u8> {
     let mut msg = Vec::new();
     let to = to.map_or(Vec::new(), |to| [to.cluster.to_le_bytes(), to.number.to_le_bytes()].concat());
-    for part in [role, node.as_bytes(), first, second, &to] {
+    for part in [role, node.as_bytes(), first, second, &to, side] {
         msg.extend_from_slice(&(part.len() as u64).to_le_bytes());
         msg.extend_from_slice(part);
     }
@@ -144,11 +145,13 @@ pub(super) fn proof(
     first: &[u8],
     second: &[u8],
     to: Option<Numbered>,
+    side: &[u8],
 ) -> ring::hmac::Tag {
-    ring::hmac::sign(&secret_key(secret), &transcript(role, node, first, second, to))
+    ring::hmac::sign(&secret_key(secret), &transcript(role, node, first, second, to, side))
 }
 
 /// Whether `mac` proves the secret (compared in constant time).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn proven(
     secret: &str,
     role: &[u8],
@@ -156,13 +159,16 @@ pub(super) fn proven(
     first: &[u8],
     second: &[u8],
     to: Option<Numbered>,
+    side: &[u8],
     mac: &[u8],
 ) -> bool {
-    ring::hmac::verify(&secret_key(secret), &transcript(role, node, first, second, to), mac).is_ok()
+    ring::hmac::verify(&secret_key(secret), &transcript(role, node, first, second, to, side), mac).is_ok()
 }
 
 pub(super) const SERVER_ROLE: &[u8] = b"saltydb peer: the node reached";
 pub(super) const CLIENT_ROLE: &[u8] = b"saltydb peer: the node connecting";
+/// The node reached, telling of itself once the other has proved the secret.
+pub(super) const TOLD_ROLE: &[u8] = b"saltydb peer: what the node reached holds";
 
 pub(super) fn nonce() -> Vec<u8> {
     let mut n = vec![0u8; 32];
@@ -208,13 +214,20 @@ pub(super) enum Hello {
         nonce: Vec<u8>,
         mac: Vec<u8>,
     },
-    /// With the number of the cluster's the connection is for.
+    /// With the number of the cluster's the connection is for, and what the
+    /// node tells of itself (a `Side`, written out: it is proven as it is).
     Proof {
         mac: Vec<u8>,
         cluster: u64,
         to: NodeId,
+        side: Vec<u8>,
     },
-    Ok,
+    /// The connection is made, or is not to be: the node tells of itself in
+    /// turn, by which the other finds out the same (see `lineage`).
+    Ok {
+        mac: Vec<u8>,
+        side: Vec<u8>,
+    },
     Error(Refusal),
 }
 
@@ -235,7 +248,7 @@ impl Hello {
             Hello::Greet { .. } => "Greet",
             Hello::Prove { .. } => "Prove",
             Hello::Proof { .. } => "Proof",
-            Hello::Ok => "Ok",
+            Hello::Ok { .. } => "Ok",
             Hello::Error(_) => "Error",
         }
     }
@@ -280,6 +293,20 @@ pub(super) fn read_hello(s: &mut Wire) -> Result<Result<Hello>> {
 pub(super) struct Caller {
     pub(super) node: String,
     pub(super) to: Numbered,
+    /// The number it has itself (0: none, or none told).
+    pub(super) number: NodeId,
+}
+
+/// What a node tells of itself, written out.
+fn written(side: &Side) -> Vec<u8> {
+    let mut buf = Vec::new();
+    // (Into memory: it cannot fail.)
+    let _ = ciborium::into_writer(side, &mut buf);
+    buf
+}
+
+fn side_of(told: &[u8]) -> Result<Side> {
+    ciborium::from_reader(told).map_err(|e| io_err(format!("what the node tells of itself cannot be read: {e}")))
 }
 
 /// The node's side of the handshake of a connection that reached it:
@@ -340,14 +367,18 @@ pub(super) fn admit_as(s: &mut Wire, cluster: &Cluster, deadline: Instant, ours:
                 return refuse(s);
             }
             let ours = nonce();
-            let mac = proof(secret, SERVER_ROLE, &node, &theirs, &ours, None).as_ref().to_vec();
+            let mac = proof(secret, SERVER_ROLE, &node, &theirs, &ours, None, &[]).as_ref().to_vec();
             if write_hello(s, &Hello::Prove { nonce: ours.clone(), mac }).is_err() {
                 return None;
             }
-            let proves = |to, mac: &[u8]| proven(secret, CLIENT_ROLE, &node, &ours, &theirs, Some(to), mac);
+            let proves =
+                |to, side: &[u8], mac: &[u8]| proven(secret, CLIENT_ROLE, &node, &ours, &theirs, Some(to), side, mac);
             match read_hello_by(s, deadline) {
-                Ok(Ok(Hello::Proof { mac, cluster: of, to })) if proves(Numbered { cluster: of, number: to }, &mac) => {
+                Ok(Ok(Hello::Proof { mac, cluster: of, to, side }))
+                    if proves(Numbered { cluster: of, number: to }, &side, &mac) =>
+                {
                     let to = Numbered { cluster: of, number: to };
+                    let Ok(told) = side_of(&side) else { return refuse(s) };
                     // (Said at once: the node connecting looks for the one it
                     // wants elsewhere. It is looked at again with each
                     // request: see `Cluster::is_for_us`.)
@@ -360,7 +391,19 @@ pub(super) fn admit_as(s: &mut Wire, cluster: &Cluster, deadline: Instant, ours:
                     for peer in cluster.peers.read().values().filter(|p| p.name == node) {
                         peer.wire.clear();
                     }
-                    write_hello(s, &Hello::Ok).is_ok().then_some(Caller { node, to })
+                    // (This node tells of itself whatever comes of it: the
+                    // other finds out so that it was declared lost, or that
+                    // the cluster came apart.)
+                    let side = written(&cluster.side());
+                    let mac = proof(secret, TOLD_ROLE, &node, &theirs, &ours, Some(to), &side).as_ref().to_vec();
+                    let told_it = write_hello(s, &Hello::Ok { mac, side }).is_ok();
+                    let number = if told.cluster == cluster.held().cluster { told.number } else { 0 };
+                    if cluster.meet(&node, &told) != Meets::GoesOn {
+                        drain(s, deadline);
+                        return None;
+                    }
+                    cluster.heard_from(number, false);
+                    told_it.then_some(Caller { node, to, number })
                 }
                 Ok(_) => refuse(s),
                 Err(_) => None,
@@ -375,19 +418,32 @@ pub(super) fn admit_as(s: &mut Wire, cluster: &Cluster, deadline: Instant, ours:
 /// knows the secret before this one proves it in turn, so a node that is
 /// asked to connect to an address of anyone's choosing (`AddNode`) hands
 /// nothing of the secret to whoever answers there. `to`: the node the
-/// connection is for.
-pub(super) fn introduce(s: &mut Wire, config: &ClusterConfig, to: Numbered) -> std::result::Result<(), Introduced> {
-    introduce_as(s, config, to, WIRE_VERSION)
+/// connection is for, `side`: what this node tells of itself. What the node
+/// reached tells of itself.
+pub(super) fn introduce_with(
+    s: &mut Wire,
+    config: &ClusterConfig,
+    to: Numbered,
+    side: &Side,
+) -> std::result::Result<Side, Introduced> {
+    introduce_as(s, config, to, WIRE_VERSION, side)
 }
 
-/// `introduce` by a node that speaks the wire version `version`: it tells
+/// `introduce_with` by a node that tells nothing of itself.
+#[cfg(test)]
+pub(super) fn introduce(s: &mut Wire, config: &ClusterConfig, to: Numbered) -> std::result::Result<(), Introduced> {
+    introduce_with(s, config, to, &Side::default()).map(drop)
+}
+
+/// `introduce_with` by a node that speaks the wire version `version`: it tells
 /// its version first and reads the reached node's before any message.
 pub(super) fn introduce_as(
     s: &mut Wire,
     config: &ClusterConfig,
     to: Numbered,
     version: u32,
-) -> std::result::Result<(), Introduced> {
+    side: &Side,
+) -> std::result::Result<Side, Introduced> {
     use Introduced::{Refused, Silent};
     let answer = |s: &mut Wire| read_hello(s).map_err(Silent)?.map_err(Refused);
     let refused = |m: Hello| match m {
@@ -411,17 +467,21 @@ pub(super) fn introduce_as(
     }
     let theirs = match answer(s)? {
         Hello::Prove { nonce, mac }
-            if proven(&config.secret, SERVER_ROLE, &config.node_id, &ours, &nonce, None, &mac) =>
+            if proven(&config.secret, SERVER_ROLE, &config.node_id, &ours, &nonce, None, &[], &mac) =>
         {
             nonce
         }
         Hello::Prove { .. } => return Err(Refused(io_err("the node does not know the cluster's secret"))),
         other => return Err(refused(other)),
     };
-    let mac = proof(&config.secret, CLIENT_ROLE, &config.node_id, &theirs, &ours, Some(to)).as_ref().to_vec();
-    write_hello(s, &Hello::Proof { mac, cluster: to.cluster, to: to.number }).map_err(Silent)?;
+    let (secret, me, side) = (&config.secret, &config.node_id, written(side));
+    let mac = proof(secret, CLIENT_ROLE, me, &theirs, &ours, Some(to), &side).as_ref().to_vec();
+    write_hello(s, &Hello::Proof { mac, cluster: to.cluster, to: to.number, side }).map_err(Silent)?;
     match answer(s)? {
-        Hello::Ok => Ok(()),
+        Hello::Ok { mac, side } if proven(secret, TOLD_ROLE, me, &ours, &theirs, Some(to), &side, &mac) => {
+            side_of(&side).map_err(Refused)
+        }
+        Hello::Ok { .. } => Err(Refused(io_err("the node does not know the cluster's secret"))),
         other => Err(refused(other)),
     }
 }

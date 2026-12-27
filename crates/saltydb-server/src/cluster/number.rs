@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::config::Config;
-use crate::raft::{format_of, group_dir, read_kept, write_kept};
+use crate::raft::{format_of, group_dir, read_kept, write_kept, ADD_AGAIN};
 use std::path::Path;
 
 /// A node by its number, and the cluster that gave the number.
@@ -66,6 +66,17 @@ pub(crate) struct Place {
     /// lower case: what the others' folders say of one whose own is gone
     /// (see `Cluster::has_lost`).
     pub(super) had: BTreeSet<String>,
+    /// Every node this one ever knew, by number: a group may count the number
+    /// a node had before it was added again.
+    #[serde(default)]
+    pub(super) names: BTreeMap<NodeId, String>,
+    /// The nodes this one declared lost before a catalog could record it (see
+    /// `Cluster::bar`).
+    #[serde(default)]
+    pub(super) lost: Vec<LostNode>,
+    /// This node was declared lost itself.
+    #[serde(default)]
+    pub(super) out: Option<Out>,
 }
 
 impl Place {
@@ -160,7 +171,7 @@ fn check_folder(folder: &Path, me: Option<&str>) -> Result<Option<Place>> {
             p.name
         ))),
         (Some(_), None) if kept => Err(Error::Config(format!(
-            "{}: consensus groups are here, and the file `{NODE_FILE}` that says which number they were counted under is gone: remove the node from the cluster (RemoveNode), empty its data folders, start it and add it again (AddNode)",
+            "{}: consensus groups are here, and the file `{NODE_FILE}` that says which number they were counted under is gone: {ADD_AGAIN}",
             raft.display()
         ))),
         (_, place) => Ok(place),
@@ -195,7 +206,8 @@ impl Cluster {
     pub(super) fn lost(&self, db: &str) -> String {
         let me = &self.config.node_id;
         format!(
-            "node {me} has lost the data folder of database '{db}', which was founded: through another node remove it from the cluster (RemoveNode), empty all its data folders, start it and add it again (AddNode). (A database that is to begin again empty is taken out of every node's configuration, and put back once each node was started without it.)"
+            "node {me} has lost the data folder of database '{db}', which was founded: through another node remove it from the cluster (RemoveNode), empty all its data folders, start it and add it again (AddNode). {} (A database that is to begin again empty is taken out of every node's configuration, and put back once each node was started without it.)",
+            lost::LOST_ONE
         )
     }
 
@@ -206,6 +218,7 @@ impl Cluster {
         let Some(registry) = self.serving() else { return };
         let mut places = self.places.lock();
         let counted: Vec<MemberNode> = self.membership().nodes.into_iter().chain(self.leaving()).collect();
+        let names: BTreeMap<NodeId, String> = self.names.read().iter().map(|(id, n)| (*id, n.clone())).collect();
         let gone: BTreeMap<NodeId, String> = {
             let gone = self.gone.read().clone();
             gone.into_iter().filter_map(|id| Some((id, self.node_name(id)?))).collect()
@@ -217,12 +230,13 @@ impl Cluster {
         had.extend(used().flat_map(|(_, p)| p.had.intersection(&configured).cloned()));
         for db in registry.databases() {
             let Some(place) = places.get_mut(db.name()).filter(|p| p.used()) else { continue };
-            if (&place.had, &place.counted, &place.gone) == (&had, &counted, &gone) {
+            if (&place.had, &place.counted, &place.gone, &place.names) == (&had, &counted, &gone, &names) {
                 continue;
             }
             place.had.clone_from(&had);
             place.counted.clone_from(&counted);
             place.gone.clone_from(&gone);
+            place.names.clone_from(&names);
             if let Err(e) = place.write(db) {
                 tracing::warn!(database = db.name(), error = %e, "the folder does not keep the cluster's nodes and the node's databases of now");
             }
@@ -245,7 +259,7 @@ impl Cluster {
         let ran = place.started.contains(&group);
         if ran && !format_of(&dir).map_err(io_err)? {
             return Err(Error::Config(format!(
-                "{}: the state of {name} is gone from this folder, and this node has voted with it: remove the node from the cluster (RemoveNode), empty its data folders, start it and add it again (AddNode)",
+                "{}: the state of {name} is gone from this folder, and this node has voted with it: {ADD_AGAIN}",
                 dir.display()
             )));
         }
