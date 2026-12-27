@@ -764,3 +764,26 @@ fn a_process_deletes_the_elements_of_a_subset() {
     assert_eq!(o.status, ti::Status::HasMinorErrors, "{:?}", o.log.map(|l| l.lines));
     assert_eq!(names(&db, "A", "A"), "Tot b");
 }
+
+/// A lock whose holder is deleted earlier in the same change is gone with
+/// them: what it held back is deleted, as one node or a cluster's leader
+/// takes the change.
+#[test]
+fn a_lock_goes_with_its_holder_before_what_it_held_is_deleted() {
+    use saltydb_core::ops::LockTarget;
+    let db = small();
+    dim(&db, "D", "x y", "");
+    db.execute(vec![Op::CreateUser { name: "kim".into(), friendly_name: None, password_hash: None, enabled: true }])
+        .unwrap();
+    let lock = |target| Op::SetLock { target, owner: Some("kim".into()) };
+    db.execute(vec![lock(LockTarget::Cube("C".into())), lock(LockTarget::Dimension("D".into()))]).unwrap();
+    let deletions = [Op::DeleteCube { name: "C".into() }, Op::DeleteDimension { name: "D".into() }];
+    for op in &deletions {
+        assert!(db.prepare_catalog(vec![op.clone()]).is_err() && db.execute(vec![op.clone()]).is_err());
+    }
+    let mut change = vec![Op::DeleteUser { name: "KIM".into() }];
+    change.extend(deletions);
+    db.prepare_catalog(change.clone()).unwrap();
+    db.execute(change).unwrap();
+    assert!(db.model().cube("C").is_err() && db.model().dimension("D").is_err());
+}

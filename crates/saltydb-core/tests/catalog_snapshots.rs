@@ -156,7 +156,8 @@ fn build(db: &Database) {
         Op::SetProcess { process: saltydb_core::ti::Process::new("Proc1") },
         Op::SetChore { chore },
         lock(LockTarget::Cube("K".into()), Some("bob")),
-        lock(LockTarget::Cube("Old".into()), Some("ann")),
+        // (Goes with bob, who is deleted before the cube is.)
+        lock(LockTarget::Cube("Old".into()), Some("bob")),
         lock(LockTarget::Element { dimension: "R".into(), element: "b".into() }, Some("ann")),
         holds(db, "ann", "K", HoldAction::Hold, &["Tot", "x"]),
         holds(db, "ann", "Old", HoldAction::Hold, &["a", "x"]),

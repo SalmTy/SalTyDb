@@ -408,24 +408,28 @@ sets the format of the cells it calculates.
   In a formula or a condition `DefaultMember`, `CurrentMember` where the query has no member of
   the dimension, and a dimension `[cube].(tuple)` leaves out, are everybody's default member, or
   none where that is hidden from the user.
+  A dimension the user may not read fails the query where it is named (`400`, code 65), and
+  every query of a cube that has it, named or not.
 * **One value for everybody:** a cell of the cube shows every user the value it shows the
   administrator, or none ([security](security.md#one-value-for-everybody)). The formula of a
   calculated member that reads a hidden cell, or asks something of a hidden member (`IS`,
-  `IsAncestor`, `IsLeaf`, ...), gives nothing, also where a function over a set reads it
-  (`Sum(<set>, ...)`, `Count(Filter(<set>, ...))`). A formula can differ between users for one
-  reason alone: a *set* holds the members the user may see, however it is made (named one by one,
-  functions, named sets, subsets), and `Sum`, `Aggregate`, `Count`, `Avg` and the like are worked
-  out over those. The conditions and orders that make an axis or a set of the query (`Filter`,
-  `TopCount`, ...) take a hidden cell as empty. A formula that reads such a set of the query
-  (`Count([Big])` over `WITH SET [Big] AS Filter(...)`) gives nothing where a hidden cell was met
-  in making it: it would count the user's own rows. A dynamic subset is as such a set is: made
-  once for a query, of the cells of the query's cube, and nothing to a formula where a hidden cell
-  was met in making it. `Count(<set>)` of a set that no
-  hidden cell made reads no cell and counts.
-  A cube an expression names (`[cube].(tuple)`, `LookupCube`) is read with the same rights
-  as the cube of a query: without `READ` on it the query fails (`400`, code 65,
-  `ObjectSecurityNoReadRights`), and a formula that reads a cell that cell security hides there
-  gives nothing, by the query's own cube's name as well.
+  `IsAncestor`, `IsLeaf`, ...) or for the name, level or weight of a hidden parent
+  (`PARENT_UNIQUE_NAME`, `PARENT_LEVEL`, `MEMBER_WEIGHT`), gives nothing, also where a function
+  over a set reads it (`Sum(<set>, ...)`, `Count(Filter(<set>, ...))`). A formula can differ
+  between users for one reason alone: a *set* holds the members the user may see, however it is
+  made (named one by one, functions, named sets, subsets), and `Sum`, `Aggregate`, `Count`, `Avg`
+  and the like are worked out over those. (So `Levels.Count` and `CHILDREN_CARDINALITY` count what
+  the user may see, and a unique name names no hidden parent.) The conditions and orders that make
+  an axis or a set of the query (`Filter`, `TopCount`, ...) take a hidden cell as empty. A formula
+  that reads such a set of the query (`Count([Big])` over `WITH SET [Big] AS Filter(...)`) gives
+  nothing where a hidden cell was met in making it: it would count the user's own rows. A dynamic
+  subset is as such a set is: made once for a query, of the cells of the query's cube, and nothing
+  to a formula where a hidden cell was met in making it. `Count(<set>)` of a set that no hidden
+  cell made reads no cell and counts. A cube an expression names (`[cube].(tuple)`, `LookupCube`)
+  is read with the same rights as the cube of a query: without `READ` on it and on each of its
+  dimensions the query fails (`400`, code 65, `ObjectSecurityNoReadRights`), and a formula that
+  reads a cell that cell security hides there gives nothing, by the query's own cube's name as
+  well.
 * **Short-circuiting:** operators that need only a prefix pass that limit down. For example,
   `Head(Filter(set, condition), 5)` stops evaluating `condition` after five matching members
   (counted after security filtering). `Subset` and literal sets behave the same way.
@@ -517,8 +521,8 @@ another cube of that database is refused where the user may not read it, as in a
 
 The query and the write-back run as the caller's user in the target database, with that
 database's groups and security cubes:
-* a user missing from the target's `}Clients` gets `400`, code `65`, as for a cube without
-  `READ`;
+* a user missing from the target's `}Clients`, or disabled there, gets `400`, code `65`, as for a
+  cube without `READ`;
 * cube, element and cell security of the target apply to the cellset, and `tm1.UpdateCells`
   needs `WRITE` there (code `144` otherwise);
 * a database without security (`Mode: None`) cannot query one with security; a target without

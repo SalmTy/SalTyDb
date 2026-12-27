@@ -3,6 +3,10 @@
 
 use super::*;
 
+/// Whether the user may know of an element (`None` in its place: of every
+/// one).
+pub(super) type Seen<'s> = &'s dyn Fn(ElementId) -> bool;
+
 impl<'a> Evaluator<'a> {
     // ----- names -----
 
@@ -15,9 +19,11 @@ impl<'a> Evaluator<'a> {
 
     /// `[Dim].[Hier].[...]` for an element's first occurrence (see
     /// [`Self::member_path`]).
-    pub fn unique_name_of(dim: &Dimension, h: &Hierarchy, e: ElementId) -> String {
+    /// (`seen`: whether the reader may know of an element: no other is
+    /// named.)
+    pub fn unique_name_of(dim: &Dimension, h: &Hierarchy, e: ElementId, seen: &dyn Fn(ElementId) -> bool) -> String {
         let (mut out, mut path) = (String::new(), Vec::new());
-        Self::push_unique_name_of(&mut out, &mut path, dim, h, e, None);
+        Self::push_unique_name_of(&mut out, &mut path, dim, h, e, None, Some(seen));
         out
     }
 
@@ -31,8 +37,9 @@ impl<'a> Evaluator<'a> {
         h: &Hierarchy,
         e: ElementId,
         ups: Option<&[ElementId]>,
+        seen: Option<Seen>,
     ) {
-        Self::member_path(path, h, e, ups);
+        Self::member_path(path, h, e, ups, seen);
         out.reserve(16 + dim.name().len() + h.name().len() + 16 * path.len());
         out.push('[');
         push_esc(out, dim.name());
@@ -57,7 +64,16 @@ impl<'a> Evaluator<'a> {
     /// root was written before.)
     /// (`ups`: the occurrence's ancestors, its parent first, when it is
     /// not the element's first occurrence.)
-    pub(super) fn member_path(path: &mut Vec<ElementId>, h: &Hierarchy, e: ElementId, ups: Option<&[ElementId]>) {
+    /// (`seen`: an ancestor the user may not know of is not named, nor
+    /// what is above it: the occurrences are told apart by the others.)
+    pub(super) fn member_path(
+        path: &mut Vec<ElementId>,
+        h: &Hierarchy,
+        e: ElementId,
+        ups: Option<&[ElementId]>,
+        seen: Option<Seen>,
+    ) {
+        let seen = |e: &ElementId| seen.is_none_or(|s| s(*e));
         path.clear();
         path.push(e);
         let tables = h.member_tables();
@@ -68,10 +84,10 @@ impl<'a> Evaluator<'a> {
         // first parents up.
         let mut own = vec![e];
         match ups {
-            Some(ups) => own.extend_from_slice(ups),
+            Some(ups) => own.extend(ups.iter().copied().take_while(seen)),
             None => {
                 let mut cur = tables.parent(e);
-                while let Some(p) = cur {
+                while let Some(p) = cur.filter(seen) {
                     own.push(p);
                     if own.len() > 10_000 {
                         break;
@@ -85,13 +101,13 @@ impl<'a> Evaluator<'a> {
         let mut stack: Vec<Vec<ElementId>> = vec![vec![e]];
         while let Some(p) = stack.pop() {
             let top = *p.last().expect("a path");
-            let parents = h.parents(top);
+            let parents: Vec<ElementId> = h.parents(top).iter().copied().filter(seen).collect();
             if parents.is_empty() || p.len() > 10_000 {
                 all.push(p);
             } else {
                 for q in parents {
                     let mut next = p.clone();
-                    next.push(*q);
+                    next.push(q);
                     stack.push(next);
                 }
             }
@@ -130,6 +146,7 @@ impl<'a> Evaluator<'a> {
         match m.id {
             MId::Element(e) => {
                 let (mut out, mut path) = (String::new(), Vec::new());
+                let seen = |e: ElementId| self.visible(Mem::el(m.h, e));
                 Self::push_unique_name_of(
                     &mut out,
                     &mut path,
@@ -137,6 +154,7 @@ impl<'a> Evaluator<'a> {
                     self.h(m.h),
                     e,
                     self.occurrence_ups(m).as_deref(),
+                    self.secured.then_some(&seen as Seen),
                 );
                 out
             }
@@ -300,8 +318,14 @@ impl<'a> Evaluator<'a> {
 
     /// Depth-first walk of a hierarchy (the reference server `.Members`): roots in index order,
     /// children in edge order; multi-parent elements appear under each parent.
+    /// (To a user under each parent they may read, once where they read
+    /// none: once more would be a parent hidden from them.)
     pub(super) fn dfs_members(&self, h: u16) -> Vec<Mem> {
         let hier = self.h(h);
+        let secured = self.secured && self.filter.restricts_dimension(self.hiers[h as usize].dim.name());
+        if secured && !hier.member_tables().is_single() {
+            return self.seen_members(h);
+        }
         let mut out = Vec::with_capacity(hier.len());
         let mut stack: Vec<Mem> = hier.roots().map(|e| Mem::el(h, e)).collect();
         stack.reverse();
@@ -310,6 +334,31 @@ impl<'a> Evaluator<'a> {
             let mut kids = self.children(m);
             kids.reverse();
             stack.extend(kids);
+        }
+        out
+    }
+
+    /// `dfs_members` as a user with elements hidden from them has them.
+    fn seen_members(&self, h: u16) -> Vec<Mem> {
+        let hier = self.h(h);
+        let seen: rustc_hash::FxHashSet<ElementId> = hier.members().filter(|e| self.visible(Mem::el(h, *e))).collect();
+        let mut out = Vec::with_capacity(seen.len());
+        // (A member, and whether it is met under one that is seen.)
+        let mut stack: Vec<(Mem, bool)> = hier.roots().map(|e| (Mem::el(h, e), false)).collect();
+        stack.reverse();
+        let mut met = rustc_hash::FxHashSet::default();
+        while let Some((m, under)) = stack.pop() {
+            let MId::Element(e) = m.id else { continue };
+            let there = seen.contains(&e);
+            // Under a hidden parent: not where it is under a seen one too,
+            // nor twice; a hidden one is gone through once.
+            if !(there && under) && (there && hier.parents(e).iter().any(|p| seen.contains(p)) || !met.insert(e)) {
+                continue;
+            }
+            if there {
+                out.push(m);
+            }
+            stack.extend(self.children(m).into_iter().rev().map(|c| (c, there)));
         }
         out
     }
@@ -342,9 +391,20 @@ impl<'a> Evaluator<'a> {
         Ok(found)
     }
 
+    /// Whether the user may name a dimension in the query: one they may
+    /// read, or one of the query's own cube (a query of a cube over a
+    /// dimension hidden from its user is refused whole: here it is an
+    /// administrator's).
+    pub(super) fn may_name(&self, dim: &Dimension) -> bool {
+        self.dims.iter().any(|d| names_equal(d.name(), dim.name())) || self.filter.dimension_readable(dim.name())
+    }
+
     pub(super) fn find_hierarchy(&mut self, parts: &[IdPart], member_follows: bool) -> Result<Option<(u16, usize)>> {
         let Ok(dim) = self.model.dimension(&parts[0].name) else { return Ok(None) };
         let dim = dim.clone();
+        if !self.may_name(&dim) {
+            return Err(Error::denied(crate::Denial::NoRead));
+        }
         if let Some(p1) = parts.get(1) {
             if let Some(h) = dim.hierarchy(&p1.name) {
                 let hn = h.name().to_string();

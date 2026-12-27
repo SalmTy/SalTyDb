@@ -89,20 +89,26 @@ impl<'a> Evaluator<'a> {
     /// A cell at a hidden default member would show what its element's
     /// security keeps back.)
     pub(super) fn first_root(&self, h: u16) -> Option<Mem> {
-        self.first_root_of(h, |e| !self.secured || self.visible(Mem::el(h, *e)))
+        if !self.secured {
+            return self.first_root_of(h);
+        }
+        let hi = &self.hiers[h as usize];
+        let first = self.default_named_there(h).filter(|e| self.visible(Mem::el(h, *e)));
+        first.or_else(|| self.filter.first_visible(&hi.dim, self.h(h))).map(|e| Mem::el(h, e))
     }
 
-    /// The default member of a hierarchy among the elements `shown`.
-    pub(super) fn first_root_of(&self, h: u16, shown: impl Fn(&ElementId) -> bool) -> Option<Mem> {
-        // The }HierarchyProperties default member, when it names an element.
+    /// Everybody's default member of a hierarchy, whoever asks.
+    pub(super) fn first_root_of(&self, h: u16) -> Option<Mem> {
         let hier = self.h(h);
-        let shown = &shown;
-        if let Some(e) =
-            hier.default_member_name().and_then(|n| self.hiers[h as usize].dim.find_in(hier, n)).filter(shown)
-        {
-            return Some(Mem::el(h, e));
-        }
-        self.h(h).roots().find(shown).or_else(|| self.h(h).members().find(shown)).map(|e| Mem::el(h, e))
+        let first = self.default_named_there(h).or_else(|| hier.roots().next().or_else(|| hier.members().next()));
+        first.map(|e| Mem::el(h, e))
+    }
+
+    /// The default member of `}HierarchyProperties`, when it names an
+    /// element.
+    fn default_named_there(&self, h: u16) -> Option<ElementId> {
+        let hier = self.h(h);
+        hier.default_member_name().and_then(|n| self.hiers[h as usize].dim.find_in(hier, n))
     }
 
     /// Whether a member is an element hidden from the user. Sets are
@@ -239,7 +245,7 @@ impl<'a> Evaluator<'a> {
         if !(self.secured && self.in_value) {
             return self.first_root(h);
         }
-        let everyones = self.first_root_of(h, |_| true)?;
+        let everyones = self.first_root_of(h)?;
         if self.visible(everyones) {
             return Some(everyones);
         }
@@ -301,6 +307,11 @@ impl<'a> Evaluator<'a> {
             MId::Element(e) => self.h(m.h).member_tables().parent(e).map(|p| Mem::el(m.h, p)),
             MId::Calc(c) => self.calcs[c as usize].parent,
         }
+    }
+
+    /// A member's parent as the user may know of it.
+    pub(super) fn seen_parent(&self, m: Mem) -> Option<Mem> {
+        self.parent(m).filter(|p| !self.secured || self.visible(*p))
     }
 
     pub(super) fn siblings(&self, m: Mem) -> Vec<Mem> {

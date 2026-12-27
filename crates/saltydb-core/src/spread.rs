@@ -481,18 +481,38 @@ pub fn stored_leaves_many(
 pub struct Expansion {
     pub writes: Vec<CellWrite>,
     pub holds: Option<HoldChange>,
+    /// The totals of a range that are spread into: cells written too,
+    /// though what is stored of them is the leaves in `writes`. (Of a
+    /// value written to one cell there are none: its writer knows it.)
+    pub totals: Vec<Vec<ElementId>>,
 }
 
 impl Expansion {
     fn writes(writes: Vec<CellWrite>) -> Self {
-        Expansion { writes, holds: None }
+        Expansion { writes, ..Default::default() }
     }
+}
+
+/// Whether a value written to a cell changes the holds beneath it alone
+/// (`H`, `HC`, `RH`, `RC`), no cell.
+pub fn is_hold(value: &CellValue) -> bool {
+    matches!(grid_command(false, value), Some(Ok(c)) if hold_action(c.code).is_some())
+}
+
+/// Whether a text written to a number's cell is a spreading command (not
+/// a number, nor an empty text, which clears the cell).
+pub fn is_command(text: &str) -> bool {
+    !text.trim().is_empty() && ungrouped(text).is_none() && parse(text).is_some()
 }
 
 /// The reference cell of a relative spread (`RP`).
 pub struct Reference<'a> {
     pub cube: &'a Cube,
     pub coords: Vec<ElementId>,
+    /// Whether whoever spreads may read a cell of that cube: a leaf beneath
+    /// the reference that they may not refuses the spread (each of its
+    /// writes would tell the value of a leaf).
+    pub readable: &'a dyn Fn(&[ElementId]) -> bool,
 }
 
 /// One cell of a cellset grid (one page of axes 0 and 1).
@@ -585,12 +605,17 @@ pub fn expand(
     };
     let cmd = cmd?;
     if let Some(action) = hold_action(cmd.code) {
-        return Ok(Expansion { writes: Vec::new(), holds: Some(HoldChange { action, cells: vec![coords] }) });
+        let holds = Some(HoldChange { action, cells: vec![coords] });
+        return Ok(Expansion { holds, ..Default::default() });
     }
     if kind == CellKind::Numeric {
         // (What goes to the leaves beneath a cell is no command for a leaf.)
         if matches!(cmd.code, Code::EqualLeaves | Code::RelativeProportional | Code::RepeatLeaves) {
             return Err(spread_failed());
+        }
+        let kept = || crate::security::kept_when_cleared(model, cube.name()).is_some_and(|kept| kept(&coords));
+        if matches!(cmd.code, Code::Clear) && kept() {
+            return Ok(Expansion::default());
         }
         if src.ruled(cube, &coords)? {
             return match cmd.code {
@@ -693,10 +718,8 @@ pub fn expand_grid(
     }
     let mut coords: Vec<&Vec<ElementId>> = range.iter().map(|g| g.coords.as_ref().expect("filtered")).collect();
     if let Some(action) = hold_action(cmd.code) {
-        return Ok(Expansion {
-            writes: Vec::new(),
-            holds: Some(HoldChange { action, cells: coords.into_iter().cloned().collect() }),
-        });
+        let holds = Some(HoldChange { action, cells: coords.into_iter().cloned().collect() });
+        return Ok(Expansion { holds, ..Default::default() });
     }
     // Leaves a rule gives are no part of the range (asked of them together).
     let leaves: Vec<&[ElementId]> =
@@ -745,6 +768,7 @@ pub fn expand_grid(
         let lists = src.leaves_many(cube, &totals)?;
         ctx.listed.borrow_mut().extend(totals.iter().map(|t| t.to_vec()).zip(lists));
     }
+    let totals = totals.into_iter().map(<[ElementId]>::to_vec).collect();
     let mut writes = Vec::new();
     for ((g, c), t) in range.iter().zip(coords).zip(targets) {
         if g.consolidated {
@@ -757,7 +781,12 @@ pub fn expand_grid(
             writes.extend(ctx.leaf(c.clone(), t.unwrap_or(0.0))?);
         }
     }
-    Ok(Expansion::writes(writes))
+    if cmd.code == Code::Clear {
+        if let Some(kept) = crate::security::kept_when_cleared(model, cube.name()) {
+            writes.retain(|c: &CellWrite| !kept(&c.coords));
+        }
+    }
+    Ok(Expansion { totals, ..Expansion::writes(writes) })
 }
 
 fn hold_action(code: Code) -> Option<HoldAction> {
@@ -920,7 +949,11 @@ impl Ctx<'_> {
             list.iter().map(|(k, v)| CellWrite { coords: k.clone(), value: CellValue::Number(f(*v)) }).collect()
         };
         match spread {
-            Spread::Clear => Ok(write(&free, &|_| 0.0)),
+            // (Users are neither enabled nor let write by a clear.)
+            Spread::Clear => match crate::security::kept_when_cleared(self.model, self.cube.name()) {
+                Some(kept) => Ok(write(&free, &|_| 0.0).into_iter().filter(|c| !kept(&c.coords)).collect()),
+                None => Ok(write(&free, &|_| 0.0)),
+            },
             Spread::Repeat(n, m) => Ok(write(&free, &|v| match m {
                 1 => v + n,
                 -1 => v - n,
@@ -1010,11 +1043,11 @@ impl Ctx<'_> {
                 .map(|((&e, &t), d)| if d.element_type(t).is_leaf() { t } else { e })
                 .collect()
         };
-        let (_, refs) = self.part(
-            ruled,
-            self.src.leaves(r.cube, &r.coords)?.into_iter().map(|(k, v)| (map(&k), v)).collect(),
-            coords,
-        )?;
+        let leaves = self.src.leaves(r.cube, &r.coords)?;
+        if leaves.iter().any(|(k, _)| !(r.readable)(k)) {
+            return Err(Error::denied(crate::Denial::Cell));
+        }
+        let (_, refs) = self.part(ruled, leaves.into_iter().map(|(k, v)| (map(&k), v)).collect(), coords)?;
         let total = weighted(&refs, &weights);
         if total == 0.0 {
             return Err(spread_failed());

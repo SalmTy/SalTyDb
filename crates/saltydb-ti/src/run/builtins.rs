@@ -675,7 +675,12 @@ impl<'db> Run<'db, '_> {
                     );
                 }
                 let all = spec.op == Builtin::CubeDataReservationReleaseAll;
-                if !all && !self.model().reservations(&cube).any(|r| r.same_address(&address)) {
+                // (Its own, or with the capability anyone's of that address.)
+                let any = !all && self.capability("ManageDataReservation");
+                let there = |r: &saltydb_core::reservation::Reservation| {
+                    r.same_address(&address) && (any || names_equal(&r.user, &user))
+                };
+                if !all && !self.model().reservations(&cube).any(there) {
                     return Ok(Val::Num(0.0));
                 }
                 self.direct(f, vec![Op::ReleaseData { cube, user, address, all }])?;
@@ -738,6 +743,10 @@ impl<'db> Run<'db, '_> {
                 void
             }
             Builtin::AssignClientPassword => {
+                let kept = self.env.hooks.as_ref().is_some_and(|h| h.keeps_own_password());
+                if kept && names_equal(&s(0), &self.env.user) {
+                    return minor("Signed in with an application token, a user's password is not set by a process.");
+                }
                 let Some(hash) = self.env.hash_password else { return minor("Passwords cannot be set here") };
                 let min = self.tx.database().config().security.password_minimum_length;
                 if s(1).chars().count() < min {
@@ -785,8 +794,12 @@ impl<'db> Run<'db, '_> {
             Builtin::AssignClientToGroup | Builtin::RemoveClientFromGroup => {
                 let model = self.model();
                 // A client or group that does not exist (yet) is ignored.
-                let Some(mut groups) = saltydb_core::security::Principal::for_user(&model, &s(0)).map(|p| p.groups)
-                else {
+                // (Either by an alias too, as any element.)
+                let client = model
+                    .control_id(saltydb_core::security::CLIENTS, &s(0))
+                    .and_then(|id| Some(model.dimension(saltydb_core::security::CLIENTS).ok()?.element_name(id)));
+                let user = client.and_then(|name| saltydb_core::security::Principal::for_user(&model, name));
+                let Some(mut groups) = user.map(|p| p.groups) else {
                     return void;
                 };
                 // (The group as the model finds it, whatever the spelling:

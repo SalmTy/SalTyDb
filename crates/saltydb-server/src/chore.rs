@@ -200,7 +200,7 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
                                 &chore,
                                 &principal().user,
                                 principal().admin,
-                                crate::process::refused_lately(&database, svc),
+                                Some(svc),
                             )?;
                             if failed {
                                 Err(Reply::error(500, "278", "Chore execution finished with errors."))
@@ -245,23 +245,29 @@ fn is_tasks(seg: &Segment) -> bool {
     seg.name.eq_ignore_ascii_case("Tasks")
 }
 
-/// Runs a chore as an administrator (startup chores).
-pub(crate) fn run_as_admin(db: &Arc<Database>, logs: &ErrorLogs, chore: &Chore) -> R<bool> {
-    run(db, logs, chore, "Admin", true, None)
+/// Whom a chore the server runs by itself is run for: the configured
+/// administrator (`Security.AdminUser`). (It was `Admin`, whoever that
+/// is where another is configured.)
+fn server_user(db: &Database) -> String {
+    crate::config::security(db).admin_user.clone()
 }
 
-/// Runs a chore and stores its tasks' error logs. Returns whether any task
-/// failed.
+/// Runs a chore as an administrator (startup chores).
+pub(crate) fn run_as_admin(db: &Arc<Database>, logs: &ErrorLogs, chore: &Chore) -> R<bool> {
+    run(db, logs, chore, &server_user(db), true, None)
+}
+
+/// Runs a chore (`asked_by`: for a request) and stores its tasks' error
+/// logs. Returns whether any task failed.
 fn run(
     db: &Arc<Database>,
     logs: &ErrorLogs,
     chore: &Chore,
     user: &str,
     security_access: bool,
-    refuse: Option<fn(&Op) -> bool>,
+    asked_by: Option<&crate::rest::Services>,
 ) -> R<bool> {
-    let mut env = crate::process::run_env(db, logs, user, security_access);
-    env.refuse = refuse;
+    let env = crate::process::run_env(db, logs, user, security_access, asked_by);
     let outcomes = ti::execute_chore(db, chore, &env).map_err(crate::process::ran)?;
     for t in &outcomes {
         if let Some(o) = &t.outcome {
@@ -323,8 +329,8 @@ pub fn spawn_scheduler(
                     continue;
                 }
                 // Listed (and cancellable) while it runs.
-                let registration =
-                    threads.register(db.name(), "Chore", "Admin", format!("Chore: {}", chore.name), None);
+                let user = server_user(&db);
+                let registration = threads.register(db.name(), "Chore", &user, format!("Chore: {}", chore.name), None);
                 // (Asked once listed: a stopping server waits for what is
                 // listed when it stops, and what is listed after sees this.)
                 if stopping.load(std::sync::atomic::Ordering::SeqCst) {
@@ -332,7 +338,7 @@ pub fn spawn_scheduler(
                 }
                 let result = {
                     let _token = saltydb_core::cancel::installed(Some(registration.info.token.clone()));
-                    run(&db, &logs, &chore, "Admin", true, None)
+                    run(&db, &logs, &chore, &user, true, None)
                 };
                 drop(registration);
                 if let Err(e) = result {
@@ -449,9 +455,11 @@ fn render_task(
     let mut out = select_props(m, opts.select.as_deref(), None);
     // A task's navigation properties: its process and the chore it is of
     // (`*` is both; one named beside `*` is shown as it is named).
+    // (A process the caller may not run is not there for them.)
+    let hidden = !crate::rest::principal().process_level(model, &t.process).can_read();
     let process = |options: &QueryOptions| match model.process(&t.process) {
-        Ok(p) => Value::Object(crate::process::render_selected(p, options)),
-        Err(_) => Value::Null,
+        Ok(p) if !hidden => Value::Object(crate::process::render_selected(p, options)),
+        _ => Value::Null,
     };
     let of = |options: &QueryOptions| {
         let mut m = Map::new();

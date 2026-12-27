@@ -109,9 +109,8 @@ impl<'a> Evaluator<'a> {
                 None => {
                     let name = names::main_hierarchy(d)?.name().to_string();
                     let h = self.hier_index(d, &name);
-                    let default = self
-                        .first_root_of(h, |_| true)
-                        .ok_or_else(|| err(format!("dimension '{}' is empty", d.name())))?;
+                    let default =
+                        self.first_root_of(h).ok_or_else(|| err(format!("dimension '{}' is empty", d.name())))?;
                     if self.secured && self.hidden(default) {
                         return self.hidden_cell();
                     }
@@ -456,18 +455,27 @@ impl<'a> Evaluator<'a> {
             return self.cube_tuple(cube, items, ctx);
         };
         let target = foreign.model.cube(cube)?.clone();
-        let mut there = Evaluator::new(&foreign.model, &target, self.opts, &*foreign.filter)?;
-        if let Some(source) = &foreign.source {
-            there = there.with_source(&**source);
-        }
         // (What is hidden there ends the formula here, or is taken as empty
         // here.)
-        there.in_formula = self.in_formula;
-        let v = self.foreign_cell(database, cube, &target, &mut there, items, ctx);
-        if there.hid {
+        let (opts, in_formula) = (self.opts, self.in_formula);
+        let make = || -> Result<Evaluator<'_>> {
+            let mut there = Evaluator::new(&foreign.model, &target, opts, &*foreign.filter)?;
+            if let Some(source) = &foreign.source {
+                there = there.with_source(&**source);
+            }
+            there.in_formula = in_formula;
+            Ok(there)
+        };
+        let (mut hid, mut taken) = (false, false);
+        let v = Evaluator::worked_out(make, |there| {
+            let v = self.foreign_cell(database, cube, &target, there, items, ctx);
+            (hid, taken) = (there.hid, there.taken_empty.get() > 0);
+            v
+        });
+        if hid {
             return self.hidden_cell();
         }
-        if there.taken_empty.get() > 0 {
+        if taken {
             self.take_empty();
         }
         v
@@ -487,7 +495,7 @@ impl<'a> Evaluator<'a> {
             let dim = there.dims[p].clone();
             // (Where the default member there is hidden from the user: see
             // `cube_tuple_cell`.)
-            if there.secured && there.first_root_of(c[p].h, |_| true) != Some(c[p]) {
+            if there.secured && there.first_root_of(c[p].h) != Some(c[p]) {
                 c[p] = there.nowhere(c[p].h);
             }
             let Some(m) = self.member_left_out(dim.name(), ctx)? else { continue };

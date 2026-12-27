@@ -633,7 +633,11 @@ struct Work {
     max_batch: usize,
     batch_parallel: Option<bool>,
     identity: crate::auth::Identity,
+    /// What it signed in with.
+    means: crate::auth::Means,
     session: Option<String>,
+    /// Where the request came from.
+    peer: Option<std::net::IpAddr>,
     conditions: rest::Conditions,
 }
 
@@ -651,9 +655,12 @@ impl Work {
                 ..Default::default()
             },
             cluster: self.registry.cluster.clone(),
+            principal: principal_of(&self.hosted.db, &self.identity.user),
             identity: self.identity.clone(),
+            means: self.means.clone(),
             sessions: Some(self.hosted.sessions.clone()),
             session: self.session.clone(),
+            peer: self.peer,
             error_logs: self.hosted.error_logs.clone(),
             debug_sessions: self.hosted.debug_sessions.clone(),
             session_subsets: self.hosted.session_subsets.clone(),
@@ -853,8 +860,8 @@ async fn respond(
                 // Who asks, before anything of the request is taken in (a
                 // caller without credentials does not get its body held:
                 // it is thrown away as it is read, see `discarding`).
-                let (identity, new_session) = match authenticate(hosted, headers, peer).await {
-                    crate::auth::Outcome::Allowed { identity, new_session } => (identity, new_session),
+                let (identity, means, new_session) = match authenticate(hosted, headers, peer).await {
+                    crate::auth::Outcome::Allowed { identity, means, new_session } => (identity, means, new_session),
                     crate::auth::Outcome::Denied(reply) => return discarding(body, response_of(reply)).await,
                 };
                 // A document's content goes to a file as it arrives (not
@@ -933,7 +940,9 @@ async fn respond(
                         max_batch: registry.config.server.max_batch_requests,
                         batch_parallel: prefers_batch(headers),
                         identity,
+                        means,
                         session,
+                        peer,
                         conditions: rest::Conditions {
                             if_match: joined(headers, header::IF_MATCH),
                             if_none_match: joined(headers, header::IF_NONE_MATCH),

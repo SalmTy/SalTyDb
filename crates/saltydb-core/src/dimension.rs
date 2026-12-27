@@ -983,6 +983,37 @@ impl Hierarchy {
         })
     }
 
+    /// The members of `among` counted as `instances` counts all of them,
+    /// in the hierarchy they make by themselves: one with no parent among
+    /// them is a root.
+    pub fn places_among(&self, among: &rustc_hash::FxHashSet<ElementId>) -> usize {
+        let parents = |e: ElementId| self.parents(e).iter().copied().filter(|p| among.contains(p));
+        if !among.iter().any(|e| self.parents(*e).len() > 1 && parents(*e).nth(1).is_some()) {
+            return among.len();
+        }
+        // Each one's places are those of its parents, worked out first.
+        let mut places: rustc_hash::FxHashMap<ElementId, usize> = Default::default();
+        let mut total = 0usize;
+        for &from in among {
+            let mut stack = vec![from];
+            while let Some(&e) = stack.last() {
+                if places.contains_key(&e) {
+                    stack.pop();
+                    continue;
+                }
+                let before = stack.len();
+                stack.extend(parents(e).filter(|p| !places.contains_key(p)));
+                if stack.len() == before {
+                    let under: usize = parents(e).fold(0, |n, p| n.saturating_add(places[&p]));
+                    places.insert(e, under.max(1));
+                    total = total.saturating_add(under.max(1));
+                    stack.pop();
+                }
+            }
+        }
+        total
+    }
+
     /// Members in hierarchy order. (The type is told so that a caller can
     /// go through no members, its default, by the same code.)
     pub fn members(&self) -> std::iter::Copied<std::slice::Iter<'_, ElementId>> {
@@ -1300,6 +1331,17 @@ impl Dimension {
 
     pub fn element_type(&self, id: ElementId) -> ElementType {
         self.pool[id as usize].etype
+    }
+
+    /// An element of this dimension in the dimension as it is `now`: the one
+    /// of its name there, at the same id or another (`None`: it is gone).
+    pub fn element_in(&self, id: ElementId, now: &Dimension) -> Option<ElementId> {
+        self.element(id)?;
+        let name = self.element_name(id);
+        let of_the_name = |id: &ElementId| now.element(*id).is_some() && now.element_name(*id) == name;
+        Some(id)
+            .filter(of_the_name)
+            .or_else(|| now.hierarchies().find_map(|h| now.try_lookup_in(h, name)).filter(of_the_name))
     }
 
     /// The hierarchy named like the dimension (absent for a dimension

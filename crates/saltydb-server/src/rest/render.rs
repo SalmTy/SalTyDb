@@ -265,7 +265,7 @@ pub(crate) fn render_entity(model: &Model, node: &Node, opts: &QueryOptions) -> 
         (Node::Cell(cs, _), None) => Some(cs.cell_properties.iter().map(|p| (*p).to_string()).collect()),
         _ => None,
     };
-    let mut full = node.props_for(own.as_deref().or(opts.select.as_deref()));
+    let mut full = node.props_for(model, own.as_deref().or(opts.select.as_deref()));
     object_attributes(model, node, &mut full);
     model_props(model, node, &mut full);
     let mut out = Map::new();

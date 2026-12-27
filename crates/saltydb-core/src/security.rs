@@ -14,13 +14,19 @@
 //!   - while a security cube does not exist, the objects it would govern
 //!     are fully accessible; once it exists, objects without an entry for
 //!     any of the user's groups are `NONE`.
-//! * `DataAdmin` reads and writes every cube but the security cubes, every
-//!   element and every cell, whatever the security cubes say; `SecurityAdmin`
+//! * `DataAdmin` reads and writes every cube but the security cubes and
+//!   the attributes of users and groups (which it reads), every element
+//!   and every cell, whatever the security cubes say; `SecurityAdmin`
 //!   writes the security cubes, sees every element and lists every other
 //!   cube, whose values it is shown empty and read-only whatever its other
 //!   groups have on the cube, `DataAdmin` too (as on the reference server).
 //! * The built-in groups' rights are fixed: their cells in the cubes of
 //!   group rights take no value (see `fixed_group_right`).
+//! * While there is no `}ElementSecurity_}Clients`, an ordinary user (one
+//!   in `OperationsAdmin` too) sees of the users themselves alone, with
+//!   `WRITE`; once there is one, what it gives, as any other dimension's.
+//!   The groups are found over REST by these administrators alone, and are
+//!   named to all by queries.
 //! * The security cubes themselves: `SecurityAdmin` writes them; with
 //!   `Security.SecurityCubesByRights` (the default) `DataAdmin` reads them
 //!   and everyone else has what `}CubeSecurity` gives, as on the reference
@@ -33,12 +39,17 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use crate::cube::Cube;
-use crate::dimension::ElementId;
+use crate::dimension::{Dimension, ElementId, Hierarchy};
 use crate::model::Model;
 use crate::name::NameKey;
 use crate::value::CellValue;
 
+mod passwords;
+mod shape;
 pub mod work;
+pub use passwords::common_password;
+pub(crate) use shape::warn_of_misshapen;
+pub use shape::{keep_shape, misshapen_cubes};
 
 pub const CLIENTS: &str = "}Clients";
 pub const GROUPS: &str = "}Groups";
@@ -143,6 +154,13 @@ pub const APPLICATION_ENTRIES: &str = "}ApplicationEntries";
 pub const CUBE_SECURITY: &str = "}CubeSecurity";
 pub const DIMENSION_SECURITY: &str = "}DimensionSecurity";
 pub const ELEMENT_SECURITY_PREFIX: &str = "}ElementSecurity_";
+
+/// Whether elements of a dimension may be hidden from an ordinary user:
+/// those of one with element security, and the users in any case (see
+/// `Principal::themselves_alone`).
+pub fn secures_elements(model: &Model, dimension: &str) -> bool {
+    names_equal(dimension, CLIENTS) || model.cube(&format!("{ELEMENT_SECURITY_PREFIX}{dimension}")).is_ok()
+}
 pub const PROCESSES: &str = "}Processes";
 pub const PROCESS_SECURITY: &str = "}ProcessSecurity";
 pub const CHORES: &str = "}Chores";
@@ -174,6 +192,16 @@ pub fn builtin_group_named(model: &Model, name: &str) -> Option<&'static str> {
         let groups = model.dimension(GROUPS).ok()?;
         own(groups.element_name(groups.lookup_default(name)?))
     })
+}
+
+/// The group of this name as a model has it, whatever the case and the
+/// spaces, and never by an alias (whoever writes the attributes of
+/// `}Groups` names an alias): for names that come from outside, as an
+/// identity provider's groups do.
+pub fn group_named<'m>(model: &'m Model, name: &str) -> Option<&'m str> {
+    let groups = model.dimension(GROUPS).ok()?;
+    let id = groups.try_lookup_in(groups.default_hierarchy()?, name)?;
+    Some(groups.element_name(id)).filter(|n| crate::name::names_equal(n, name))
 }
 
 /// Whether a name means the group `ADMIN` in a model (see
@@ -212,7 +240,17 @@ fn is_security_dimension(dimension: &str) -> bool {
     [CLIENTS, GROUPS].iter().any(|d| crate::name::names_equal(d, dimension))
 }
 
-fn is_security_attribute_cube(cube: &str) -> bool {
+/// Whether a dimension's elements are what the security cubes know users
+/// by: the capabilities, the properties of users, the overlays. (An element
+/// taken out of one takes the cells over it: what they denied is lifted.)
+fn is_dimension_of_rights(dimension: &str) -> bool {
+    [CLIENT_PROPERTIES, FEATURES, PERMISSIONS, OVERLAY_DIMENSION, APPLICATION_ENTRIES]
+        .iter()
+        .any(|d| crate::name::names_equal(d, dimension))
+}
+
+/// Whether a cube holds the attributes of the users or of the groups.
+pub fn is_security_attribute_cube(cube: &str) -> bool {
     crate::name::with_key(cube, |k| {
         crate::name::with_key(crate::cube::ATTRIBUTES_PREFIX, |p| k.strip_prefix(p)).is_some_and(is_security_dimension)
     })
@@ -222,11 +260,23 @@ fn is_security_attribute_cube(cube: &str) -> bool {
 /// memberships (the elements, hierarchies and attributes of `}Clients` and
 /// `}Groups` included), application tokens, and the security cubes (their
 /// cells, rules, the cubes themselves). What a process without security
-/// access (`HasSecurityAccess`) may not do, by whichever function. Names
-/// are compared as the model resolves them (case and spaces ignored).
+/// access (`HasSecurityAccess`) may not do, by whichever function. (An
+/// element taken out of a dimension of rights counts too, and one made a
+/// total: the cells over it go.) Names are compared as the model resolves them (case and spaces ignored).
 pub fn touches_security(op: &crate::Op) -> bool {
     use crate::Op;
     match op {
+        Op::DeleteDimension { name: dimension }
+        | Op::DeleteHierarchy { dimension, .. }
+        | Op::DeleteElement { dimension, .. }
+        | Op::DetachElement { dimension, .. }
+        | Op::ReleaseElements { dimension }
+        | Op::ReplaceHierarchy { dimension, .. }
+        | Op::AddEdge { dimension, .. }
+            if is_dimension_of_rights(dimension) =>
+        {
+            true
+        }
         Op::CreateUser { .. }
         | Op::UpdateUser { .. }
         | Op::DeleteUser { .. }
@@ -264,6 +314,113 @@ pub fn touches_security(op: &crate::Op) -> bool {
         Op::Addressed { op, .. } => touches_security(op),
         _ => false,
     }
+}
+
+/// Whether a change of the model is a change of the users, the groups or
+/// the security cubes, which data administrators (who change the model) do
+/// not make: the elements and hierarchies of `}Clients` and `}Groups`, an
+/// element taken out of the dimensions of rights, a security cube made
+/// (until rights are written in it, it hides what it is for from
+/// everybody), its rules, its clearing and its deletion, and the attributes
+/// of `}Clients` and `}Groups`, by their definitions or by the rules of
+/// their cube. (Cells are asked about as cells are.) Whoever manages
+/// security too (`manages_security`) may make a security cube, change the
+/// rules of one or delete it, but not change those of the two that say who
+/// is an administrator and who may sign in, nor delete them; and defines
+/// attributes of users and groups.
+pub fn is_administrators_change(op: &crate::Op, manages_security: bool) -> bool {
+    use crate::Op;
+    match op {
+        Op::SetRules { cube, .. } | Op::ClearCube { cube } | Op::DeleteCube { name: cube } => {
+            let who = [CLIENT_GROUPS, CLIENT_PROPERTIES].iter().any(|c| crate::name::names_equal(c, cube));
+            (is_security_cube(cube) && (who || !manages_security))
+                || (is_security_attribute_cube(cube) && !manages_security)
+        }
+        Op::AddAttribute { .. }
+        | Op::PlaceAttribute { .. }
+        | Op::DeleteAttribute { .. }
+        | Op::SetAttribute { .. }
+        | Op::CreateCube { .. } => touches_security(op) && !manages_security,
+        Op::Addressed { op, .. } => is_administrators_change(op, manages_security),
+        op => touches_security(op),
+    }
+}
+
+/// The users whose account cells of `}ClientProperties` enable or disable
+/// (`IsDisabled`): the name, and whether the user is enabled then.
+pub fn enabled_by(model: &Model, cube: &str, cells: &[crate::ops::CellWrite]) -> Vec<(String, bool)> {
+    if !crate::name::names_equal(cube, CLIENT_PROPERTIES) {
+        return Vec::new();
+    }
+    let (Ok(clients), Ok(props)) = (model.dimension(CLIENTS), model.dimension(CLIENT_PROPERTIES)) else {
+        return Vec::new();
+    };
+    let Some(disabled) = props.lookup_default("IsDisabled") else { return Vec::new() };
+    cells
+        .iter()
+        .filter(|c| c.coords.len() == 2 && c.coords[1] == disabled && clients.element(c.coords[0]).is_some())
+        .map(|c| (clients.element_name(c.coords[0]).to_string(), c.value.as_number().unwrap_or(0.0) == 0.0))
+        .collect()
+}
+
+/// The properties of users that clearing `}ClientProperties` leaves as they
+/// are: what the server keeps with the user itself and shows here (whether
+/// they are disabled, when their password was set), and what it refuses
+/// them by this cell alone (`ReadOnlyUser`). Cleared, the first two were not
+/// as the user is, and the third let a read-only user write.
+const KEPT_WHEN_CLEARED: [&str; 3] = ["ReadOnlyUser", "PasswordLastTimeUpdated", "IsDisabled"];
+
+/// Whether a cell is one that a clear leaves as it is (see
+/// `KEPT_WHEN_CLEARED`): asked of many cells of one cube, so worked out
+/// once. `None`: every cell of the cube is cleared.
+pub fn kept_when_cleared(model: &Model, cube: &str) -> Option<impl Fn(&[ElementId]) -> bool> {
+    if !names_equal(cube, CLIENT_PROPERTIES) {
+        return None;
+    }
+    let kept: Vec<ElementId> =
+        KEPT_WHEN_CLEARED.iter().filter_map(|p| model.control_id(CLIENT_PROPERTIES, p)).collect();
+    Some(move |cell: &[ElementId]| cell.get(1).is_some_and(|p| kept.contains(p)))
+}
+
+/// The cells of `}ClientProperties` to write again after a clear of it
+/// (see `KEPT_WHEN_CLEARED`): of a disabled user `IsDisabled` whatever the
+/// cell said, so that no clear enables one, but where the transaction has
+/// written the cell (`written`), whose users follow as it commits. (One a
+/// rule gives is not written: it is as it was. Nor is one at a total of
+/// users, whose value is that of the users under it: written, it was
+/// refused, and the clear with it.)
+pub(crate) fn cells_kept(
+    model: &Model,
+    written: impl Fn(&[ElementId]) -> bool,
+) -> crate::Result<Vec<crate::ops::CellWrite>> {
+    let cube = model.cube(CLIENT_PROPERTIES)?;
+    let clients = model.dimension(CLIENTS)?;
+    let mut out = Vec::new();
+    let totals = |u: &ElementId| clients.element_type(*u) == crate::ElementType::Consolidated;
+    for u in clients.default_hierarchy().into_iter().flat_map(|h| h.members()).filter(|u| !totals(u)) {
+        let disabled = model.user(clients.element_name(u)).map(|user| !user.enabled);
+        for property in KEPT_WHEN_CLEARED {
+            let Some(p) = model.control_id(CLIENT_PROPERTIES, property) else { continue };
+            let coords = vec![u, p];
+            if model.rule_applies(cube, &coords)? {
+                continue;
+            }
+            let value = match (model.read_cell(cube, &coords)?, property) {
+                (CellValue::Number(n), "IsDisabled")
+                    if disabled.is_some_and(|d| d != (n != 0.0)) && !written(&coords) =>
+                {
+                    CellValue::Number(f64::from(n == 0.0))
+                }
+                (value, _) => value,
+            };
+            let empty = matches!(&value, CellValue::Number(n) if *n == 0.0)
+                || matches!(&value, CellValue::String(t) if t.is_empty());
+            if !empty {
+                out.push(crate::ops::CellWrite { coords, value });
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Refuses an operation that would take a built-in group out of the groups
@@ -445,6 +602,9 @@ pub struct ApiToken {
 pub struct Principal {
     pub user: String,
     pub groups: Vec<String>,
+    /// Those of `groups` that a provider's token gives with this sign-in
+    /// alone: they are not among the memberships of the database.
+    pub given: Vec<String>,
     /// Bypasses every check (ADMIN group, or security disabled).
     pub admin: bool,
     /// In `DataAdmin` (see `cube_rights`, `cell_security`).
@@ -458,10 +618,16 @@ pub struct Principal {
     /// Rights per cube, and whether its values are masked (see
     /// `masks_values`).
     cubes: RefCell<HashMap<NameKey, (Level, bool)>>,
+    /// Whether the cells of a cube are the user's to read (see
+    /// `reads_cells`).
+    whole: RefCell<HashMap<NameKey, bool>>,
     dimensions: RefCell<HashMap<NameKey, Level>>,
     /// Rights on processes and on chores (see `ListedRights`).
     processes: RefCell<ListedRights>,
     chores: RefCell<ListedRights>,
+    /// What the user sees of the hierarchies counted so far, each by its
+    /// members' depths, which are made anew when it changes (see `seen_in`).
+    counted: RefCell<Vec<(std::sync::Arc<Vec<u32>>, std::sync::Arc<Seen>)>>,
     /// The user's groups as elements of `}Groups`, for the `}Groups`
     /// dimension they were looked up in (by its address).
     group_ids: RefCell<Option<(usize, std::sync::Arc<[ElementId]>)>>,
@@ -609,6 +775,17 @@ fn untold(model: &Model, cube: &Cube) -> bool {
     broken
 }
 
+/// What a user sees of a hierarchy with elements hidden from them (see
+/// `Principal::seen_in`).
+#[derive(Default, Debug)]
+pub struct Seen {
+    /// The members they read, each counted once per place under parents
+    /// they read (once where they read none of its parents).
+    pub places: usize,
+    /// How many of them each level has, down to the deepest that has one.
+    pub levels: Vec<usize>,
+}
+
 /// One user's rights on the elements of one dimension, worked out as they
 /// are asked for.
 #[derive(Default, Debug)]
@@ -617,8 +794,14 @@ struct ElementRights {
     cube: Option<std::sync::Arc<Cube>>,
     /// The cube's data version before any of them was read.
     version: u64,
+    /// Of the users: that they see themselves alone, and which one that is
+    /// (see `Principal::themselves_alone`).
+    own: Option<Option<ElementId>>,
     /// Elements asked about cell by cell so far.
     asked: usize,
+    /// How often any was asked about (for the test).
+    #[cfg(test)]
+    checked: usize,
     /// Every element's level, from one pass over the security cube's stored
     /// cells (once many elements are asked about, and the cube has no
     /// rules); an element without an entry has `NONE`.
@@ -637,6 +820,12 @@ struct ElementRights {
 /// once the cells read so far come to an eighth of the rights stored.
 const ELEMENT_SCAN_AFTER: usize = 64;
 
+/// How often the elements of a hierarchy were gone through to count those a
+/// user sees (see `Principal::seen_in`; counted for the tests: not for a
+/// page of its elements).
+#[doc(hidden)]
+pub static HIERARCHIES_COUNTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl Principal {
     pub fn new(user: String, groups: Vec<String>, admin: bool) -> Principal {
         let member = |g: &str| groups.iter().any(|m| m.eq_ignore_ascii_case(g));
@@ -645,14 +834,17 @@ impl Principal {
         Principal {
             user,
             groups,
+            given: Vec::new(),
             admin,
             data_admin,
             every_element,
             elements: RefCell::new(HashMap::new()),
             cubes: RefCell::new(HashMap::new()),
+            whole: RefCell::new(HashMap::new()),
             dimensions: RefCell::new(HashMap::new()),
             processes: Default::default(),
             chores: Default::default(),
+            counted: RefCell::new(Vec::new()),
             group_ids: RefCell::new(None),
             cell_rights: RefCell::new(Vec::new()),
             home: None,
@@ -692,11 +884,17 @@ impl Principal {
         }
     }
 
-    /// The groups of a user, from `}ClientGroups`.
+    /// The groups of a user, from `}ClientGroups`: the user of that name,
+    /// whatever the case and the spaces, and nobody by an alias. (Whoever
+    /// came with a name that is another user's alias, from an identity
+    /// provider or from a database whose users are trusted, was that user.)
     pub fn for_user(model: &Model, user: &str) -> Option<Principal> {
         let clients = model.dimension(CLIENTS).ok()?;
         let uid = clients.lookup_default(user)?;
         let name = clients.element_name(uid).to_string();
+        if !crate::name::names_equal(&name, user) {
+            return None;
+        }
         let mut groups = Vec::new();
         if let (Ok(cube), Ok(gdim)) = (model.cube(CLIENT_GROUPS), model.dimension(GROUPS)) {
             // Only the user's stored memberships (models can have thousands of
@@ -827,6 +1025,25 @@ impl Principal {
         self.cube_rights(model, cube).0
     }
 
+    /// Whether the user may read cells of a cube at all: the cube, and each
+    /// of its dimensions. A cube over a dimension hidden from them is
+    /// listed by its own right, and answers no query, no view and no cell,
+    /// as on the reference server: any cell of it is at an element they may
+    /// not know of. (Element security does not reach the administrators,
+    /// nor does this.)
+    pub fn reads_cells(&self, model: &Model, cube: &Cube) -> bool {
+        if self.admin {
+            return true;
+        }
+        if let Some(whole) = crate::name::with_key(cube.name(), |k| self.whole.borrow().get(k).copied()) {
+            return whole;
+        }
+        let whole = self.cube_level(model, cube.name()).can_read()
+            && (self.every_element || cube.dimensions().iter().all(|d| self.dimension_level(model, d).can_read()));
+        self.whole.borrow_mut().insert(NameKey::new(cube.name()), whole);
+        whole
+    }
+
     /// Whether a cube the user lists and reads shows them no values: any
     /// cube but the security cubes, to a security administrator, whatever
     /// its other groups have on it in `}CubeSecurity` (cells shown empty
@@ -843,8 +1060,10 @@ impl Principal {
         self.every_element
     }
 
-    /// Whether an element of `model` may be hidden from the user: never
-    /// where nothing says who sees what (no element security cube). Asked
+    /// Whether element security may hide an element of `model` from the
+    /// user: never where nothing says who sees what (no element security
+    /// cube); the other users, hidden without one, are asked about by their
+    /// dimension (see `restricts_dimension`). Asked
     /// of the very model the elements are asked about: a transaction's has
     /// the cube it made. (Everybody but administrators was taken to be
     /// kept from some elements, and a query that wants the first few of a
@@ -853,9 +1072,11 @@ impl Principal {
         !self.every_element && model.secures_elements()
     }
 
-    /// The same of one dimension's elements.
+    /// Whether elements of one dimension may be hidden from the user: of
+    /// one with element security, and of the users in any case (see
+    /// `themselves_alone`).
     pub fn restricts_dimension(&self, model: &Model, dimension: &str) -> bool {
-        self.restricts_elements(model) && model.cube(&format!("{ELEMENT_SECURITY_PREFIX}{dimension}")).is_ok()
+        !self.every_element && secures_elements(model, dimension)
     }
 
     fn cube_rights(&self, model: &Model, cube: &str) -> (Level, bool) {
@@ -901,6 +1122,12 @@ impl Principal {
             };
             return (level, false);
         }
+        // The attributes of the users and of the groups: read-only to
+        // `DataAdmin`, as who they are is not its to change, whatever an
+        // entry of another of its groups gives.
+        if self.data_admin && !security_admin && is_security_attribute_cube(cube) {
+            return (Level::Read, false);
+        }
         match entry {
             // `SecurityAdmin`: listed and read with no values, whatever its
             // other groups have on the cube (`READ`, `WRITE`), `DataAdmin`
@@ -924,13 +1151,13 @@ impl Principal {
         self.listed_level(model, &self.processes, PROCESS_SECURITY, PROCESSES, process)
     }
 
-    /// Whether the user may read a cell: the cube, each element of the
-    /// cell, then cell security (an administrator every cell).
+    /// Whether the user may read a cell: the cube and its dimensions, each
+    /// element of the cell, then cell security (an administrator every cell).
     pub fn cell_access(&self, model: &Model, cube: &Cube, coords: &[ElementId]) -> Result<(), CellDenial> {
         if self.admin {
             return Ok(());
         }
-        if !self.cube_level(model, cube.name()).can_read() {
+        if !self.reads_cells(model, cube) {
             return Err(CellDenial::Cube);
         }
         let dims = model.cube_dimensions(cube).map_err(|_| CellDenial::Arity)?;
@@ -1060,7 +1287,9 @@ impl Principal {
         level
     }
 
-    /// Rights on a dimension.
+    /// Rights on a dimension. A dimension of attributes
+    /// (`}ElementAttributes_<dim>`), which no right can be written for, is
+    /// hidden with the dimension its elements are the attributes of.
     pub fn dimension_level(&self, model: &Model, dim: &str) -> Level {
         if self.admin {
             return Level::Admin;
@@ -1071,7 +1300,14 @@ impl Principal {
         let level = match (model.cube(DIMENSION_SECURITY), model.dimension(DIMENSIONS)) {
             (Ok(sec), Ok(dims)) => match dims.lookup_default(dim) {
                 Some(id) => self.level_in(model, sec, id, Level::Admin),
-                None if dim.starts_with('}') => Level::Read,
+                None if dim.starts_with('}') => match crate::cube::is_attribute_object_name(dim) {
+                    true if !self.every_element
+                        && !self.dimension_level(model, &dim[crate::cube::ATTRIBUTES_PREFIX.len()..]).can_read() =>
+                    {
+                        Level::None
+                    }
+                    _ => Level::Read,
+                },
                 None => Level::None,
             },
             _ => Level::Write,
@@ -1080,9 +1316,108 @@ impl Principal {
         level
     }
 
+    /// The counts of a hierarchy as the user sees it: none of a dimension
+    /// they may not read, without the elements hidden from them elsewhere.
+    /// `None`: nothing of it is hidden (nor is anything counted then).
+    /// Counted once a request, from the rights as they are read for a
+    /// listing of the elements.
+    pub fn seen_in(&self, model: &Model, d: &Dimension, h: &Hierarchy) -> Option<std::sync::Arc<Seen>> {
+        if self.every_element {
+            return None;
+        }
+        if !self.dimension_level(model, d.name()).can_read() {
+            return Some(Default::default());
+        }
+        if !secures_elements(model, d.name()) {
+            return None;
+        }
+        let depths = h.depth_table();
+        if let Some((_, seen)) = self.counted.borrow().iter().find(|(k, _)| std::sync::Arc::ptr_eq(k, &depths)) {
+            return Some(seen.clone());
+        }
+        HIERARCHIES_COUNTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // (A hierarchy as a kept cellset has it: each element as the one of
+        // its name now.)
+        let now = model.dimension(d.name()).ok().filter(|now| now.version() != d.version());
+        let readable: rustc_hash::FxHashSet<ElementId> = match self.themselves_alone(model, d.name()) {
+            Some(own) if now.is_none() => own.filter(|e| h.index_of(*e).is_some()).into_iter().collect(),
+            _ => h
+                .members()
+                .filter(|&e| {
+                    let id = now.map_or(Some(e), |now| d.element_in(e, now));
+                    id.is_some_and(|id| self.element_allows(model, d.name(), id, Level::Read))
+                })
+                .collect(),
+        };
+        let mut levels = Vec::new();
+        for e in &readable {
+            let Some(at) = depths.get(*e as usize).filter(|at| **at != u32::MAX).map(|at| *at as usize) else {
+                continue;
+            };
+            if levels.len() <= at {
+                levels.resize(at + 1, 0);
+            }
+            levels[at] += 1;
+        }
+        let seen = std::sync::Arc::new(Seen { places: h.places_among(&readable), levels });
+        self.counted.borrow_mut().push((depths, seen.clone()));
+        Some(seen)
+    }
+
+    /// Of the dimension of the users, while no element security is made for
+    /// it: the user, the one element an ordinary user sees of it (`None`
+    /// within: they are none of the users there). `None` for any other
+    /// dimension, and for whoever sees every element.
+    fn themselves_alone(&self, model: &Model, dim: &str) -> Option<Option<ElementId>> {
+        if self.every_element || !names_equal(dim, CLIENTS) {
+            return None;
+        }
+        if model.cube(&format!("{ELEMENT_SECURITY_PREFIX}{dim}")).is_ok() {
+            return None;
+        }
+        // (Not another user of whom their name is an alias.)
+        let clients = model.dimension(CLIENTS).ok()?;
+        Some(clients.lookup_default(&self.user).filter(|e| names_equal(clients.element_name(*e), &self.user)))
+    }
+
+    /// The first element of a hierarchy the user sees, a root before any
+    /// other: what stands for a dimension a query does not name. (Of the
+    /// users it is themselves: they are not gone through for it.)
+    pub fn first_seen(&self, model: &Model, d: &Dimension, h: &Hierarchy) -> Option<ElementId> {
+        if let Some(own) = self.themselves_alone(model, d.name()) {
+            return own.filter(|e| h.index_of(*e).is_some());
+        }
+        let seen = |e: &ElementId| self.element_allows(model, d.name(), *e, Level::Read);
+        h.roots().find(seen).or_else(|| h.members().find(seen))
+    }
+
+    /// Whether the user finds a dimension over REST: one they may read, but
+    /// not that of the groups, nor their attributes, as on the reference
+    /// server, where only its queries name the groups to everybody. (No
+    /// element security is made for them: its cube would be over
+    /// `}Groups` twice.)
+    pub fn finds_dimension(&self, model: &Model, dim: &str) -> bool {
+        let of = match crate::cube::is_attribute_object_name(dim) {
+            true => &dim[crate::cube::ATTRIBUTES_PREFIX.len()..],
+            false => dim,
+        };
+        self.dimension_level(model, dim).can_read() && (self.every_element || !names_equal(of, GROUPS))
+    }
+
     /// Rights on an element of a dimension (shared by its hierarchies).
     pub fn element_level(&self, model: &Model, dim: &str, element: ElementId) -> Level {
         self.element_rights(model, dim, element, Level::Admin)
+    }
+
+    /// Whether the user may lock an element. A security administrator sees
+    /// every element, but is given the right to lock one as anyone is.
+    pub fn may_lock_element(&self, model: &Model, dim: &str, element: ElementId) -> bool {
+        if !self.every_element || self.can_change_model() {
+            return self.element_level(model, dim, element).can_lock();
+        }
+        model
+            .cube(&format!("{ELEMENT_SECURITY_PREFIX}{dim}"))
+            .is_ok_and(|c| self.level_in(model, c, element, Level::Lock).can_lock())
     }
 
     /// Whether the user has at least `need` on an element: the groups are
@@ -1097,7 +1432,7 @@ impl Principal {
     /// written since (`None`: the elements are not secured).
     pub fn element_security(&self, model: &Model, dim: &str) -> Option<(std::sync::Arc<Cube>, u64)> {
         let mut all = self.elements.borrow_mut();
-        let rights = rights_of(&mut all, model, dim);
+        let rights = self.rights_of(&mut all, model, dim);
         rights.cube.clone().map(|c| (c, rights.version))
     }
 
@@ -1109,8 +1444,17 @@ impl Principal {
         }
         work::Asked::count(&self.asked.elements, 1);
         let mut all = self.elements.borrow_mut();
-        let rights = rights_of(&mut all, model, dim);
-        let Some(cube) = rights.cube.clone() else { return Level::Write };
+        let rights = self.rights_of(&mut all, model, dim);
+        #[cfg(test)]
+        {
+            rights.checked += 1;
+        }
+        let Some(cube) = rights.cube.clone() else {
+            return match rights.own {
+                Some(own) if own != Some(element) => Level::None,
+                _ => Level::Write,
+            };
+        };
         if let Some(table) = &rights.table {
             return table.get(&element).copied().unwrap_or(Level::None);
         }
@@ -1164,16 +1508,22 @@ impl Principal {
         rights.known.insert(element, (level, enough == Level::Admin || level < enough));
         level
     }
-}
 
-/// What is known of a user's rights on the elements of a dimension.
-fn rights_of<'a>(all: &'a mut HashMap<NameKey, ElementRights>, model: &Model, dim: &str) -> &'a mut ElementRights {
-    match crate::name::with_key(dim, |k| all.contains_key(k)) {
-        true => crate::name::with_key(dim, |k| all.get_mut(k).expect("present")),
-        false => {
-            let cube = model.cube(&format!("{ELEMENT_SECURITY_PREFIX}{dim}")).ok().cloned();
-            let version = cube.as_ref().map_or(0, |c| c.data_version());
-            all.entry(NameKey::new(dim)).or_insert(ElementRights { cube, version, ..Default::default() })
+    /// What is known of the user's rights on the elements of a dimension.
+    fn rights_of<'a>(
+        &self,
+        all: &'a mut HashMap<NameKey, ElementRights>,
+        model: &Model,
+        dim: &str,
+    ) -> &'a mut ElementRights {
+        match crate::name::with_key(dim, |k| all.contains_key(k)) {
+            true => crate::name::with_key(dim, |k| all.get_mut(k).expect("present")),
+            false => {
+                let cube = model.cube(&format!("{ELEMENT_SECURITY_PREFIX}{dim}")).ok().cloned();
+                let version = cube.as_ref().map_or(0, |c| c.data_version());
+                let own = self.themselves_alone(model, dim);
+                all.entry(NameKey::new(dim)).or_insert(ElementRights { cube, version, own, ..Default::default() })
+            }
         }
     }
 }
@@ -1700,9 +2050,24 @@ impl crate::mdx::MemberFilter for ElementFilter<'_> {
         self.principal.restricts_dimension(self.model, dimension)
     }
 
+    fn first_visible(&self, d: &Dimension, h: &Hierarchy) -> Option<ElementId> {
+        self.on_its_thread_when_asked();
+        self.principal.first_seen(self.model, d, h)
+    }
+
     fn cube_readable(&self, cube: &Cube) -> bool {
         self.on_its_thread_when_asked();
-        self.principal.cube_level(self.model, cube.name()).can_read()
+        self.principal.reads_cells(self.model, cube)
+    }
+
+    fn dimension_readable(&self, dimension: &str) -> bool {
+        self.on_its_thread_when_asked();
+        self.principal.dimension_level(self.model, dimension).can_read()
+    }
+
+    fn deepest_level(&self, d: &Dimension, h: &Hierarchy) -> Option<u32> {
+        self.on_its_thread_when_asked();
+        self.principal.seen_in(self.model, d, h).map(|s| s.levels.len() as u32)
     }
 
     fn cube_masked(&self, cube: &Cube) -> bool {
@@ -1742,166 +2107,74 @@ impl crate::mdx::MemberFilter for ElementFilter<'_> {
     }
 }
 
-/// The passwords tried first by anyone guessing one: the heads of the
-/// lists of passwords found in breaches, and the ones products ship with.
-/// Sorted, in lower case.
-const COMMON_PASSWORDS: &[&str] = &[
-    "000000",
-    "111111",
-    "11111111",
-    "112233",
-    "121212",
-    "123123",
-    "123321",
-    "1234",
-    "12345",
-    "123456",
-    "1234567",
-    "12345678",
-    "123456789",
-    "1234567890",
-    "12345678910",
-    "123456789a",
-    "123456a",
-    "123qwe",
-    "131313",
-    "159753",
-    "1q2w3e",
-    "1q2w3e4r",
-    "1q2w3e4r5t",
-    "1qaz2wsx",
-    "555555",
-    "654321",
-    "666666",
-    "696969",
-    "777777",
-    "7777777",
-    "888888",
-    "987654321",
-    "a123456",
-    "aaaaaa",
-    "abc123",
-    "abcd1234",
-    "access",
-    "admin",
-    "admin1",
-    "admin123",
-    "administrator",
-    "amanda",
-    "andrew",
-    "apple",
-    "asdfgh",
-    "asdfghjkl",
-    "ashley",
-    "austin",
-    "baseball",
-    "batman",
-    "biteme",
-    "buster",
-    "changeme",
-    "charlie",
-    "cheese",
-    "chelsea",
-    "computer",
-    "dallas",
-    "daniel",
-    "default",
-    "dragon",
-    "flower",
-    "football",
-    "freedom",
-    "george",
-    "ginger",
-    "guest",
-    "harley",
-    "hello",
-    "hello123",
-    "hockey",
-    "hunter",
-    "iloveyou",
-    "jennifer",
-    "jessica",
-    "jordan",
-    "joshua",
-    "killer",
-    "letmein",
-    "login",
-    "love",
-    "maggie",
-    "master",
-    "matrix",
-    "matthew",
-    "michael",
-    "michelle",
-    "monkey",
-    "mustang",
-    "nicole",
-    "p@ssw0rd",
-    "p@ssword",
-    "pass",
-    "pass123",
-    "passw0rd",
-    "password",
-    "password!",
-    "password1",
-    "password12",
-    "password123",
-    "pepper",
-    "princess",
-    "q1w2e3r4",
-    "qazwsx",
-    "qwe123",
-    "qwerty",
-    "qwerty1",
-    "qwerty123",
-    "qwertyuiop",
-    "ranger",
-    "robert",
-    "root",
-    "secret",
-    "shadow",
-    "soccer",
-    "starwars",
-    "summer",
-    "sunshine",
-    "superman",
-    "taylor",
-    "test",
-    "test123",
-    "thomas",
-    "thunder",
-    "tigger",
-    "toor",
-    "trustno1",
-    "welcome",
-    "welcome1",
-    "welcome123",
-    "yankees",
-    "zaq12wsx",
-    "zxcvbn",
-    "zxcvbnm",
-];
-
-/// Whether a password is one of those tried first by anyone guessing
-/// (`Security.PasswordDenyCommon`): in any case of letters, and with
-/// nothing around it.
-pub fn common_password(password: &str) -> bool {
-    let lower = password.trim().to_lowercase();
-    COMMON_PASSWORDS.binary_search(&lower.as_str()).is_ok()
-}
-
 #[cfg(test)]
-mod common_password_tests {
+mod users_tests {
     use super::*;
+    use crate::{Database, DatabaseConfig, ElementType, Op};
 
+    const USERS: usize = 400;
+
+    /// What a query of a cube of each user's settings asks of the users
+    /// does not grow with them, for the last of them as for the first.
     #[test]
-    fn the_list_is_searched_as_it_is_sorted() {
-        assert!(COMMON_PASSWORDS.windows(2).all(|w| w[0] < w[1]), "sorted, none twice");
-        for known in ["password", "PASSWORD", " Qwerty123 ", "123456", "zxcvbnm", "000000"] {
-            assert!(common_password(known), "{known}");
+    fn a_query_that_names_no_user_asks_about_oneself_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = DatabaseConfig::in_dir("db", dir.path());
+        c.storage.sync_mode = crate::config::SyncMode::Never;
+        let db = Database::open(c).unwrap();
+        let user = |n: usize| Op::CreateUser {
+            name: format!("u{n}"),
+            friendly_name: None,
+            password_hash: None,
+            enabled: true,
+        };
+        let mut ops: Vec<Op> = (0..USERS).map(user).collect();
+        for d in ["Gauge", "Pier"] {
+            ops.push(Op::CreateDimension { name: d.into() });
+            ops.push(Op::AddElement {
+                dimension: d.into(),
+                hierarchy: String::new(),
+                name: "Depth".into(),
+                element_type: ElementType::Numeric,
+            });
         }
-        for other in ["", "correct horse battery staple", "password-of-my-own", "12345678901"] {
-            assert!(!common_password(other), "{other}");
+        ops.push(Op::CreateCube { name: "Harbor".into(), dimensions: vec!["Pier".into(), "Gauge".into()] });
+        ops.push(Op::CreateCube { name: "Settings".into(), dimensions: vec![CLIENTS.into(), "Gauge".into()] });
+        db.execute(ops).unwrap();
+        let model = db.model();
+        let cube = model.cube("Settings").unwrap();
+        let cells = (0..USERS)
+            .map(|n| crate::CellWrite {
+                coords: model.resolve(cube, &[format!("u{n}").as_str().into(), "Depth".into()]).unwrap(),
+                value: CellValue::Number(n as f64 + 1.0),
+            })
+            .collect();
+        db.execute(vec![Op::WriteCells { cube: "Settings".into(), cells }]).unwrap();
+        let model = db.model();
+        let queries = [
+            "SELECT {[Gauge].[Gauge].[Depth]} ON 0 FROM [Settings]",
+            "WITH MEMBER [Gauge].[Gauge].[f] AS [Settings].(
+                    StrToMember('[}Clients].[}Clients].[' + USERNAME + ']'), [Gauge].[Gauge].[Depth])
+                SELECT {[Gauge].[Gauge].[f]} ON 0 FROM [Harbor]",
+            "WITH MEMBER [Gauge].[Gauge].[f] AS [Settings].([Gauge].[Gauge].[Depth])
+                SELECT {[Gauge].[Gauge].[f]} ON 0 FROM [Harbor]",
+        ];
+        for n in [0, USERS - 1] {
+            for (i, query) in queries.into_iter().enumerate() {
+                let who = Principal::for_user(&model, &format!("u{n}")).unwrap();
+                let filter = ElementFilter::new(&model, &who);
+                let parsed = crate::mdx::parse_query(query).unwrap();
+                let r = crate::mdx::execute(&model, &parsed, crate::mdx::MdxOptions::default(), &filter).unwrap();
+                // (A formula that names no user reads everybody's default
+                // member, u0: nothing to anybody else.)
+                let cell = r.cells.get(0).unwrap();
+                assert_eq!(cell.is_null, i == 2 && n > 0, "{query}");
+                if !cell.is_null {
+                    assert_eq!(cell.value, CellValue::Number(n as f64 + 1.0), "{query}");
+                }
+                let asked = who.elements.borrow().get(&NameKey::new(CLIENTS)).map_or(0, |e| e.checked);
+                assert!(asked < 10, "{asked} users asked about: {query}");
+            }
         }
     }
 }

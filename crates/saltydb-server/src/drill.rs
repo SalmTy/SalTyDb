@@ -40,7 +40,9 @@ pub(crate) fn cell_readable(
 ) -> bool {
     #[cfg(test)]
     tests::READABLE_ASKED.with(|n| n.set(n.get() + 1));
-    p.cell_access(model, cube, coords).is_ok()
+    // (A cube read with its values masked shows none: its notes and its
+    // drills tell them.)
+    !p.masks_values(model, cube.name()) && p.cell_access(model, cube, coords).is_ok()
 }
 
 /// Whether `name` names a drill process: `}Drill_` and more, compared as
@@ -233,9 +235,11 @@ fn reply(
             let model = db.model();
             let c = model.cube(&cube).map_err(Reply::from)?;
             let v = model.view(c, &view).map_err(Reply::from)?;
-            let level = principal().cube_level(&model, &cube);
-            if !level.can_read() {
+            if !principal().cube_level(&model, &cube).can_read() {
                 return Err(Reply::from(saltydb_core::Error::not_found("Cube", cube)));
+            }
+            if !principal().reads_cells(&model, c) {
+                return Err(Reply::from(saltydb_core::Error::denied(saltydb_core::Denial::NoRead)));
             }
             let text = crate::mdx::view_text(db, svc, &v, c.name(), true)?;
             crate::mdx::execute_mdx_text(db, svc, &text, opts, prefix)

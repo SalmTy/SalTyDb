@@ -71,7 +71,7 @@ fn object_of(tag: &str) -> &str {
 /// none where something was written meanwhile.
 pub(super) fn with_etag(model: &Model, node: &Node, answer: impl FnOnce() -> R<Reply>) -> R<Reply> {
     let own = || {
-        let mut props = node.props();
+        let mut props = node.tag_props(model);
         object_attributes(model, node, &mut props);
         model_props(model, node, &mut props);
         node.etag(&props)
@@ -138,7 +138,7 @@ pub(super) fn listing_tag(model: &Model, parent: &Node, name: &str, call: &Call<
         Node::Subset(..) => parent.clone(),
         _ => Node::Hierarchy(d.clone(), hierarchy),
     };
-    let object = object.etag(&object.props())?;
+    let object = object.etag(&object.tag_props(model))?;
     Some(format!("{}-{}", object_of(&object), listing.trim_start_matches("W/\"")))
 }
 

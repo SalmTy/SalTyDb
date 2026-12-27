@@ -1083,3 +1083,105 @@ fn another_users_rights_read_the_cubes_of_another_node_too() {
         assert_eq!(s, 400, "at node {}: {v}", IDS[i]);
     }
 }
+
+/// What a user sees of the users, at either node and of cubes either node
+/// leads: themselves alone while no right is written, also in a query that
+/// is sent to the other node; then what the rule of `}ElementSecurity_}Clients`
+/// gives, which reads the cubes of both, a right that cannot be told being
+/// none, on oneself too.
+#[test]
+fn the_users_a_user_sees_are_the_same_at_every_node() {
+    let cl = model_of(true);
+    let a = cl.n(0);
+    let post = |path: &str, body: Value| a.ok(E, "POST", path, body);
+    post("Groups", json!({ "Name": "G" }));
+    for user in ["u", "w"] {
+        post("Users", json!({ "Name": user, "Password": "pw", "Groups@odata.bind": ["Groups('G')"] }));
+    }
+    for cube in ["S0", "S1"] {
+        let dimensions = json!(["Dimensions('%7DClients')", "Dimensions('M')"]);
+        post("Cubes", json!({ "Name": cube, "Dimensions@odata.bind": dimensions }));
+    }
+    cl.settle();
+    set_apart(&cl, "S0", "S1");
+    let rule = |text: &str| json!({ "Rules": text });
+    for (cube, plus) in [("S0", 0), ("S1", 10)] {
+        let text = format!("['u', 'v'] = N: {}; ['w', 'v'] = N: {};", 1 + plus, 2 + plus);
+        a.ok(E, "PATCH", &format!("Cubes('{cube}')"), rule(&text));
+    }
+    // (An attribute of the users: its cube gives no group a right, as each
+    // node works it out.)
+    let attributes = "Dimensions('%7DClients')/Hierarchies('%7DClients')/ElementAttributes";
+    if cl.n(0).registry.get(E).unwrap().model().cube("}CubeSecurity").is_err() {
+        let dimensions = json!(["Dimensions('%7DCubes')", "Dimensions('}Groups')"]);
+        post("Cubes", json!({ "Name": "}CubeSecurity", "Dimensions@odata.bind": dimensions }));
+    }
+    a.ok(E, "PATCH", "Cubes('%7DCubeSecurity')", rule("['S0', 'G'] = S: 'READ'; ['S1', 'G'] = S: 'READ';"));
+    post(attributes, json!({ "Name": "Desk", "Type": "String" }));
+    cl.settle();
+    for (i, n) in cl.nodes.iter().enumerate() {
+        let model = n.registry.get(E).unwrap().model();
+        let (cube, groups) = (model.cube("}CubeSecurity").unwrap(), model.dimension("}Groups").unwrap());
+        let row = model.dimension("}Cubes").unwrap().lookup_default("}ElementAttributes_}Clients").unwrap();
+        let right = model.read_cell(cube, &[row, groups.lookup_default("G").unwrap()]).unwrap();
+        assert!(matches!(&right, saltydb_core::CellValue::String(r) if r.is_empty()), "node {}: {right:?}", IDS[i]);
+    }
+    let set = |user: &str, pw: &str| {
+        cl.nodes.iter().for_each(|n| *n.as_user.lock().unwrap() = Some((user.into(), pw.into())));
+    };
+    // (The users on rows, their value and that of all the user may see.)
+    let mdx = |cube: &str| {
+        format!(
+            "WITH MEMBER [M].[M].[all] AS Sum({{[}}Clients].[}}Clients].Members}}, [M].[M].[v]) \
+             MEMBER [M].[M].[w] AS ([}}Clients].[}}Clients].[w], [M].[M].[v]) + 0 \
+             SELECT {{[M].[M].[v], [M].[M].[all], [M].[M].[w]}} ON 0, \
+             {{[}}Clients].[}}Clients].[u], [}}Clients].[}}Clients].[w]}} ON 1 FROM [{cube}]"
+        )
+    };
+    let asked = |want: &dyn Fn(i64) -> Vec<Value>, what: &str| {
+        for (cube, plus) in [("S0", 0), ("S1", 10)] {
+            for i in [0, 1, 0, 1] {
+                let got = cl.n(i).values(E, "", &mdx(cube));
+                assert_eq!(got, want(plus), "{what}: {cube} at node {}", IDS[i]);
+            }
+        }
+    };
+    let alone = |plus: i64| vec![json!(1 + plus), json!(1 + plus), Value::Null];
+    let both = |plus: i64| {
+        let (all, w) = (json!(3 + 2 * plus), json!(2 + plus));
+        vec![json!(1 + plus), all.clone(), w.clone(), w.clone(), all, w]
+    };
+    set("u", "pw");
+    asked(&alone, "no right written");
+    set("admin", ADMIN_PASSWORD);
+    let dimensions = json!(["Dimensions('%7DClients')", "Dimensions('}Groups')"]);
+    post("Cubes", json!({ "Name": "}ElementSecurity_}Clients", "Dimensions@odata.bind": dimensions }));
+    let security = "Cubes('%7DElementSecurity_%7DClients')";
+    // By the cells of both cubes: whoever's is 2 and 12 at the most.
+    let by = |most: i64| {
+        rule(&format!(
+            "['G'] = S: IF(DB('S0', !}}Clients, 'v') + DB('S1', !}}Clients, 'v') <= {most}, 'READ', 'NONE');"
+        ))
+    };
+    a.ok(E, "PATCH", security, by(14));
+    cl.settle();
+    set("u", "pw");
+    asked(&both, "a rule that gives both");
+    set("admin", ADMIN_PASSWORD);
+    a.ok(E, "PATCH", security, by(12));
+    cl.settle();
+    set("u", "pw");
+    asked(&alone, "a rule that gives one");
+    // One that reads a circle gives nobody a right, on themselves either.
+    set("admin", ADMIN_PASSWORD);
+    a.ok(E, "PATCH", security, rule("['G'] = S: IF(DB('S1', !}Clients, 'v') > 0, 'READ', 'READ');"));
+    a.ok(E, "PATCH", "Cubes('S1')", rule("['v'] = N: ['v'] + 1;"));
+    cl.settle();
+    let listed = |i: usize| {
+        let v = cl.n(i).ok(E, "GET", "Dimensions('%7DClients')/Hierarchies('%7DClients')/Elements", Value::Null);
+        v["value"].as_array().unwrap().len()
+    };
+    assert_eq!([listed(0), listed(1)], [3, 3], "an administrator sees them all");
+    set("u", "pw");
+    assert_eq!([listed(0), listed(1), listed(0)], [0; 3], "a right that cannot be told is none");
+}

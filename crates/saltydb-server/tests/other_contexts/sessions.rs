@@ -302,12 +302,15 @@ fn a_session_ends_with_its_application_token() {
     assert_eq!(who(&s, D, &[("Authorization", &bearer)]).0, 401);
     assert_eq!(status(&cookie), 401, "the session outlives its revoked token");
     assert_eq!((status(&others), status(&own)), (200, 200));
-    // The cookie sent with a credential of the user's goes on by that one.
-    assert_eq!(who(&s, D, &[("Cookie", &others), ("Authorization", &basic("u", "pw"))]).0, 200);
+    // The cookie sent with the user's password: a session of its own, and
+    // the token's stays the token's (whoever has the token has its cookie).
+    let auth = basic("u", "pw");
+    let by_password = opened_with(&s, &[("Cookie", &others), ("Authorization", &auth)]);
+    assert_ne!(by_password, others);
     for t in s.ok(D, "GET", "Users('u')/saltydb.ApiTokens", Value::Null)["value"].as_array().unwrap() {
         s.ok(D, "POST", "Users('u')/saltydb.RevokeApiToken", json!({ "ID": t["ID"] }));
     }
-    assert_eq!(status(&others), 200, "gone on with by the password");
+    assert_eq!((status(&others), status(&by_password)), (401, 200), "each ends with what it was opened by");
 
     let (brief, _) = application_token(&s, "u", json!(5.0 / 86_400.0));
     let cookie = opened_with(&s, &[("Authorization", &brief)]);

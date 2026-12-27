@@ -76,7 +76,7 @@ responses are streamed in this form too; it is about half the size of the named 
 | `GET Dimensions` | List dimensions |
 | `POST Dimensions` | Create a dimension. Body: `{"Name", "Hierarchies":[<hierarchy>]}`. The hierarchy with the dimension's name is the default hierarchy; others become alternate hierarchies. Like TM1, a dimension posted without its same-named hierarchy has **no hierarchy** (`"DefaultHierarchy": null`) until one is created with `POST Dimensions('d')/Hierarchies`. |
 | `GET Dimensions('d')` | Properties: `Name`, `UniqueName`, `AllLeavesHierarchyName`, `Attributes`. Navigation: `Hierarchies`, `DefaultHierarchy` |
-| `DELETE Dimensions('d')` | Fails (`400`, code `31`) while a cube uses it. Also deletes its attribute control objects. |
+| `DELETE Dimensions('d')` | Fails (`400`, code `31`) while a cube uses it, and (`400`, code `67`) while it or its attributes are locked. Also deletes its attribute control objects. |
 
 ## Hierarchies
 
@@ -84,12 +84,12 @@ responses are streamed in this form too; it is about half the size of the named 
 | --- | --- |
 | `GET Dimensions('d')/Hierarchies` | List hierarchies |
 | `POST Dimensions('d')/Hierarchies` | Create an alternate hierarchy from a `<hierarchy>` body |
-| `GET .../Hierarchies('h')` | Properties: `Name`, `UniqueName`, `Cardinality` (members counted once per place in the hierarchy: an element under two parents counts twice, as in TM1), `Structure`, `Visible`, `Attributes`. Navigation: `Dimension`, `Elements`, `Edges`, `ElementAttributes` |
+| `GET .../Hierarchies('h')` | Properties: `Name`, `UniqueName`, `Cardinality` (members counted once per place in the hierarchy: an element under two parents counts twice, as in TM1; only the members the caller may read, under the parents they may read), `Structure`, `Visible`, `Attributes`. Navigation: `Dimension`, `Elements`, `Edges`, `ElementAttributes` |
 | `POST .../Hierarchies('h')/tm1.SetElement` | `{"Element@odata.bind": ".../Elements('e')"}`: the element (of any hierarchy of the dimension) is in this hierarchy too; `204` |
 | `POST .../Hierarchies('h')/tm1.SaveAs` | `{"Name": "copy", "Overwrite": bool}`: a copy of the hierarchy (elements and edges) in its dimension; `201` with the copy. An existing hierarchy of that name is replaced only with `Overwrite` |
 | `POST Dimensions('d')/tm1.SaveAs` | The same for a dimension: its hierarchies, attributes and attribute values |
 | `PATCH .../Hierarchies('h')` | `{"Elements": [...], "Edges": [...]}`: `Elements` replaces the element set (missing elements are deleted, types updated, order as listed) and `Edges` all edges; with `Elements` alone the hierarchy keeps no edges. The replacement is worked out on the hierarchy as it is when the change lands: what others added or took out meanwhile, through any node of a cluster, is replaced too. An edge naming an unknown element fails the whole request (`400`). As on the reference server, the answer shows the hierarchy as it was before (`Structure` 0). |
-| `GET .../Hierarchies('h')/Levels`, `.../Levels(n)` | `Number` (depth, root = 0), `Name`, `UniqueName`, `Cardinality`, `Type`; navigation `Hierarchy`, `Members`. A key that is not a number answers `400`. |
+| `GET .../Hierarchies('h')/Levels`, `.../Levels(n)` | `Number` (depth, root = 0), `Name`, `UniqueName`, `Cardinality` (the members the caller may read), `Type`; navigation `Hierarchy`, `Members`. The levels go down to the deepest with a member the caller may read. A key that is not a number answers `400`. |
 | `GET .../Hierarchies('h')/DefaultMember` | The default member (`}HierarchyProperties`, else the first root) |
 | `DELETE .../Hierarchies('h')` | The default hierarchy and `Leaves` cannot be deleted |
 
@@ -168,13 +168,13 @@ POST Cubes('}ElementAttributes_Period')/tm1.Update
 | `DELETE .../Subsets('s')/Elements('e')`, `.../Elements('e')/$ref` | Takes the element out of the subset (every time it is listed; `404` when it is not), never out of its dimension. `DELETE .../Subsets('s')/Elements/$ref` takes them all out. Out of a static subset as it is when the change lands: elements added at once by others, through any node of a cluster, stay. A subset of an expression lists its members from then on |
 | `POST .../Subsets('s')/tm1.SaveAs` (also on `PrivateSubsets('s')`) | `{"Name": "copy", "MakePrivate": bool, "MakeStatic": bool}`: the subset kept under `Name` (its own when none is given) among the public subsets, or the caller's own with `MakePrivate`; with `MakeStatic` a subset of an expression is kept as the list of what the expression gives the caller now. A subset already there under that name is replaced. `201` with the subset |
 | `PUT .../Subsets('s')/Elements/$ref` | `[{"@odata.id": "Dimensions('d')/Hierarchies('h')/Elements('e')"}, ...]`: the subset becomes the static list of these elements, in this order (`204`) |
-| `.../Hierarchies('h')/PrivateSubsets` | The same requests for the caller's private subsets |
+| `.../Hierarchies('h')/PrivateSubsets` | The same requests for the caller's private subsets. An element the caller may not read is `404`, as one that is not there |
 
 **Session subsets** belong to one session:
 
 | Request | Description |
 | --- | --- |
-| `POST .../Hierarchies('h')/tm1.CreateSessionSubset` | `{"Subset": {"Name"?, "Expression" \| "Elements@odata.bind"}}`: `201` with the subset (a name is made up when none is given) |
+| `POST .../Hierarchies('h')/tm1.CreateSessionSubset` | `{"Subset": {"Name"?, "Expression" \| "Elements@odata.bind"}}`: `201` with the subset (a name is made up when none is given); an element the caller may not read is `404` |
 | `GET .../Hierarchies('h')/SessionSubsets`, `SessionSubsets('s')` | The session's subsets; `Elements` as for other subsets |
 | `DELETE .../SessionSubsets('s')` | Deletes it |
 
@@ -204,7 +204,7 @@ Cube rules: `PATCH Cubes('c') {"Rules": "..."}`, `POST Cubes('c')/tm1.CheckRules
 | `GET Cubes('c')/MeasuresDimension` | The dimension the measures are in: the one the cube's `MEASURES_DIMENSION` property names, else its last |
 | `PATCH Cubes('c') {"MeasuresDimension@odata.bind": "Dimensions('d')"}`, `{"TimeDimension@odata.bind": ...}` | Names one of the cube's dimensions as the one of its measures, or of its time: written to the cube's `MEASURES_DIMENSION` or `TIME_DIMENSION` property in `}CubeProperties` (by whoever may write it). A dimension the cube does not have is `400`; so is the change in a database whose users do not sign in (its cubes have no properties) |
 | `GET Cubes('c')/TimeDimension` | The dimension the cube's `TIME_DIMENSION` property names; `204` when it names none |
-| `DELETE Cubes('c')` | Deletes the cube and its data |
+| `DELETE Cubes('c')` | Deletes the cube and its data, with its picklists, drill rules, cell security (`}CellSecurity_c`) and security overlay. Fails (`400`, code `146`) while it is locked. |
 
 ### Drill-through
 
@@ -234,7 +234,9 @@ with element `Value`) when it defines one for the cell, otherwise from the `Pick
 the first coordinate element that has one. Definitions: `static:A:B` (the character after
 `static` is the separator), `dimension:Dim`, `subset:Dim:Subset`. A list of a dimension or a
 subset offers the elements the user who asks may read (element security applies, to a dynamic
-subset's query too), and a value one may not read is refused as one not in the list. A value
+subset's query too), and a value one may not read is refused as one not in the list. A list of a
+dimension they may not read offers none and refuses every value, whether or not the dimension has
+an element of the name. A value
 written to such a cell that is not in its list is refused (`tm1.Update`, `tm1.UpdateCells`: `285`
 for text, `243` for a number; through a cellset's `tm1.Update` action `278 ValueNotInPickList`,
 its `PATCH` `243 ValueNotInPickList`); an empty value is taken, and what a process writes is not
@@ -317,16 +319,16 @@ default hierarchy by its name, a consolidation of another hierarchy as `Hierarch
 | `POST Cubes('c')/tm1.Update` | `{"Cells":[<address>...], "Value": v}`. Like TM1, every address is validated but only the **first** cell is written. A list of such objects writes each one's value to its first cell: all of them, or none when one cannot be written. |
 | `POST Cubes('c')/tm1.UpdateCells` | `{"Updates":[{"Tuple@odata.bind":[...], "Value": v}, ...]}` writes individual values in one transaction. Other properties are rejected. The body is read update by update as it comes (no tree of the whole body); a body that is not JSON is refused as such wherever it goes wrong, and otherwise the first update refused is the answer. |
 | `POST saltydb.AddNode` | `{"Id": "d", "Address": "host:port"}` adds a running node to the cluster (administrators, `ADMIN`, only; not data administrators; an address other machines reach is refused (`400`) unless the cluster has `Cluster.Tls` or `Cluster.AllowUnencrypted`); `POST saltydb.RemoveNode {"Id": "d"}` removes one. See [sharding](design/sharding.md). |
-| `POST saltydb.AccessReview` | `{}`: who may do what, for a periodic review of access (administrators and security administrators): `Users`, each with `Name`, `Enabled`, `Groups`, `Roles` (the administrator groups it is in), `ApplicationTokens` (how many), `LastActive` (its last use: a sign-in, noted at most once a day, its password set, or being made or enabled again) and `PasswordSet` (`null` without a password), as UTC times, and the right its groups give on each of `Cubes`, `Dimensions`, `Processes` and `Chores` (`READ` to `ADMIN`; objects without a right and control objects are left out); `ElementSecurity` and `CellSecurity`: the dimensions and cubes whose rights are set finer, per element or cell, in their security cubes |
+| `POST saltydb.AccessReview` | `{}`: who may do what, for a periodic review of access (administrators and security administrators): `Users`, each with `Name`, `Enabled`, `Groups`, `Roles` (the administrator groups it is in), `ApplicationTokens` (how many), `LastActive` (its last use: a sign-in, noted at most once a day, its password set, or being made or enabled again) and `PasswordSet` (`null` without a password), as UTC times, and the right its groups give on each of `Cubes`, `Dimensions`, `Processes` and `Chores` (`READ` to `ADMIN`; objects without a right and control objects are left out); `ElementSecurity` and `CellSecurity`: the dimensions and cubes whose rights are set finer, per element or cell, in their security cubes; `Problems`: the security cubes an earlier version made over other dimensions than they are read by, each with `Cube` and `Message` (what is wrong, and that it restricts nothing or holds for other names) |
 | `POST saltydb.ClusterStatus` | `{}`: the cluster as the node asked knows it (administrators and operations administrators): `Node` (the node asked), `Nodes` (`Id`, `Address`, `ClockOffsetMs`: how far that node's clock was from the node asked's when last compared, every minute; positive when ahead), and `Groups`, one for the catalog and one per shard, each with its `Members`, its `Leader`, `LedHere` (whether the node asked leads it), and how far the node asked has got in it: `Term`, `LastLogIndex` and `AppliedIndex`. `400` on a server that is not part of a cluster. |
 | `POST saltydb.Backup` | `{}`: writes a backup of the database into `Storage.BackupDirectory`, checks it and answers with `Path`, `Position`, `Files`, `Bytes` and `ElapsedMs` (full administrators only; `400` without a backup folder, on a cluster, or while another backup of the database is being written). See [storage-and-recovery](storage-and-recovery.md#backups). |
 | `POST saltydb.ForgetUser` | `{"Name": "..."}`: replaces a deleted user's name by a stand-in made for the occasion in the audit log (whose chain is made again), the event log's files but the newest, and as the author of annotations; answers with `StandIn`, `AuditLogEntries` (changed), `ChainFrom` (the first entry changed), `EventLogLines`, `EventLogLeft` (the file being written, not reached) and `Annotations`. Full administrators only; `400` while the user exists and on a cluster. See [security](security.md#forgetting-a-deleted-user). |
 | `POST saltydb.PurgeDeleted` | `{}`: removes deleted and overwritten cell values from the data folder's files at once (merges every cube's runs, writes a checkpoint, removes the files that held them); answers with `Position`, `Cubes` (merged), `Removed`, `Left` (files that could not be removed yet) and `ElapsedMs`. Full administrators only; `400` on a cluster. See [storage-and-recovery](storage-and-recovery.md#removing-deleted-data-from-disk). |
 | `POST saltydb.Rebalance` | `{"Apply": true}` plans (and, when applied, carries out) cube moves that even the shards out while keeping rule-bound cubes together (administrators, `ADMIN`, only); returns the moves. |
-| `POST Cubes('c')/saltydb.CalculatedAreas` | `{"Rules": "..."}` (without `Rules`: the cube's own): the areas of statements that give every leaf cell (or, `Strings`, every cell of text) of theirs a value, as `{"value": [{"Strings", "Area": [{"Dimension", "Elements"}]}]}`. Nothing is stored there that can be seen. Vendor extension. |
+| `POST Cubes('c')/saltydb.CalculatedAreas` | `{"Rules": "..."}` (without `Rules`: the cube's own): the areas of statements that give every leaf cell (or, `Strings`, every cell of text) of theirs a value, as `{"value": [{"Strings", "Area": [{"Dimension", "Elements"}]}]}`. Nothing is stored there that can be seen. For those who may change rules (else `400`, code `63`). Vendor extension. |
 | `POST Cubes('c')/saltydb.StorageAdvice` | The bytes a cell's key and value would take with the cube's dimensions in other orders, fewest first, as `{"BytesPerCell", "value": [{"Dimensions", "Current", "BytesPerCell", "KeyBytesPerCell", "ValueBytesPerCell"}]}` (`BytesPerCell` beside `value`: what the cells take now, filters included). Every order for up to five dimensions, else the order as it is with each dimension moved to either end; worked out on a copy of at most 65,536 cells taken evenly, while writes go on. The first dimension varies fastest in the stored order; a measure dimension last keeps each block of values to one measure. Advice only: nothing changes. Vendor extension. |
 | `POST Cubes('c')/saltydb.RuleWarnings` | Statements of the cube's rules that compile but are likely programmed wrong, as `{"value": [{"LineNumber", "Message"}]}` (a leaf statement reading a dimension only through a total of it, or not zero where the cells it reads are empty; see [rules](rules.md)). Vendor extension. |
-| `POST Cubes('c')/saltydb.MoveToShard` | `{"Shard": n}` moves the cube to shard `n` (admin; the cube stays readable, writers wait). Vendor extension; see [sharding](design/sharding.md). |
+| `POST Cubes('c')/saltydb.MoveToShard` | `{"Shard": n}` moves the cube to shard `n` (full administrators only: `400`, code 63; the cube stays readable, writers wait). Vendor extension; see [sharding](design/sharding.md). |
 
 A cell is a string cell when any of its elements is a `String` element. String cells can be
 written even at consolidated coordinates; numeric consolidated cells cannot (`400`, code `148`)
@@ -344,7 +346,8 @@ and are computed from their weighted leaves. Numeric cells accept numbers or num
 
 A single dimension, hierarchy, element, subset, view, cube or process is answered with its tag
 (`ETag`, `@odata.etag`), which changes when the object does (a hierarchy's with its elements,
-edges and weights, a subset's with its elements). Every request may name tags:
+edges and weights, a subset's with its elements). It is the same whoever reads the object, and does
+not change with their rights (a hierarchy's `Cardinality` may). Every request may name tags:
 
 * `If-Match: W/"..."` (several separated by commas, or `*`): the request is run only if the object
   has one of them, else it is `412`. Nothing has a tag that is not there, is a collection (but
@@ -507,9 +510,10 @@ may read their own user. Changes need `ADMIN` or `SecurityAdmin` (else `400`, co
 | `DELETE Users(u)/Groups?$id=Groups(g)` | Takes the user out of that group (`204`; `404` when not in it) |
 | `POST Users(u)/tm1.Disconnect` | Ends every session of the user (`204`); operations administrators only |
 | `DELETE Users(u)` | |
-| `GET Groups`, `GET Groups(g)` | `Name`; navigation `Users` |
+| `GET Groups`, `GET Groups(g)` | `Name`; navigation `Users`. `ADMIN` and `SecurityAdmin` are shown all of them, everybody else (`DataAdmin` too) the groups they are in |
 | `POST Groups`, `DELETE Groups(g)` | Built-in groups cannot be deleted |
-| `GET ActiveUser` | The authenticated user |
+| `GET ActiveUser` | The authenticated user; `Groups` include those the provider's token they signed in with gives (`GET Users(u)` of another user: those of the database) |
+| `POST ActiveUser/saltydb.CreateApiToken`, `POST Users(u)/saltydb.CreateApiToken` | `{"Name", "ExpiresInDays", "CurrentPassword"}`: an [application token](security.md#application-tokens). `Expires` in the answer is when it ends: no later than the token the request signed in with |
 | `GET ActiveSession`, `POST ActiveSession/tm1.Close` | The current session; `tm1.Close` ends it |
 
 Security cubes (`}CubeSecurity`, `}ElementSecurity_<dim>`, ...) are ordinary cubes: create them with
@@ -696,7 +700,7 @@ See [mdx.md](mdx.md) for the language.
 | --- | --- |
 | `POST ExecuteMDX` | `{"MDX": "SELECT ..."}` runs a query and returns `201` with the new cellset (`{"ID": ...}`); use `$expand=Axes(...),Cells(...)` to get results in the same call |
 | `POST ExecuteMDXSetExpression` | `{"MDX": "{set}"}` returns `201` with a member set: `Ordinal`, `Cardinality`, navigation `Hierarchies`, `Tuples` |
-| `GET Cellsets('id')` | Properties: `ID`. Navigation: `Cube`, `Axes`, `Cells` |
+| `GET Cellsets('id')` | Properties: `ID`. Navigation: `Cube` (as it is now; none once the user may not read it), `Axes`, `Cells` |
 | `GET Cellsets('id')/Axes(n)` | `Ordinal`, `Cardinality`; navigation `Hierarchies`, `Tuples` → `Members`. The last axis is the slicer |
 | `GET Cellsets('id')/Cells`, `Cells(n)` | Cells in ordinal order (axis 0 varies fastest); supports `$select`, `$top`, `$skip` |
 | `POST Cellsets('id')/tm1.Update` | `{"BeginOrdinal": 0, "Value": v}`: the value, or a spreading command, written at the cell of that place, as `Cubes('c')/tm1.UpdateCells` writes at a cell named by its elements; with `"ReferenceCell@odata.bind": [elements]` (and `"ReferenceCube@odata.bind"`) a relative spread (`RP`) takes its proportions from that cell. `204`; a place the cellset does not have, a cell a calculation of the query gives, or a cellset of another database's cube is `400` |

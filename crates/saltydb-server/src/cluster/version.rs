@@ -26,6 +26,12 @@ use super::*;
 ///   has no value (`ReadCellsTelling`, answered `CellsToldAt`), and a cell
 ///   at totals made for a query (`ReadTotal`, answered `CellsAt`, or
 ///   `CellsToldAt` where it is read for a right).
+///
+///   Not a message, but a reason of its own to keep the nodes of releases
+///   before it out: what a new cube of attributes gives the groups is worked
+///   out by each node as it applies the change, and from this version on one
+///   of the users or of the groups gives none a right (every group had
+///   `WRITE`). Nodes of both would have had different rights.
 pub(super) const WIRE_VERSION: u32 = 4;
 
 /// What a connection between nodes begins with, before the version. (Read

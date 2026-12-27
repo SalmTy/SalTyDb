@@ -140,7 +140,8 @@ Some functions do nothing, because the reasons for them don't exist in SalTyDB:
 * `SetInputCharacterSet`, `SetOutputCharacterSet`: files are UTF-8.
 
 These compile but report a minor error when they run: `SwapAliasWithPrincipalName`.
-`AssignClientPassword` changes a user's password when the procedure ends (it
+`AssignClientPassword` changes a user's password when the procedure ends (not that of the user who
+runs it signed in with an [application token](security.md#application-tokens), a minor error; it
 needs security access, like the other client functions).
 
 Behaviors worth knowing:
@@ -230,6 +231,8 @@ Behaviors worth knowing:
   sandbox, with no lock and `Engine.LogOldValues` off, empties the cube at once as
   `CubeClearData` does, and is logged as a cube clear: like `CubeClearData`, it shows no
   entry in `TransactionLogEntries` (any other `ViewZeroOut` shows one per cell it emptied).
+  Of `}ClientProperties` neither clears whether a user is disabled or read-only, nor when their
+  password was set (see [security](security.md#object-security)).
   `ViewDestroy` of a view that does not exist is not an error.
 * **ODBC** (see below).
 

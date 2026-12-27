@@ -759,7 +759,7 @@ pub(super) fn answer(cluster: &Cluster, msg: Msg) -> Result<Msg> {
         }
         Msg::ExecuteMdx { db, mdx: text, strict_names, identity, sandbox, session_subsets, catalog } => {
             let identity = identity.map_or_else(crate::auth::Identity::system, |(user, groups, admin)| {
-                crate::auth::Identity { user, groups, admin }
+                crate::auth::Identity { user, groups, admin, given: Vec::new() }
             });
             let db = cluster.database(&db)?;
             db.await_catalog(catalog)?;

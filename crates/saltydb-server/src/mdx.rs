@@ -206,8 +206,26 @@ impl mdx::MemberFilter for ForeignFilter {
         &self.user
     }
 
+    // (Every question a query of that database itself asks: what is written
+    // inside the tuple reads cubes and cells there as such a query does.)
+    fn first_visible(
+        &self,
+        d: &saltydb_core::Dimension,
+        h: &saltydb_core::Hierarchy,
+    ) -> Option<saltydb_core::ElementId> {
+        self.principal.lock().first_seen(&self.model, d, h)
+    }
+
     fn cube_readable(&self, cube: &saltydb_core::Cube) -> bool {
-        self.principal.lock().cube_level(&self.model, cube.name()).can_read()
+        self.principal.lock().reads_cells(&self.model, cube)
+    }
+
+    fn dimension_readable(&self, dimension: &str) -> bool {
+        self.principal.lock().dimension_level(&self.model, dimension).can_read()
+    }
+
+    fn deepest_level(&self, d: &saltydb_core::Dimension, h: &saltydb_core::Hierarchy) -> Option<u32> {
+        self.principal.lock().seen_in(&self.model, d, h).map(|s| s.levels.len() as u32)
     }
 
     fn cube_masked(&self, cube: &saltydb_core::Cube) -> bool {
@@ -249,9 +267,8 @@ impl mdx::Databases for OtherDatabases {
         let target = (self.resolve)(database).ok_or_else(|| Error::not_found("Database", database))?;
         let identity = crate::auth::identity_in(self.mode, &self.own, &self.identity, &target).ok_or_else(denied)?;
         let model = target.model();
-        let name = model.cube(cube)?.name().to_string();
         let principal = identity.principal_in(&target);
-        if !principal.cube_level(&model, &name).can_read() {
+        if !principal.reads_cells(&model, model.cube(cube)?) {
             return Err(denied());
         }
         Ok(Some(mdx::ForeignCube {
@@ -304,7 +321,9 @@ fn execute_query(
         ..svc.mdx
     };
     let cube = model.cube(&query.cube.cube).map_err(mdx_error)?.clone();
-    if !crate::rest::principal().cube_level(&model, cube.name()).can_read() {
+    // (Nor of a cube over a dimension hidden from the user, whether or not
+    // the query names it, as on the reference server.)
+    if !crate::rest::principal().reads_cells(&model, &cube) {
         return Err(Error::denied(Denial::NoRead).into());
     }
     let others = Arc::new(OtherDatabases {
@@ -460,6 +479,8 @@ fn update_cellset_as(
     let user = svc.identity.user.clone();
     let mut writes = Vec::new();
     let mut hold_ops = Vec::new();
+    // (A value reached a cell other than the one it was written to.)
+    let mut reached = false;
     let listed = {
         let set = target.as_ref().ok();
         let holds = set.and_then(|(_, m, c)| m.holds(&user, c.name()).cloned());
@@ -479,6 +500,10 @@ fn update_cellset_as(
                 };
                 src
             });
+        let locks = match set {
+            Some((_, m, c)) => saltydb_core::database::CellLocks::of(m, c).map_err(Reply::from),
+            None => Err(Reply::no_content()),
+        };
         let principal = crate::rest::principal();
         let picklist_filter = picklists.then(|| {
             let (_, target_model, _) = set.expect("picklists implies target");
@@ -496,7 +521,7 @@ fn update_cellset_as(
             && !masked_cube
             && set.is_some_and(|(other, m, c)| {
                 let level = principal.cube_level(m, c.name());
-                other.is_none() && level.can_read() && !level.can_write()
+                other.is_none() && level.can_read() && !(level.can_write() && principal.reads_cells(m, c))
             });
         // A cell of a control cube with an element read but not written is
         // refused 149 in a `PATCH`, as a data cube's is (the update action
@@ -515,6 +540,7 @@ fn update_cellset_as(
             let Some(u) = event else {
                 writes.clear();
                 hold_ops.clear();
+                reached = false;
                 return Ok(());
             };
             let Some(ordinal) = u.get("Ordinal").and_then(Value::as_u64).map(|o| o as usize) else {
@@ -560,9 +586,27 @@ fn update_cellset_as(
                     "The cell is a consolidation: write to its leaves, or spread a value over them.",
                 ));
             }
+            // (Asked of the cell itself, before what the value makes of it; a
+            // cell the cube no longer has is told so below.)
+            if cs.addresses(target_model, target_cube, cell_coords) {
+                // (A number for a leaf: with the others as they are written.)
+                if holds.is_some()
+                    || picklists
+                    || !crate::rest::is_plain(target_model, target_cube, cell_coords, &value)?
+                {
+                    let locks = locks.as_ref().map_err(Clone::clone)?;
+                    crate::rest::check_target(target_model, target_cube, locks, cell_coords, &value)?;
+                }
+                crate::rest::spread_capabilities(target_model, target_cube, cell_coords, &value)?;
+            }
             let e =
                 expand_cell(target_model, src, target_cube, cs, &cells, ordinal, value, holds.as_deref(), &mut pages)
                     .map_err(spread_error)?;
+            if !e.totals.is_empty() {
+                let locks = locks.as_ref().map_err(Clone::clone)?;
+                crate::rest::check_totals(target_model, target_cube, locks, &e)?;
+            }
+            reached |= e.writes.iter().any(|w| *cell_coords != *w.coords);
             if let [w] = e.writes.as_slice() {
                 if let Some(filter) = &picklist_filter {
                     if *cell_coords == *w.coords
@@ -603,20 +647,24 @@ fn update_cellset_as(
             "A cellset of another database's cube is not written inside a change set: write it outside one.",
         ));
     }
-    let mut batches = Vec::new();
-    if !hold_ops.is_empty() {
-        batches.push(hold_ops);
-    }
+    // (One change, the holds and the writes: whole or not at all.)
+    let mut ops = hold_ops;
     if !writes.is_empty() {
-        batches.push(vec![Op::WriteCells { cube: cs.cube.clone(), cells: writes }]);
+        ops.push(Op::WriteCells { cube: cs.cube.clone(), cells: writes });
     }
-    for ops in batches {
+    if !ops.is_empty() {
         match &other {
-            None => db.execute(ops).map_err(spread_error)?,
+            None => db.execute(ops).map_err(crate::rest::refused_of(reached)).map_err(spread_error)?,
             // Another database: checked against the caller's rights there.
             Some(o) => {
+                let lately = crate::rest::signed_in_lately(&*db, svc) && crate::rest::signed_in_lately_to(o, svc);
+                if !lately && ops.iter().any(crate::rest::needs_fresh_sign_in) {
+                    return Err(Error::sign_in_again("A change to users, groups, security or tokens").into());
+                }
                 let identity = crate::rest::identity_in(&*db, svc, o)?;
-                crate::rest::check_ops(&o.model(), &identity.principal_in(o), &ops)?;
+                crate::rest::credentials::check_acting(&db.model(), Some(&svc.means), &ops)?;
+                crate::rest::check_ops(&o.model(), &identity.principal_in(o), &ops)
+                    .map_err(crate::rest::refused_of(reached))?;
                 saltydb_core::Database::execute(o, ops).map_err(spread_error)?;
             }
         };
@@ -737,7 +785,10 @@ pub(crate) fn restrict_writes(
         return;
     }
     // A user who may write nothing of the cube.
-    if crate::rest::read_only_user(model, &p.user) || !p.cube_level(model, cube.name()).can_write() {
+    if crate::rest::read_only_user(model, &p.user)
+        || !p.cube_level(model, cube.name()).can_write()
+        || !p.reads_cells(model, cube)
+    {
         for i in 0..n {
             cells.restrict(i);
         }
@@ -747,7 +798,7 @@ pub(crate) fn restrict_writes(
             .dimensions()
             .iter()
             .enumerate()
-            .filter(|(_, d)| model.cube(&format!("{}{d}", saltydb_core::security::ELEMENT_SECURITY_PREFIX)).is_ok())
+            .filter(|(_, d)| saltydb_core::security::secures_elements(model, d))
             .map(|(at, d)| (at, d.to_string()))
             .collect();
         let overlay = p.overlay(model, cube);

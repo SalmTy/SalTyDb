@@ -31,7 +31,9 @@ mod address;
 mod admin;
 mod body;
 mod cells;
+pub(crate) mod credentials;
 mod elsewhere;
+pub(crate) mod ended;
 mod graph;
 mod render;
 mod tags;
@@ -239,10 +241,17 @@ pub struct Services {
     pub cluster: Option<Arc<crate::cluster::Cluster>>,
     /// Who the request runs as.
     pub identity: crate::auth::Identity,
+    /// What the request signed in with.
+    pub means: crate::auth::Means,
+    /// Which user of that name asks, as the database had them when the
+    /// request came (see `server::principal_of`).
+    pub principal: Option<ElementId>,
     /// Sessions of the database (`IsActive`, the close action on `ActiveSession`).
     pub sessions: Option<Arc<crate::auth::Sessions>>,
     /// The request's session id, if any.
     pub session: Option<String>,
+    /// Where the request came from, if that is known.
+    pub peer: Option<std::net::IpAddr>,
     /// Process error logs of the database.
     pub error_logs: Arc<crate::process::ErrorLogs>,
     /// Process debugging sessions of the database.
@@ -271,13 +280,11 @@ impl Services {
         self.session.clone().unwrap_or_else(|| format!("user:{}", self.identity.user.to_lowercase()))
     }
 
-    /// Whom the request's cellsets are kept for: its user, as its database
-    /// has them now (a user made later under the name of a deleted one is
-    /// another; see `server::principal_of`).
+    /// Whom the request's cellsets are kept for: its user (a user made
+    /// later under the name of a deleted one is another, also one made
+    /// while the request runs).
     pub(crate) fn owner(&self) -> crate::cellset::Owner<'_> {
-        let principal =
-            (self.resolve)(&self.database).and_then(|db| crate::server::principal_of(&db, &self.identity.user));
-        crate::cellset::Owner { user: &self.identity.user, principal }
+        crate::cellset::Owner { user: &self.identity.user, principal: self.principal }
     }
 }
 
@@ -400,17 +407,28 @@ struct Secured<'a> {
     /// Whether the request's user gave their credentials lately enough for
     /// the changes `Security.ReauthMinutes` guards (see `signed_in_lately`).
     fresh: bool,
+    /// The request, which knows of an administrator who acts as the user
+    /// (see `credentials`).
+    svc: Option<&'a Services>,
 }
 
 /// Whether the request's user gave their credentials lately enough for the
 /// changes and actions `Security.ReauthMinutes` guards: always without the
 /// setting or without security; otherwise when the request sent them, or
-/// its session was opened or sent them again within those minutes.
+/// its session was opened or sent them again within those minutes. Never
+/// once the application token it signed in with is gone, whatever the
+/// setting says: a request let in before (a batch) leaves no way in.
 pub(crate) fn signed_in_lately(db: &dyn Backend, svc: &Services) -> bool {
-    db.database().is_none_or(|d| signed_in_lately_to(d, svc))
+    db.settings_of().is_none_or(|d| still_signed_in(d, svc))
 }
 
-/// [`signed_in_lately`], for a database.
+/// [`signed_in_lately`], for the request's own database.
+pub(crate) fn still_signed_in(db: &Database, svc: &Services) -> bool {
+    svc.means.holds(&db.model(), &svc.identity.user) && signed_in_lately_to(db, svc)
+}
+
+/// Whether the credentials were given lately enough for another database's
+/// `Security.ReauthMinutes`.
 pub(crate) fn signed_in_lately_to(db: &Database, svc: &Services) -> bool {
     let security = crate::config::security(db).clone();
     if security.reauth_minutes == 0 || security.mode == crate::config::SecurityMode::None {
@@ -499,6 +517,64 @@ pub(crate) fn read_only_user(model: &Model, user: &str) -> bool {
     }
 }
 
+/// Whether a user (no administrator) may write cells of a cube: the user,
+/// the cube, then of each cell what others reserved (`reservations`: of a
+/// total written as its leaves only they are asked about), cell security,
+/// the overlay and the right on each element.
+pub(crate) fn check_cells<'c>(
+    model: &Model,
+    p: &saltydb_core::security::Principal,
+    c: &Cube,
+    cells: impl Iterator<Item = &'c [ElementId]> + Clone,
+    reservations: bool,
+) -> saltydb_core::Result<()> {
+    use saltydb_core::security::Level;
+    if c.is_control() {
+        return writes::check_control_cube_write(model, p, c, cells);
+    }
+    if read_only_user(model, &p.user) {
+        return Err(Error::denied(Denial::ReadOnlyUser));
+    }
+    // (A cube read masked: as a control cube's, as on the reference server.)
+    if p.masks_values(model, c.name()) {
+        return Err(Error::denied(Denial::NoWrite));
+    }
+    if !p.cube_level(model, c.name()).can_write() {
+        return Err(Error::denied(Denial::CubeNoWrite));
+    }
+    // (A cube over a dimension hidden from the user.)
+    if !p.reads_cells(model, c) {
+        return Err(Error::denied(Denial::NoRead));
+    }
+    let dims = model.cube_dimensions(c)?;
+    // Data reservations (administrators write anyway, as on the reference server).
+    let checker = reservations.then(|| model.reservation_checker(c.name(), &dims, &p.user)).flatten();
+    let security = p.cell_security(model, c);
+    let overlay = p.overlay(model, c);
+    if let Some(security) = &security {
+        security.read_ahead(cells.clone());
+    }
+    for cell in cells {
+        if let Some(denial) = checker.as_ref().and_then(|r| r.conflict(cell)) {
+            return Err(Error::denied(denial));
+        }
+        if security.as_ref().is_some_and(|s| !s.allows(cell, Level::Write))
+            || overlay.as_ref().is_some_and(|o| o.locked(cell))
+        {
+            return Err(Error::denied(Denial::Cell));
+        }
+        for (d, &e) in dims.iter().zip(cell) {
+            if !p.element_allows(model, d.name(), e, Level::Write) {
+                if p.element_allows(model, d.name(), e, Level::Read) {
+                    return Err(Error::denied_as(Denial::Cell, "No write access to an element of the cell."));
+                }
+                return Err(Error::not_found("Element", d.element_name(e)));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn check_ops(model: &Model, p: &saltydb_core::security::Principal, ops: &[Op]) -> saltydb_core::Result<()> {
     // The rights of the built-in groups in the cubes of group rights take
     // no value, from anyone: a string cell refused, as on the reference
@@ -510,6 +586,17 @@ pub(crate) fn check_ops(model: &Model, p: &saltydb_core::security::Principal, op
             {
                 return Err(Error::denied(Denial::StringCell));
             }
+        }
+    }
+    // The account cells of the users (`IsDisabled`): the configured
+    // administrator is not disabled, by the cell as by its user.
+    let accounts = |op: &Op| match op {
+        Op::WriteCells { cube, cells } => saltydb_core::security::enabled_by(model, cube, cells),
+        _ => Vec::new(),
+    };
+    for (user, enabled) in ops.iter().flat_map(accounts) {
+        if !enabled && model.is_admin_user(&user) {
+            return Err(Error::denied_as(Denial::NoWrite, "Cannot enable or disable an admin or security admin."));
         }
     }
     if p.admin {
@@ -536,54 +623,10 @@ pub(crate) fn check_ops(model: &Model, p: &saltydb_core::security::Principal, op
         }
         match op {
             Op::WriteCells { cube, cells } | Op::SandboxWrite { cube, cells, .. } => {
-                if cube.starts_with('}') {
-                    writes::check_control_cube_write(model, p, cube, cells)?;
-                } else {
-                    let c = model.cube(cube)?;
-                    if read_only_user(model, &p.user) {
-                        return Err(Error::denied(Denial::ReadOnlyUser));
-                    }
-                    // (A cube read masked: as a control cube's, as on the
-                    // reference server.)
-                    if p.masks_values(model, c.name()) {
-                        return Err(Error::denied(Denial::NoWrite));
-                    }
-                    if !p.cube_level(model, c.name()).can_write() {
-                        return Err(Error::denied(Denial::CubeNoWrite));
-                    }
-                    let dims = model.cube_dimensions(c)?;
-                    // Data reservations (administrators write anyway, as on the reference server).
-                    if let Some(checker) = model.reservation_checker(c.name(), &dims, &p.user) {
-                        if let Some(denial) = cells.iter().find_map(|cell| checker.conflict(&cell.coords)) {
-                            return Err(Error::denied(denial));
-                        }
-                    }
-                    let security = p.cell_security(model, c);
-                    let overlay = p.overlay(model, c);
-                    if let Some(security) = &security {
-                        security.read_ahead(cells.iter().map(|cell| &cell.coords[..]));
-                    }
-                    for cell in cells {
-                        if security
-                            .as_ref()
-                            .is_some_and(|s| !s.allows(&cell.coords, saltydb_core::security::Level::Write))
-                            || overlay.as_ref().is_some_and(|o| o.locked(&cell.coords))
-                        {
-                            return Err(Error::denied(Denial::Cell));
-                        }
-                        for (d, &e) in dims.iter().zip(&cell.coords) {
-                            use saltydb_core::security::Level;
-                            if !p.element_allows(model, d.name(), e, Level::Write) {
-                                if p.element_allows(model, d.name(), e, Level::Read) {
-                                    return Err(Error::denied_as(
-                                        Denial::Cell,
-                                        "No write access to an element of the cell.",
-                                    ));
-                                }
-                                return Err(Error::not_found("Element", d.element_name(e)));
-                            }
-                        }
-                    }
+                check_cells(model, p, model.cube(cube)?, cells.iter().map(|c| c.coords.as_slice()), true)?;
+                // (By the cell as by the user: whoever writes the cube.)
+                if accounts(op).iter().any(|(user, _)| is_admin(user)) {
+                    return Err(admins_only());
                 }
             }
             // Annotations: for whoever may read the cell (and is not read-only).
@@ -593,6 +636,9 @@ pub(crate) fn check_ops(model: &Model, p: &saltydb_core::security::Principal, op
                 }
                 use saltydb_core::security::CellDenial;
                 let cube = model.cube(&annotation.cube).map_err(|_| Error::not_found("Cube", &annotation.cube))?;
+                if p.masks_values(model, cube.name()) {
+                    return Err(Error::denied(Denial::NoWrite));
+                }
                 match p.cell_access(model, cube, &annotation.coords) {
                     Ok(()) => {}
                     Err(CellDenial::Cube) => return Err(Error::not_found("Cube", &annotation.cube)),
@@ -637,17 +683,28 @@ pub(crate) fn check_ops(model: &Model, p: &saltydb_core::security::Principal, op
                 if !p.dimension_level(model, dimension).can_read() {
                     return Err(Error::not_found("Dimension", dimension.clone()));
                 }
+                // (In the order given, those that are not there with those
+                // that are hidden: neither tells which it is.)
+                if let Op::CreatePrivateSubset { hierarchy, elements, .. }
+                | Op::AddPrivateSubsetElements { hierarchy, elements, .. } = op
+                {
+                    let d = model.dimension(dimension)?;
+                    let h = d.hierarchy_or_err(if hierarchy.is_empty() { d.name() } else { hierarchy })?;
+                    for name in elements {
+                        element_seen(model, d, h, name)?;
+                    }
+                }
             }
             Op::SetLock { target, owner } => {
                 use saltydb_core::ops::LockTarget;
-                let level = match target {
-                    LockTarget::Cube(c) => p.cube_level(model, c),
-                    LockTarget::Dimension(d) => p.dimension_level(model, d),
+                let may_lock = match target {
+                    LockTarget::Cube(c) => p.cube_level(model, c).can_lock(),
+                    LockTarget::Dimension(d) => p.dimension_level(model, d).can_lock(),
                     LockTarget::Element { dimension, element } => {
                         let d = model.dimension(dimension)?;
                         let id =
                             d.lookup_default(element).ok_or_else(|| Error::not_found("Element", element.clone()))?;
-                        p.element_level(model, d.name(), id)
+                        p.may_lock_element(model, d.name(), id)
                     }
                 };
                 // Only the holder (or an administrator) unlocks; a lock held
@@ -656,7 +713,7 @@ pub(crate) fn check_ops(model: &Model, p: &saltydb_core::security::Principal, op
                 if held.is_some_and(|h| !h.eq_ignore_ascii_case(&p.user)) {
                     return Err(Error::denied(Denial::NoAdmin));
                 }
-                if owner.is_some() && !level.can_lock() {
+                if owner.is_some() && !may_lock {
                     return Err(Error::denied(Denial::NoLock));
                 }
             }
@@ -741,7 +798,9 @@ pub(crate) fn check_ops(model: &Model, p: &saltydb_core::security::Principal, op
                 }
             }
             _ => {
-                if !p.can_change_model() {
+                if !p.can_change_model()
+                    || saltydb_core::security::is_administrators_change(op, p.can_manage_security())
+                {
                     return Err(Error::denied(Denial::NoAdmin));
                 }
             }
@@ -758,9 +817,14 @@ impl Backend for Secured<'_> {
         if !self.fresh && ops.iter().any(needs_fresh_sign_in) {
             return Err(Error::sign_in_again("A change to users, groups, security or tokens"));
         }
+        credentials::check_giving_up(&*self.inner, self.svc, &ops)?;
         let model = self.inner.model();
         check_ops(&model, &self.principal, &ops)?;
-        self.inner.execute(ops)
+        credentials::check_acting(&model, self.svc.map(|svc| &svc.means), &ops)?;
+        let ended = ended::Ended::by(&model, &ops);
+        self.inner.execute(ops)?;
+        ended.end();
+        Ok(())
     }
     fn inner(&self) -> Option<&dyn Backend> {
         Some(&*self.inner)
@@ -810,6 +874,12 @@ pub trait Backend {
     fn database(&self) -> Option<&Arc<Database>> {
         self.inner()?.database()
     }
+    /// The database, a transaction's too: for its settings. (Security's
+    /// were asked of `database`: a change set of a batch has none, and
+    /// went by no password policy and no recent sign-in.)
+    fn settings_of(&self) -> Option<&Database> {
+        self.inner()?.settings_of()
+    }
     /// The sandbox the request works in, as (owner, name).
     fn sandbox(&self) -> Option<(String, String)> {
         self.inner()?.sandbox()
@@ -833,6 +903,9 @@ impl Backend for Arc<Database> {
     fn database(&self) -> Option<&Arc<Database>> {
         Some(self)
     }
+    fn settings_of(&self) -> Option<&Database> {
+        Some(self)
+    }
     fn execute(&mut self, ops: Vec<Op>) -> saltydb_core::Result<()> {
         Database::execute(self, ops).map(|_| ())
     }
@@ -844,6 +917,9 @@ impl Backend for saltydb_core::Transaction<'_> {
     }
     fn execute(&mut self, ops: Vec<Op>) -> saltydb_core::Result<()> {
         saltydb_core::Transaction::execute(self, ops)
+    }
+    fn settings_of(&self) -> Option<&Database> {
+        Some(saltydb_core::Transaction::database(self))
     }
 }
 
@@ -1407,7 +1483,7 @@ fn dispatch_once(db: &mut dyn Backend, svc: &Services, req: &Request) -> Reply {
     };
     let scope = RequestScope::enter(scoped, svc.sessions.clone(), attributes.clone());
     let fresh = signed_in_lately(&*db, svc);
-    let mut secured = Secured { inner: db, principal, fresh };
+    let mut secured = Secured { inner: db, principal, fresh, svc: Some(svc) };
     // The session's own subsets are part of the model the request sees.
     let mine = svc.session_subsets.of(&svc.session_key());
     let there = elsewhere.map(|(target, _)| target.model());
@@ -1915,15 +1991,9 @@ fn dispatch_resource(db: &mut dyn Backend, svc: &Services, req: &Request) -> R<R
                     return Err(Reply::error(400, "75", format!("Subset \"{}\" is used by a view.", s.name)));
                 }
             }
-            let user = match &node {
-                Node::User(u, ..) => Some(u.name.clone()),
-                _ => None,
-            };
+            // (A deleted user's sessions end with the user, on the server
+            // asked: see `ended`.)
             db.execute(vec![delete_op(&model, &node)?])?;
-            // (A deleted user's sessions end with the user, on the server asked.)
-            if let (Some(user), Some(sessions)) = (user, svc.sessions.as_ref()) {
-                sessions.close_user(&user);
-            }
             Ok(Reply::no_content())
         }
         // `[{"Ordinal": n, "Value": v}, ...]`
@@ -2024,10 +2094,10 @@ fn get_collection(model: &Arc<Model>, parent: Option<Node>, name: &str, call: &C
     // the collection's first where a filter leaves nothing.
     if opts.select.is_some() {
         match items.first() {
-            Some(first) => check_select(first, opts)?,
+            Some(first) => check_select(model, first, opts)?,
             None => {
                 if let Some(first) = collection_iter(model, &parent, name).first() {
-                    check_select(&first, opts)?;
+                    check_select(model, &first, opts)?;
                 }
             }
         }
@@ -2085,7 +2155,7 @@ fn get_view_axis(
 
 /// A selected property that the entity does not have is an error, as on the
 /// reference server (asked of the entities of the model's own kinds).
-fn check_select(node: &Node, opts: &QueryOptions) -> R<()> {
+fn check_select(model: &Model, node: &Node, opts: &QueryOptions) -> R<()> {
     let Some(select) = &opts.select else { return Ok(()) };
     if !matches!(
         node,
@@ -2099,7 +2169,7 @@ fn check_select(node: &Node, opts: &QueryOptions) -> R<()> {
     ) {
         return Ok(());
     }
-    let props = node.props();
+    let props = node.tag_props(model);
     for s in select {
         let head = s.split('/').next().unwrap_or(s);
         if head == "*" || head.starts_with('@') || head.contains('.') || head == "$ref" {
@@ -2121,7 +2191,7 @@ fn check_select(node: &Node, opts: &QueryOptions) -> R<()> {
 /// An entity read.
 fn get_entity(model: &Arc<Model>, node: Node, call: &Call<'_>) -> R<Reply> {
     let Call { opts, prefix, .. } = *call;
-    check_select(&node, opts)?;
+    check_select(model, &node, opts)?;
     check_names(node.type_name(), opts, false)?;
     let ctx_type = match &node {
         Node::View(..) => "NativeView",
@@ -2202,28 +2272,32 @@ fn patch_entity(db: &mut dyn Backend, model: &Arc<Model>, node: Node, call: &Cal
     // (Never a property of the user: taken out before the change.)
     let current = body.as_object_mut().and_then(|m| m.remove("CurrentPassword"));
     if let (Node::User(u, ..), Some(pw)) = (&node, body.get("Password").and_then(Value::as_str)) {
+        // (Whose password it is not theirs to set is told that, before
+        // anything that looks at the password: that it is one of the last
+        // ones told a guess from the administrator's password.)
+        let set = Op::UpdateUser {
+            name: u.name.clone(),
+            friendly_name: None,
+            password_hash: Some(String::new()),
+            enabled: None,
+            earlier_kept: 0,
+        };
+        credentials::may_change(&*db, svc, model, &set)?;
+        // (An application token of theirs alone sets none: who found one
+        // had the user by it, for good.)
+        credentials::ask_current(&*db, svc, u, current.as_ref(), svc.means.own_token(), "change it")?;
         // (Hashed once, by the change itself.)
         password_allowed(&*db, Some(u), pw)?;
-        // A change of one's own password gives the current one, where that
-        // is asked for (`Security.PasswordChangeNeedsCurrent`).
-        let asked = db.database().is_some_and(|d| crate::config::security(d).password_change_needs_current);
-        if asked && u.name.eq_ignore_ascii_case(&svc.identity.user) {
-            let given = current.as_ref().and_then(Value::as_str);
-            if !given.is_some_and(|c| crate::auth::is_password_of(model, &u.name, c)) {
-                return Err(Reply::error(403, "278", "Give your current password ('CurrentPassword') to change it."));
-            }
-        }
     }
     db.execute(patch_ops(&*db, svc, model, &node, &body, earlier_kept(&*db))?)?;
     // The reference server answers a PATCH with the updated entity.
     let model = db.model();
     // (A user's other sessions end with a change of their password; the
     // session that changed it goes on.)
-    if let (Node::User(u, ..), Some(_), Some(sessions), Some(token)) =
-        (&node, body.get("Password"), &svc.sessions, &svc.session)
-    {
+    if let (Node::User(u, ..), Some(_), Some(token)) = (&node, body.get("Password"), &svc.session) {
         if u.name.eq_ignore_ascii_case(&svc.identity.user) {
-            sessions.pin_password(token, &model);
+            let (token, model) = (token.clone(), model.clone());
+            ended::once_committed(move |sessions| sessions.pin_password(&token, &model));
         }
     }
     let node = match (&segs[..segs.len() - 1], segs.last()) {

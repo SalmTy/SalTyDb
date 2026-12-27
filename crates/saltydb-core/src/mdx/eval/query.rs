@@ -54,6 +54,23 @@ impl<'a> Evaluator<'a> {
         Ok(())
     }
 
+    /// Works something out with an evaluator `make` gives: once more from
+    /// the start, elements hidden from the beginning, where a dimension
+    /// some of whose elements may be hidden came up on the way alone.
+    pub(crate) fn worked_out<T>(
+        make: impl Fn() -> Result<Self>,
+        mut work: impl FnMut(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let mut ev = make()?;
+        let v = work(&mut ev);
+        if !ev.secured_late {
+            return v;
+        }
+        let mut ev = make()?;
+        ev.secured = true;
+        work(&mut ev)
+    }
+
     /// Evaluates a standalone set expression (ExecuteMDXSetExpression).
     pub fn evaluate_set(
         model: &'a Model,
@@ -64,12 +81,17 @@ impl<'a> Evaluator<'a> {
     ) -> Result<AxisResult> {
         let expr = crate::mdx::parser::parse_expression(src)?;
         // Set expressions are not bound to a cube.
-        let mut ev = Evaluator::blank(model, opts, filter);
-        ev.lenient_members = true;
-        ev.source = source;
-        let set = ev.eval_set(&expr, &[], None)?;
-        ev.check_places(&[], std::slice::from_ref(&set))?;
-        Ok(ev.axis_result(&set))
+        let blank = || {
+            let mut ev = Evaluator::blank(model, opts, filter);
+            ev.lenient_members = true;
+            ev.source = source;
+            Ok(ev)
+        };
+        Evaluator::worked_out(blank, |ev| {
+            let set = ev.eval_set(&expr, &[], None)?;
+            ev.check_places(&[], std::slice::from_ref(&set))?;
+            Ok(ev.axis_result(&set))
+        })
     }
 
     /// Executes a parsed query against this evaluator's cube.

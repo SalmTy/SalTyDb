@@ -227,7 +227,7 @@ impl<'a> Evaluator<'a> {
             ("levels", V::Hier(h)) => match arg(0) {
                 Some(a) => match self.eval_scalar(a, ctx)? {
                     V::Num(n) => {
-                        let deepest = self.h(h).level_count().saturating_sub(1);
+                        let deepest = self.levels_seen(h).saturating_sub(1);
                         // (A level the hierarchy does not have is an error, as on the
                         // reference server.)
                         if n < 0.0 || n as u32 > deepest {
@@ -244,7 +244,7 @@ impl<'a> Evaluator<'a> {
                 },
                 None => V::Levels(h),
             },
-            ("count", V::Levels(h)) => V::Num(f64::from(self.h(h).level_count())),
+            ("count", V::Levels(h)) => V::Num(f64::from(self.levels_seen(h))),
             // Runtime errors the reference server reports as the cell value.
             ("ordinal", V::Member(_)) => V::Str("ORDINAL: Object not a level (rte 160)".into()),
             ("membervalue", V::Member(_)) => V::Str("MEMBERVALUE: the member has no value of its own".into()),
@@ -265,6 +265,7 @@ impl<'a> Evaluator<'a> {
             ("properties", V::Member(Some(m))) => {
                 let p = arg(0).ok_or_else(|| err("Properties() expects a name"))?;
                 let p = Self::text(&self.eval_scalar(p, ctx)?);
+                self.told_of_parent(m, &p)?;
                 // (A second argument is the word TYPED: the parser takes no
                 // other.)
                 if arg(1).is_some() {
@@ -318,7 +319,9 @@ impl<'a> Evaluator<'a> {
         let name = match m.id {
             MId::Element(e) => {
                 let mut path = Vec::new();
-                Self::member_path(&mut path, self.h(m.h), e, self.occurrence_ups(m).as_deref());
+                let seen = |e: ElementId| self.visible(Mem::el(m.h, e));
+                let seen = self.secured.then_some(&seen as names::Seen);
+                Self::member_path(&mut path, self.h(m.h), e, self.occurrence_ups(m).as_deref(), seen);
                 path.iter().rev().map(|id| hi.dim.element_name(*id)).collect::<Vec<_>>().join("^")
             }
             MId::Calc(_) => self.member_name(m),
@@ -475,12 +478,16 @@ impl<'a> Evaluator<'a> {
             "MEMBER_CAPTION" => V::Str(self.caption(m)?),
             // Like every property read without TYPED, the numbers come as text.
             "LEVEL_NUMBER" => V::Str(self.mdepth(m).to_string()),
-            "CHILDREN_CARDINALITY" => V::Str(self.children(m).len().to_string()),
-            "PARENT_UNIQUE_NAME" => match self.parent(m) {
+            // (Of its children and its parent, those the user may read.)
+            "CHILDREN_CARDINALITY" => {
+                let seen = |c: &Mem| !self.secured || self.visible(*c);
+                V::Str(self.children(m).iter().filter(|c| seen(c)).count().to_string())
+            }
+            "PARENT_UNIQUE_NAME" => match self.seen_parent(m) {
                 Some(p) => self.property(p, "MEMBER_UNIQUE_NAME")?,
                 None => V::Str(String::new()),
             },
-            "PARENT_LEVEL" => V::Str(self.parent(m).map_or(0, |p| self.mdepth(p)).to_string()),
+            "PARENT_LEVEL" => V::Str(self.seen_parent(m).map_or(0, |p| self.mdepth(p)).to_string()),
             "PARENT_COUNT" => V::Str("1".into()),
             // The weight under its parent (a root's: 0).
             "MEMBER_WEIGHT" => V::Str(format!("{:.6}", self.member_weight(m))),
@@ -512,9 +519,25 @@ impl<'a> Evaluator<'a> {
         }))
     }
 
+    /// Asked before a property is read that tells of a member's parent
+    /// (`PARENT_UNIQUE_NAME`, `PARENT_LEVEL`, `MEMBER_WEIGHT`): of one the
+    /// user may not know of, an axis has what a member without a parent
+    /// has, and a formula gives nothing. (An amount times a weight of 0 is
+    /// a figure nobody else is shown.)
+    fn told_of_parent(&mut self, m: Mem, p: &str) -> Result<()> {
+        const OF_PARENT: [&str; 3] = ["PARENT_UNIQUE_NAME", "PARENT_LEVEL", "MEMBER_WEIGHT"];
+        if self.secured
+            && OF_PARENT.iter().any(|q| q.eq_ignore_ascii_case(p))
+            && self.parent(m).is_some_and(|parent| !self.visible(parent))
+        {
+            self.hidden_cell()?;
+        }
+        Ok(())
+    }
+
     /// A member's weight under its parent (0 without one).
     fn member_weight(&self, m: Mem) -> f64 {
-        let (MId::Element(e), Some(Mem { id: MId::Element(p), .. })) = (m.id, self.parent(m)) else { return 0.0 };
+        let (MId::Element(e), Some(Mem { id: MId::Element(p), .. })) = (m.id, self.seen_parent(m)) else { return 0.0 };
         self.h(m.h).children(p).iter().find(|(c, _)| *c == e).map_or(0.0, |(_, w)| *w)
     }
 
@@ -585,6 +608,9 @@ impl<'a> Evaluator<'a> {
         }
         let Ok(dim) = self.model.dimension(&parts[0].name) else { return Ok(None) };
         let dim = dim.clone();
+        if !self.may_name(&dim) {
+            return Ok(None);
+        }
         let attr = &parts[parts.len() - 1].name;
         if dim.attribute(attr).is_none() {
             return Ok(None);
@@ -609,11 +635,21 @@ impl<'a> Evaluator<'a> {
             return Ok(None);
         }
         Ok(Some(match self.current_member(h, ctx) {
-            Some(m) => self.typed_property(m, attr)?,
+            Some(m) => {
+                self.told_of_parent(m, attr)?;
+                self.typed_property(m, attr)?
+            }
             // (The default member, hidden from the user: see `default_named`.)
             None if self.secured => self.hidden_cell()?,
             None => V::Empty,
         }))
+    }
+
+    /// How many levels a hierarchy has for the user: down to the deepest
+    /// with a member they may read.
+    fn levels_seen(&self, h: u16) -> u32 {
+        let (d, h) = (&self.hiers[h as usize].dim, self.h(h));
+        self.filter.deepest_level(d, h).unwrap_or_else(|| h.level_count())
     }
 
     /// Notes that a calculated member's cell is being worked out (in this
@@ -1844,7 +1880,10 @@ impl<'a> Evaluator<'a> {
                 for t in set {
                     let Some(m) = t.first() else { continue };
                     let text = match &attr {
-                        Some(a) => self.text_to_match(*m, a)?,
+                        Some(a) => {
+                            self.told_of_parent(*m, a)?;
+                            self.text_to_match(*m, a)?
+                        }
                         None => self.member_name(*m),
                     };
                     if !text.is_empty() && pattern.matches(&text) {

@@ -1112,3 +1112,102 @@ fn the_last_records_of_the_catalog_and_the_shard_in_every_state_open_as_what_is_
         }
     }
 }
+
+/// A record as a log written by an earlier build holds it: applied and
+/// logged as it is, asked nothing where changes come in.
+fn logged(db: &Db, ops: Vec<Op>) {
+    let lsn = db.last_lsn() + 1;
+    db.apply_catalog_entry(lsn, 1_700_000_000_000_000 + lsn, &ops).unwrap().unwrap();
+}
+
+fn sorted_by_name(dimension: &str) -> Op {
+    Op::SortDimension {
+        dimension: dimension.into(),
+        elements: "ByName".into(),
+        elements_descending: true,
+        components: String::new(),
+        components_descending: false,
+    }
+}
+
+fn lock(dimension: &str, owner: Option<&str>) -> Op {
+    let target = saltydb_core::ops::LockTarget::Dimension(dimension.into());
+    Op::SetLock { target, owner: owner.map(Into::into) }
+}
+
+fn user(name: &str) -> Op {
+    Op::CreateUser { name: name.into(), friendly_name: None, password_hash: None, enabled: true }
+}
+
+fn members(db: &Db, dimension: &str) -> Vec<String> {
+    let model = db.model();
+    let d = model.dimension(dimension).unwrap();
+    d.default_hierarchy().unwrap().members().map(|e| d.element_name(e).to_string()).collect()
+}
+
+/// A log in which a locked dimension was sorted and reordered, as it was
+/// let before that was refused, opens.
+#[test]
+fn a_log_that_sorts_a_locked_dimension_opens() {
+    let db = small();
+    let before = members(&db, "A");
+    logged(&db, vec![lock("A", Some("kim"))]);
+    logged(&db, vec![sorted_by_name("A")]);
+    let sorted = members(&db, "A");
+    assert_ne!(sorted, before);
+    let names = vec!["b".to_string(), "a".to_string()];
+    logged(&db, vec![Op::ReorderElements { dimension: "A".into(), hierarchy: String::new(), names }]);
+    let last = members(&db, "A");
+    let db = db.reopen();
+    assert_eq!(members(&db, "A"), last);
+    // A new one is refused.
+    assert!(db.execute(vec![sorted_by_name("A")]).is_err());
+    assert_eq!(members(&db, "A"), last);
+}
+
+/// A log in which a user was deleted as an element of `}Clients` alone and
+/// then signed in or was disabled opens, and the user left over is deleted
+/// and made again.
+#[test]
+fn a_log_that_goes_on_with_a_user_whose_element_is_gone_opens() {
+    let db = small();
+    db.execute(vec![user("ann"), user("bob")]).unwrap();
+    logged(&db, vec![delete("}Clients", "", "ann")]);
+    logged(&db, vec![Op::UserSignedIn { name: "ann".into() }]);
+    let disabled = Op::UpdateUser {
+        name: "ann".into(),
+        friendly_name: None,
+        password_hash: None,
+        enabled: Some(false),
+        earlier_kept: 0,
+    };
+    let written = db.apply_catalog_entry(db.last_lsn() + 1, 1_700_000_000_000_000, &[disabled]).unwrap();
+    let db = db.reopen();
+    assert_eq!(db.model().user("ann").map(|u| u.enabled), Some(written.is_err()));
+    db.execute(vec![Op::DeleteUser { name: "ann".into() }]).unwrap();
+    db.execute(vec![user("ann")]).unwrap();
+    let db = db.reopen();
+    assert!(db.model().user("ann").is_some_and(|u| u.enabled) && db.model().user("bob").is_some());
+}
+
+/// A user deleted as its element is deleted as a user: said in the log, so
+/// that every node and every replay do the same.
+#[test]
+fn a_user_deleted_as_its_element_is_deleted_in_the_log() {
+    let db = small();
+    db.execute(vec![user("ann"), user("bob"), user("cy")]).unwrap();
+    let gone = |n: &str| Op::DeleteUser { name: n.into() };
+    // As the node that leads a cluster takes them, once and again.
+    let ops = db.prepare_catalog(vec![delete("}Clients", "", "ANN"), user("ann")]).unwrap();
+    assert_eq!(ops, [delete("}Clients", "", "ANN"), gone("ann"), user("ann")]);
+    assert_eq!(db.prepare_catalog(ops.clone()).unwrap(), ops);
+    // Of one name deleted and made in one change, and of those released.
+    db.execute(vec![delete("}Clients", "", "ann"), user("ann")]).unwrap();
+    let detach = Op::DetachElement { dimension: "}Clients".into(), hierarchy: String::new(), name: "bob".into() };
+    db.execute(vec![detach, Op::ReleaseElements { dimension: "}Clients".into() }]).unwrap();
+    db.execute(vec![delete("A", "", "a")]).unwrap();
+    let users = |db: &Db| ["ann", "bob", "cy"].map(|u| db.model().user(u).is_some());
+    assert_eq!(users(&db), [true, false, true]);
+    let db = db.reopen();
+    assert_eq!(users(&db), [true, false, true]);
+}

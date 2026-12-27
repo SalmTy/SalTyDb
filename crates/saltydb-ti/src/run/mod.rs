@@ -81,6 +81,12 @@ pub trait Hooks: Send + Sync + std::fmt::Debug {
         process: &str,
         user: &str,
     ) -> Option<(saltydb_core::cancel::Token, Box<dyn std::any::Any + Send>)>;
+    /// Whether the run may not set its own user's password: it is for a
+    /// session an application token opened, and has no current password to
+    /// show for it.
+    fn keeps_own_password(&self) -> bool {
+        false
+    }
 }
 
 /// The result of an execution.

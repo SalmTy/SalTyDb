@@ -26,6 +26,7 @@ pub(super) fn create_api_token(
 ) -> R<Reply> {
     let Call { prefix, body, .. } = *call;
     let body = parse_body(body)?;
+    let current = body.get("CurrentPassword");
     let token_name =
         body.get("Name").and_then(Value::as_str).ok_or_else(|| bad_request("'Name' is required"))?.trim().to_string();
     let days = match body.get("ExpiresInDays") {
@@ -34,8 +35,15 @@ pub(super) fn create_api_token(
             v.as_f64().filter(|d| *d > 0.0).ok_or_else(|| bad_request("'ExpiresInDays' must be a positive number"))?,
         ),
     };
-    let (secret, record) = crate::auth::new_api_token(&token_name, days);
-    db.execute(vec![Op::CreateApiToken { user: u.name.clone(), token: record.clone() }])?;
+    let (secret, mut record) = crate::auth::new_api_token(&token_name, days);
+    // (A token cannot make itself last by making another.)
+    if let Some(latest) = call.svc.means.token_ends {
+        record.expires_ms = Some(record.expires_ms.map_or(latest, |ends| ends.min(latest)));
+    }
+    let make = Op::CreateApiToken { user: u.name.clone(), token: record.clone() };
+    credentials::may_change(&*db, call.svc, &db.model(), &make)?;
+    credentials::ask_current(&*db, call.svc, u, current, false, "make a token")?;
+    db.execute(vec![make])?;
     let mut v = api_token_json(&u.name, &record);
     v["Token"] = json!(secret);
     prepend_context(&mut v, format!("{prefix}$metadata#saltydb.ApiToken"));
@@ -101,6 +109,10 @@ pub(super) fn access_review(model: &Model) -> R<Reply> {
     let finer = |prefix: &str| -> Vec<String> {
         model.cubes().filter_map(|c| c.name().strip_prefix(prefix).map(str::to_string)).collect()
     };
+    let problems: Vec<Value> = security::misshapen_cubes(model)
+        .into_iter()
+        .map(|(cube, what)| json!({ "Cube": cube, "Message": what }))
+        .collect();
     Ok(Reply::json(
         200,
         json!({
@@ -108,6 +120,7 @@ pub(super) fn access_review(model: &Model) -> R<Reply> {
             "Users": users,
             "ElementSecurity": finer(security::ELEMENT_SECURITY_PREFIX),
             "CellSecurity": finer(security::CELL_SECURITY_PREFIX),
+            "Problems": problems,
         }),
     ))
 }

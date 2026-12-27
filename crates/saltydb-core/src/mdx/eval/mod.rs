@@ -43,16 +43,33 @@ pub trait MemberFilter: Send + Sync {
     fn restricts_dimension(&self, _dimension: &str) -> bool {
         self.restricts_elements()
     }
+    /// The first element of a hierarchy the user may see, a root before any
+    /// other: where a cell is read whose place names nothing of the
+    /// dimension.
+    fn first_visible(&self, d: &Dimension, h: &Hierarchy) -> Option<ElementId> {
+        let seen = |e: &ElementId| self.visible(d.name(), h.name(), *e);
+        h.roots().find(seen).or_else(|| h.members().find(seen))
+    }
     /// The requesting user's private subset of that name (it takes
     /// precedence over a public subset with the same name).
     fn private_subset(&self, _dimension: &str, _hierarchy: &str, _name: &str) -> Option<Arc<crate::dimension::Subset>> {
         None
     }
-    /// Whether the user may read `cube` at all: asked for a cube an
-    /// expression names (`[cube].(tuple)`, `LookupCube`), which need not
+    /// Whether the user may read cells of `cube` at all (the cube and each
+    /// of its dimensions): asked for a cube an expression names (`[cube].(tuple)`, `LookupCube`), which need not
     /// be the one the query is of.
     fn cube_readable(&self, _cube: &Cube) -> bool {
         true
+    }
+    /// Whether the user may read `dimension` at all: asked for one an
+    /// expression names, which need not be of the query's cube.
+    fn dimension_readable(&self, _dimension: &str) -> bool {
+        true
+    }
+    /// How many levels of a hierarchy have a member the user may read, down
+    /// to the deepest that has one (`None`: nothing of it is hidden).
+    fn deepest_level(&self, _dimension: &Dimension, _hierarchy: &Hierarchy) -> Option<u32> {
+        None
     }
     /// Whether cells of `cube` may be hidden from the user (cell security).
     fn hides_cells(&self, _cube: &Cube) -> bool {
@@ -798,6 +815,8 @@ pub struct Evaluator<'a> {
     foreign: HashMap<(String, Vec<ElementId>), V>,
     /// Elements may be hidden from the user (see `hidden`).
     secured: bool,
+    /// They were not known to be when the query began: see `hier_index`.
+    pub(super) secured_late: bool,
     /// Whether an element a query named or reached is hidden from the user,
     /// by hierarchy and element (asked once).
     hidden_seen: HashMap<(u16, ElementId), bool>,
@@ -973,6 +992,7 @@ impl<'a> Evaluator<'a> {
         ev.dims = model.cube_dimensions(cube)?;
         ev.cube = Some(cube);
         ev.masks = filter.hides_cells(cube);
+        ev.secured |= ev.dims.iter().any(|d| filter.restricts_dimension(d.name()));
         Ok(ev)
     }
 
@@ -1005,6 +1025,7 @@ impl<'a> Evaluator<'a> {
             foreign: HashMap::default(),
             named_cubes: Vec::new(),
             secured: filter.restricts_elements(),
+            secured_late: false,
             hidden_seen: HashMap::default(),
             hidden_ids: Default::default(),
             prefetched: Default::default(),
@@ -1084,6 +1105,13 @@ impl<'a> Evaluator<'a> {
         let at = dim.hierarchy_position(hier).expect("hierarchy checked by caller");
         let name = dim.hierarchy_at(at).expect("hierarchy checked by caller").name().to_string();
         let first = self.hiers.iter().position(|h| names_equal(h.dim.name(), dim.name())).unwrap_or(self.hiers.len());
+        // (The users, of whom an ordinary one sees themselves alone also in a
+        // model without element security. How much of a set is asked for was
+        // decided as if nothing were hidden: see `worked_out`.)
+        if !self.secured && self.filter.restricts_dimension(dim.name()) {
+            self.secured = true;
+            self.secured_late = true;
+        }
         self.hiers.push(HInfo { dim: dim.clone(), hier: name, at, pos, first: first as u16 });
         (self.hiers.len() - 1) as u16
     }
@@ -1244,7 +1272,7 @@ impl<'a> Evaluator<'a> {
     /// of the rows that name it are must not depend on who asks.)
     fn holds_every_leaf(&mut self, default: Mem) -> bool {
         let MId::Element(e) = default.id else { return true };
-        if self.secured && self.first_root_of(default.h, |_| true) != Some(default) {
+        if self.secured && self.first_root_of(default.h) != Some(default) {
             return false;
         }
         let hi = &self.hiers[default.h as usize];

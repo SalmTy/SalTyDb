@@ -547,6 +547,18 @@ fn groups_of(s: &Server, user: &str) -> Vec<String> {
     names(&s.by("Admin", "GET", &format!("Users('{user}')/Groups?$select=Name"), Value::Null).body)
 }
 
+/// Shows `G1` and `G2` every user, to write at each: by itself a right on
+/// `}ClientGroups` is for one's own row.
+fn users_open(s: &Server) {
+    admin(s, "POST", "Cubes", cube("}ElementSecurity_}Clients", &["}Clients", "}Groups"]));
+    admin(
+        s,
+        "PATCH",
+        "Cubes('%7DElementSecurity_%7DClients')",
+        json!({ "Rules": "['G1'] = S: 'WRITE'; ['G2'] = S: 'WRITE';" }),
+    );
+}
+
 /// A writer of `}ClientGroups` writes memberships of `ADMIN` as any other,
 /// as on the reference server: a user makes itself or another an
 /// administrator (the rights counting at once, in the same session too),
@@ -569,6 +581,7 @@ fn writers_of_client_groups_give_and_take_admin_memberships() {
             None => s.by(who, "POST", "Dimensions", body).status,
         }
     };
+    users_open(&s);
     // In one session: before, an administrator at once, and not after.
     let first = s.by("u1", "GET", "ActiveUser?$select=Name", Value::Null);
     let session = first.header("Set-Cookie").expect("a session").split(';').next().unwrap().to_string();
@@ -733,6 +746,8 @@ fn the_configured_administrator_is_one_whatever_its_groups() {
     admin(&s, "POST", "Cubes", cube("}CellSecurity_C", &["A", "M", "}Groups"]));
     right3(&s, "}CellSecurity_C", ["a", "v", "G1"], "READ");
     // By a writer of }ClientGroups (u1, through G1): into G1, out of ADMIN.
+    assert_eq!(put(&s, "u1", "}ClientGroups", &["Admin", "G1"], json!("G1")).0, 404);
+    users_open(&s);
     assert_eq!(put(&s, "u1", "}ClientGroups", &["Admin", "G1"], json!("G1")).0, 204);
     assert_eq!(put(&s, "u1", "}ClientGroups", &["Admin", "ADMIN"], json!("")).0, 204);
     let column = "SELECT {[}Groups].[}Groups].[ADMIN]} ON 0, {[}Clients].[}Clients].Members} ON 1 FROM [}ClientGroups]";
@@ -816,6 +831,7 @@ fn the_configured_administrator_outside_admin_by_any_spelling() {
     let me =
         |s: &Server| s.by("sa", "GET", "Users('Admin')?$select=Type&$expand=Groups($select=Name)", Value::Null).body;
     // (u1 writes }ClientGroups, through G1.)
+    users_open(&s);
     for (g, v) in [("SecurityAdmin", "SecurityAdmin"), ("DataAdmin", "DataAdmin"), ("ADMIN", "")] {
         assert_eq!(put(&s, "u1", "}ClientGroups", &["Admin", g], json!(v)).0, 204);
     }

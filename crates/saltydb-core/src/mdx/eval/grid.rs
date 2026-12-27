@@ -1296,7 +1296,9 @@ impl<'a> Evaluator<'a> {
                     Some(Mem { id: MId::Element(p), .. }) => Some(p),
                     _ => tables.parent(e),
                 };
+                // (Under a parent the user may know of, as `MEMBER_WEIGHT`.)
                 let w = parent
+                    .filter(|p| !self.secured || self.visible(Mem::el(m.h, *p)))
                     .and_then(|p| {
                         // (The first edge to a child counts, as a search in order finds it.)
                         let by_child = weights.entry((m.h, p)).or_insert_with(|| {
@@ -1322,7 +1324,9 @@ impl<'a> Evaluator<'a> {
         let (name, unique_name): (Arc<str>, Arc<str>) = match m.id {
             MId::Element(e) if m.via == NO_VIA => {
                 text.clear();
-                Self::push_unique_name_of(text, path, &hi.dim, h, e, None);
+                let seen = |e: ElementId| self.visible(Mem::el(m.h, e));
+                let seen = self.secured.then_some(&seen as names::Seen);
+                Self::push_unique_name_of(text, path, &hi.dim, h, e, None, seen);
                 (hi.dim.element_name(e).into(), text.as_str().into())
             }
             _ => (self.member_name(m).into(), self.unique_name(m).into()),

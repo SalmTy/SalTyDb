@@ -105,6 +105,16 @@ pub(super) fn member_ops(dim: &str, name: &str, body: &Value, ops: &mut Vec<Op>)
     Ok(())
 }
 
+/// Refused unless the caller changes the model: asked before what a change
+/// names is looked up, so that who may not make it is told nothing of
+/// which elements there are.
+pub(super) fn may_change_model() -> R<()> {
+    match principal().can_change_model() {
+        true => Ok(()),
+        false => Err(Error::denied(Denial::NoAdmin).into()),
+    }
+}
+
 /// Executes a POST to a collection; returns the created entity's key.
 pub(super) fn create(db: &mut dyn Backend, parent: Option<&Node>, coll: &str, body: &Value) -> R<String> {
     let mut ops = Vec::new();
@@ -160,6 +170,7 @@ pub(super) fn create(db: &mut dyn Backend, parent: Option<&Node>, coll: &str, bo
         }
         (Some(Node::Dimension(d)), "Hierarchies") => hierarchy_ops(d.name(), body, true, &mut ops)?,
         (Some(Node::Hierarchy(d, h)), "Elements" | "Edges" | "ElementAttributes") => {
+            may_change_model()?;
             listed_ops(d, h, coll, body, &mut ops)?
         }
         (None, "Users") => {
@@ -177,7 +188,7 @@ pub(super) fn create(db: &mut dyn Backend, parent: Option<&Node>, coll: &str, bo
                     .transpose()?,
                 enabled: body.get("Enabled").and_then(Value::as_bool).unwrap_or(true),
             });
-            db.execute(std::mem::take(&mut ops))?;
+            // (With its groups in one change: a group refused, no user is made.)
             if let Some(groups) = groups {
                 ops.push(Op::SetUserGroups { user: name.clone(), groups });
             }
@@ -362,6 +373,7 @@ pub(super) fn create_listed(db: &mut dyn Backend, parent: &Node, coll: &str, ite
     let Node::Hierarchy(d, h) = parent else {
         return Err(Reply::error(405, "278", format!("POST not allowed on '{coll}'.")));
     };
+    may_change_model()?;
     let mut ops = Vec::with_capacity(items.len());
     let mut created = Vec::with_capacity(items.len());
     for item in items {
@@ -596,7 +608,14 @@ pub(super) fn axis_entries(
                     let Node::Subset(d, h, ..) = &subset else { unreachable!() };
                     // (The one selected while the subset has it, else the
                     // first: where the view is run.)
-                    let selected = selected.and_then(|name| d.try_lookup_in(hier(d, h), name));
+                    // (One hidden from the reader is not the one the view
+                    // stands at for them.)
+                    let p = principal();
+                    let seen = |id: &saltydb_core::ElementId| {
+                        p.dimension_level(model, d.name()).can_read()
+                            && p.element_allows(model, d.name(), *id, saltydb_core::security::Level::Read)
+                    };
+                    let selected = selected.and_then(|name| d.try_lookup_in(hier(d, h), name)).filter(seen);
                     let listed = match entry.is_all() && selected.is_some() {
                         true => None,
                         false => subset.nav(model, "Elements"),
@@ -626,10 +645,48 @@ pub(super) fn axis_entries(
     Ok(out)
 }
 
+/// Refuses the elements that a view's definition names and the caller may
+/// not read, with those that are not there: both are not found, the first
+/// of them told. (What it names of a dimension that is not the cube's is
+/// refused for that, whether or not it is there: `NativeView::check`.)
+fn refuse_hidden<'v>(
+    model: &Model,
+    cube: &Cube,
+    axes: impl Iterator<Item = &'v saltydb_core::view::ViewAxis>,
+    titles: impl Iterator<Item = &'v saltydb_core::view::ViewTitle>,
+) -> R<()> {
+    let seen = |axis: &saltydb_core::view::ViewAxis, names: &[String]| -> R<()> {
+        if cube.dimension_position(&axis.dimension).is_none() {
+            return Ok(());
+        }
+        let Ok(d) = model.dimension(&axis.dimension) else { return Ok(()) };
+        let Some(h) = d.hierarchy(&axis.hierarchy) else { return Ok(()) };
+        names.iter().try_for_each(|e| element_seen(model, d, h, e).map(drop)).map_err(Reply::from)
+    };
+    if principal().sees_every_element() {
+        return Ok(());
+    }
+    for a in axes {
+        if let saltydb_core::view::SubsetRef::Elements(names) = &a.subset {
+            seen(a, names)?;
+        }
+    }
+    for t in titles {
+        seen(&t.axis, t.selected.as_slice())?;
+    }
+    Ok(())
+}
+
 /// Parses a reference server view definition (MDXView or NativeView).
 fn parse_view(model: &Model, cube: &Cube, body: &Value) -> R<saltydb_core::view::View> {
     use saltydb_core::view::{NativeView, Placed, View, ViewKind};
     let name = str_field(body, "Name")?.to_string();
+    // (No view is made of a cube its maker may not query, as on the
+    // reference server: what is wrong with one would tell the names of the
+    // dimension hidden from them.)
+    if !principal().reads_cells(model, cube) {
+        return Err(Error::denied(Denial::NoRead).into());
+    }
     let ty = body.get("@odata.type").and_then(Value::as_str).unwrap_or("");
     if ty.ends_with("MDXView") || (ty.is_empty() && body.get("MDX").is_some()) {
         let mdx = str_field(body, "MDX")?.to_string();
@@ -657,6 +714,13 @@ fn parse_view(model: &Model, cube: &Cube, body: &Value) -> R<saltydb_core::view:
         ))
     };
     // (What is not there is told first, as on the reference server.)
+    let titles = native.titles.iter();
+    refuse_hidden(
+        model,
+        cube,
+        native.columns.iter().chain(&native.rows).chain(titles.clone().map(|t| &t.axis)),
+        titles,
+    )?;
     native.check(model, cube)?;
     match native.placed(cube) {
         Placed::Once => Ok(View { name, kind: ViewKind::Native(native) }),
@@ -828,12 +892,18 @@ pub(super) fn save_subset_as(
     if let Some(set) = expression.take_if(|_| fixed) {
         let p = principal();
         let own = saltydb_core::security::ElementFilter::new(model, &p);
-        let filter = listing_filter(owner, &own, model);
+        // (By whose it will be, not whose it was: the caller's own list
+        // holds what the caller sees.)
+        let kept = if private { &SubsetOwner::Private } else { owner };
+        let filter = listing_filter(kept, &own, model);
         let source = db.database().map(|d| d.as_ref() as &dyn saltydb_core::mdx::CellSource);
         let axis = saltydb_core::mdx::execute_set_with(model, &set, svc.mdx, &filter, source)?;
         elements = axis.tuples.iter().filter_map(|t| t.first().map(|m| m.name.to_string())).collect();
     }
     let hh = hier(d, h);
+    if private {
+        elements = still_seen(model, d, hh, elements);
+    }
     let (dimension, hierarchy) = (d.name().to_string(), hh.name().to_string());
     let kept = saltydb_core::dimension::Subset { name: name.clone(), expression, elements };
     let (expression, elements) = (kept.expression.clone(), kept.elements.clone());
@@ -851,6 +921,12 @@ pub(super) fn save_subset_as(
     let mut v = render_entity(model, &node, opts)?;
     prepend_context(&mut v, format!("../../../$metadata#{}/$entity", node.context_path()));
     Ok(Reply::json(201, v))
+}
+
+/// The elements of a list kept from before without those that are gone or
+/// hidden from the caller since: what a private subset made of it holds.
+fn still_seen(model: &Model, d: &Dimension, h: &saltydb_core::Hierarchy, elements: Vec<String>) -> Vec<String> {
+    elements.into_iter().filter(|e| element_seen(model, d, h, e).is_ok()).collect()
 }
 
 /// The changes that make a subset again with another expression or list:
@@ -1017,7 +1093,7 @@ fn hierarchy_patch(d: &Dimension, h: &str, body: &Value) -> R<Vec<Op>> {
 /// How many of a user's passwords before a new one the user keeps
 /// (`Security.PasswordHistory`, less the current one).
 pub(super) fn earlier_kept(db: &dyn Backend) -> u32 {
-    db.database().map_or(0, |d| d.config().security.password_history.saturating_sub(1))
+    db.settings_of().map_or(0, |d| d.config().security.password_history.saturating_sub(1))
 }
 
 pub(super) fn patch_ops(
@@ -1115,7 +1191,10 @@ pub(super) fn patch_ops(
         // subset's elements; an expression replaces the definition.
         Node::Subset(d, h, sub, owner @ (SubsetOwner::Public | SubsetOwner::Private)) => {
             let mut expression = sub.expression.clone();
-            let mut elements = sub.elements.clone();
+            let mut elements = match owner {
+                SubsetOwner::Private => still_seen(model, d, hier(d, h), sub.elements.clone()),
+                _ => sub.elements.clone(),
+            };
             // Elements bound to a static subset, its expression untouched:
             // appended to the subset as the catalog holds it when the change
             // lands. (The whole list made here, from this node's copy, put
@@ -1193,6 +1272,16 @@ pub(super) fn patch_ops(
             let mut view = (**v).clone();
             if let saltydb_core::view::ViewKind::Native(_) = &view.kind {
                 let parsed = parse_native_parts(body)?;
+                if !principal().reads_cells(model, c) {
+                    return Err(Error::denied(Denial::NoRead).into());
+                }
+                let titles = parsed.titles.iter().flatten();
+                refuse_hidden(
+                    model,
+                    c,
+                    parsed.columns.iter().chain(&parsed.rows).flatten().chain(titles.clone().map(|t| &t.axis)),
+                    titles,
+                )?;
                 patch.columns = parsed.columns;
                 patch.rows = parsed.rows;
                 patch.titles = parsed.titles;
@@ -1291,6 +1380,12 @@ impl saltydb_core::mdx::MemberFilter for ListingFilter<'_, '_> {
     fn restricts_dimension(&self, dimension: &str) -> bool {
         !self.public && self.own.restricts_dimension(dimension)
     }
+    fn first_visible(&self, d: &Dimension, h: &saltydb_core::Hierarchy) -> Option<saltydb_core::ElementId> {
+        match self.public {
+            true => h.roots().next().or_else(|| h.members().next()),
+            false => self.own.first_visible(d, h),
+        }
+    }
     fn private_subset(
         &self,
         dimension: &str,
@@ -1301,6 +1396,15 @@ impl saltydb_core::mdx::MemberFilter for ListingFilter<'_, '_> {
     }
     fn cube_readable(&self, cube: &saltydb_core::Cube) -> bool {
         self.own.cube_readable(cube)
+    }
+    fn dimension_readable(&self, dimension: &str) -> bool {
+        self.own.dimension_readable(dimension)
+    }
+    fn deepest_level(&self, d: &Dimension, h: &saltydb_core::Hierarchy) -> Option<u32> {
+        if self.public {
+            return None;
+        }
+        self.own.deepest_level(d, h)
     }
     fn cube_masked(&self, cube: &saltydb_core::Cube) -> bool {
         self.own.cube_masked(cube)
@@ -1348,6 +1452,9 @@ pub(super) fn delete_listed_element(
         // (An element is deleted from its hierarchy alone.)
         _ => return Err(Reply::not_allowed("DELETE")),
     };
+    if matches!(owner, SubsetOwner::Public) {
+        may_change_model()?;
+    }
     let hh = hier(&d, &h);
     let listed: Vec<String> = match &s.expression {
         None => s.elements.clone(),
@@ -1362,9 +1469,7 @@ pub(super) fn delete_listed_element(
                 .collect()
         }
     };
-    let named = |name: &str| -> R<saltydb_core::ElementId> {
-        d.lookup_in(hh, name).map_err(|_| Reply::from(Error::not_found("Element", name.to_string())))
-    };
+    let named = |name: &str| element_seen(model, &d, hh, name).map_err(Reply::from);
     let out = match &last.key {
         Some(Key::Single(name)) => Some(named(name)?),
         Some(_) => return Err(bad_request("an element is named by its name")),
@@ -1403,11 +1508,11 @@ pub(super) fn delete_listed_element(
 
 /// A write of cells of a control cube by a user other than an
 /// administrator (see `check_ops`).
-pub(super) fn check_control_cube_write(
+pub(super) fn check_control_cube_write<'c>(
     model: &Model,
     p: &saltydb_core::security::Principal,
-    cube: &str,
-    cells: &[saltydb_core::ops::CellWrite],
+    c: &Cube,
+    cells: impl Iterator<Item = &'c [saltydb_core::ElementId]>,
 ) -> saltydb_core::Result<()> {
     // Control cubes (attributes, picklists, properties, the security cubes):
     // as `Principal::cube_level` gives (`}CubeSecurity`, the rights written
@@ -1416,7 +1521,6 @@ pub(super) fn check_control_cube_write(
     // server: a cube read masked refuses the write (67), a cell read but not
     // written is a string cell refused (285; a number in a cube read but not
     // written, but for attributes, 144), an element not read is not found.
-    let c = model.cube(cube)?;
     if read_only_user(model, &p.user) {
         return Err(Error::denied(Denial::ReadOnlyUser));
     }
@@ -1427,13 +1531,23 @@ pub(super) fn check_control_cube_write(
     if !level.can_read() {
         return Err(Error::not_found("Cube", c.name()));
     }
+    // (The attributes of a dimension hidden from the user among them.)
+    if !p.reads_cells(model, c) {
+        return Err(Error::denied(Denial::NoRead));
+    }
     // (An element not read is not found before the cube's right is asked
     // about, as on the reference server.)
     use saltydb_core::security::Level;
     let dims = model.cube_dimensions(c)?;
     let mut read_only = !level.can_write();
+    let mut a_number = false;
     for cell in cells {
-        for (d, &e) in dims.iter().zip(&cell.coords) {
+        // A writer of `}ClientGroups` writes memberships of `ADMIN` too, as on
+        // the reference server (a user makes itself an administrator), but for
+        // a security administrator, to whom they are read-only.
+        read_only |= p.admin_membership_read_only(model, c.name(), cell);
+        a_number |= !Cube::is_text(&dims, cell);
+        for (d, &e) in dims.iter().zip(cell) {
             if !p.element_allows(model, d.name(), e, Level::Write) {
                 if !p.element_allows(model, d.name(), e, Level::Read) {
                     return Err(Error::not_found("Element", d.element_name(e)));
@@ -1442,17 +1556,8 @@ pub(super) fn check_control_cube_write(
             }
         }
     }
-    if !level.can_write()
-        && !c.name().starts_with(saltydb_core::cube::ATTRIBUTES_PREFIX)
-        && cells.iter().any(|cell| !saltydb_core::Cube::is_text(&dims, &cell.coords))
-    {
+    if !level.can_write() && !c.name().starts_with(saltydb_core::cube::ATTRIBUTES_PREFIX) && a_number {
         return Err(Error::denied(Denial::CubeNoWrite));
-    }
-    // A writer of `}ClientGroups` writes memberships of `ADMIN` too, as on
-    // the reference server (a user makes itself an administrator), but for
-    // a security administrator, to whom they are read-only.
-    if cells.iter().any(|cell| p.admin_membership_read_only(model, c.name(), &cell.coords)) {
-        read_only = true;
     }
     if read_only {
         return Err(Error::denied(Denial::StringCell));

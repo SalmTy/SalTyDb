@@ -172,7 +172,7 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
                         let Err(e) = db.execute(vec![op]) else { break };
                         match db.model().sandbox(&owner, &name) {
                             Some(changed) if changed.revision() != at && attempt < 16 => at = changed.revision(),
-                            _ => return Err(e.into()),
+                            _ => return Err(crate::rest::unnamed(e).into()),
                         }
                     }
                 }
@@ -223,7 +223,7 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
                             Err(e) if e.is_rule_race() && attempt < saltydb_core::error::RULE_RACE_ATTEMPTS => {
                                 model = db.model()
                             }
-                            Err(e) => return Err(e.into()),
+                            Err(e) => return Err(crate::rest::unnamed(e).into()),
                         }
                     }
                 }
