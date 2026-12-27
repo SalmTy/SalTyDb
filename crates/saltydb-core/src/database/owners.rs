@@ -106,6 +106,16 @@ impl Database {
             if now.shard() != shard {
                 return Err(Error::invalid(format!("cube '{cube}' {MOVED}")));
             }
+            // (Closed by a move whose hold may be gone: the move or its end
+            // is waited for, as its owner is.)
+            if super::twophase::closed(model, shard, cube, Some(now.created_ms())) {
+                if Instant::now() >= deadline {
+                    return Err(Error::LockTimeout(cube.to_string()));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+                c = now;
+                continue;
+            }
             // (Taken with the cube still unowned: an owner may have come
             // between the wait and here.)
             if released && Arc::ptr_eq(&now, &c) && c.accept(holder.tx, false) {

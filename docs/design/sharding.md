@@ -97,7 +97,11 @@ cube at the leader of its shard, as a read-modify-write does) and then write to 
 1. A staging cube `Moving_~<cube>` is created on the target shard, and the cube's cells are
    copied into it in pages of 100K through the target shard's own log, so every replica of
    that shard gets them in order.
-2. `MoveCube` goes through the catalog, and is the move: on every node the cube takes the
+2. The cube is closed on its old shard: the shard prepares, as it prepares the writes of a
+   transaction over several shards, that no write of the cube is applied from this place in its
+   log on. Its leader takes that only from who owns the cube there still.
+3. `MoveCube` goes through the catalog, together with the decision of that transaction, and is the
+   move: on every node the cube takes the
    staging cube's shard and cells (one store from here on; no cells on a node that does not
    hold the shard, where the cube is an empty shell, as a remote cube is). The record names
    the position of the target shard's log the copy ends at, and a node that holds that shard
@@ -105,21 +109,42 @@ cube at the leader of its shard, as a read-modify-write does) and then write to 
    log reach a node apart, and the cube is never there with a part of its cells. No entry of
    the shard's log up to the copy's end waits for the record in turn (each was taken before
    the record was asked for).
-3. The mover keeps the cube until the leader of its old shard has the record too (until then
-   that leader would take writes for the cube), then deletes the staging cube.
+4. The end of the transaction goes to the old shard, whose leader takes it once its catalog has the
+   record (until then the cube is closed there), and the staging cube is deleted.
 
-Until the record of step 2 the cube is on its old shard, whole; from it, on its new shard,
+Until the record of step 3 the cube is on its old shard, whole; from it, on its new shard,
 whole. A move that stops anywhere (its node stopped, its hold on the cube lost) has moved the
 cube or has not; what it leaves is a staging cube, hidden by its name, which the next move of
 the cube clears. An answer to the record that does not come (a timeout) is not a refusal: the
-record is asked for again, which changes nothing where it is made already, for up to five
-minutes; a mover that has to give up without knowing leaves the staging cube (the record needs
-it if it is made yet) and its hold on the cube.
+record is asked for again, which changes nothing where it is made already, until the catalog says
+how the transaction was decided.
+
+Why step 2: the mover's hold on the cube is known to the leader of the shard, in its memory, and
+to the nodes a new leader asks. A mover that reaches the catalog's leader and not the shard's new
+one did not learn that its hold had run out there, for up to a lease, and switched the cube over
+the writes that leader had acknowledged meanwhile. What is prepared is in the shard's log: every
+leader after it has it, each node applies it at the same place among the writes (one that a leader
+let through before it knew is refused there, and sent again where the cube is), and it is in
+the shard's snapshots, the checkpoints and the logs of every node, as any prepared transaction is.
+And it always ends, as every prepared transaction does: a mover that is gone is outlived by the
+shard's leader, which after 30 s (`docs/storage-and-recovery.md`) has the catalog record that the
+transaction is aborted, then opens the cube. The first decision stands, so the switch of a mover
+that comes back later is refused, the decision with it, and nothing is moved. While the catalog has
+no majority nothing can be decided, and a cube closed just before that stays closed until it has.
+The record names the cube and the staging cube by their creation times as well: a cube deleted or
+made again under its name meanwhile is not switched.
+
+Writes that a transaction over several shards has prepared for a cube are committed or aborted
+before the cube is closed (its owner waits for them, and at one place of a log a cube is closed or
+has writes prepared, not both), so the copy has them. A node that has the switch already as it
+applies their commit leaves them out: they came with the copy. A transaction whose cube moved
+before its writes were prepared is aborted by the shard the cube left, and committed again where it
+is.
 
 The mover's hold is a lease (`LockLeaseSeconds`) kept by a thread of its own every third of
 its length, by a call that fails once the cube is not the mover's (the lease lapsed, or the
-shard has another leader, which knows no owner); a move whose cube is not kept stops before
-its switch. A leader that takes ownership of a cube waits for the writes it has already taken
+shard has another leader, which knows no owner); a move whose cube is not kept stops, and is not
+let close the cube. A leader that takes ownership of a cube waits for the writes it has already taken
 for the cube and not applied yet.
 
 A cube's definition records the move that last brought it to its shard: the staging cube (name
@@ -249,9 +274,9 @@ cubes that exceed one machine.
   answered; meanwhile a write is sent on for 10 s, then answered `503` with nothing done. So a shard
   whose copies have a majority, in a cluster whose catalog has none (three of five nodes down), goes
   on under the leader it has, and takes no write under a new one until the catalog's majority is back.
-  Known limit: a node that moves a cube and is cut off from the new leader of the cube's old shard,
-  but not from the catalog's leader, may make the switch for up to a lease (`LockLeaseSeconds`) after
-  it last kept the cube; a write of the cube the new leader took meanwhile is lost with the switch.
+  A node that moves a cube and is cut off from the new leader of the cube's old shard, but not from
+  the catalog's leader, cannot switch the cube over that leader's writes: see step 2 of a cube's move above on how
+  the cube is closed first.
   A query through a node whose
   catalog lacks a move still reads the cube as it was on its old shard, as it reads the model of
   before a change it has yet to be told of.

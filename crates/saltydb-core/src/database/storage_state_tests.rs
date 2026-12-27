@@ -822,10 +822,13 @@ fn a_two_phase_transaction_after_every_step_with_a_checkpoint_after_any_reads_ba
         let step = |db: &Database, s: TxStep| match s {
             TxStep::Prepare => {
                 let model = db.model();
-                let writes = vec![
-                    twophase::named(&model, "Plain", &set, false).unwrap(),
-                    twophase::named(&model, "Plain", &add, true).unwrap(),
-                ];
+                // (No creation time: a database on its own does not log its
+                // cubes' as they were, as the nodes of a cluster do.)
+                let named = |cells: &[CellWrite], add| NamedCells {
+                    made_ms: None,
+                    ..twophase::named(&model, "Plain", cells, add).unwrap()
+                };
+                let writes = vec![named(&set, false), named(&add, true)];
                 let next = db.applied_lsn(Some(shard)) + 1;
                 db.apply_shard_tx(shard, next, 7_000, &[Op::PrepareTx { txid: txid.clone(), shard, writes }])
                     .unwrap()

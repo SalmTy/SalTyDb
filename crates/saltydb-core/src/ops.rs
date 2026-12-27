@@ -613,6 +613,30 @@ pub struct NamedCells {
     /// this place among the transaction's writes to the shard.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub clear: bool,
+    /// Nothing is written: the cube is closed to every write of the shard for
+    /// as long as this is prepared (a move, before the catalog switches the
+    /// cube to its new shard: see `Database::move_cube`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub closes: bool,
+    /// The cube's creation time, by which it is known where it was made again
+    /// under its name since. `None`: a cube the transaction makes itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub made_ms: Option<u64>,
+}
+
+impl NamedCells {
+    /// What closes a cube, made at `made_ms`, to the writes of its shard.
+    pub fn closing(cube: &str, made_ms: u64) -> NamedCells {
+        NamedCells {
+            cube: cube.to_string(),
+            cells: Vec::new(),
+            add: false,
+            meant: Vec::new(),
+            clear: false,
+            closes: true,
+            made_ms: Some(made_ms),
+        }
+    }
 }
 
 /// An edge of [`Op::ReplaceHierarchy`]: parent, child, weight.
@@ -1104,6 +1128,11 @@ pub enum Op {
         cube: String,
         staged: String,
         pages: u64,
+        /// The creation times of the cube and of `staged`: of another one
+        /// made under either name meanwhile, nothing is moved. (Not in the
+        /// logs of 0.9.0-beta.27.)
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        made_ms: Option<(u64, u64)>,
     },
     /// Locks an object for `owner`, or unlocks it (`None`).
     SetLock {

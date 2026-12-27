@@ -1024,8 +1024,7 @@ impl Database {
         let remote = self.remote.read().clone().ok_or_else(|| Error::invalid("cluster peers are not connected"))?;
         if !cells_only {
             if ops.iter().any(twophase::is_shards) {
-                let model = self.model();
-                return self.commit_two_phase(&model, ops);
+                return self.commit_two_phase(ops);
             }
             let r = remote.execute(self.name(), None, ops)?;
             self.wait_made(r.catalog_lsn, CATALOG_WAIT)?;
@@ -1039,7 +1038,7 @@ impl Database {
             }
         }
         if shards.len() > 1 {
-            return self.commit_two_phase(&model, ops);
+            return self.commit_two_phase(ops);
         }
         let mut shard = *shards.iter().next().expect("at least one shard");
         // The cube moved to another shard while the write waited, or as it
@@ -1129,7 +1128,13 @@ impl Database {
                 // the transaction makes is not there yet, or is another.
                 Op::PrepareTx { writes, .. } => {
                     for w in writes {
-                        let here = model.cube(&w.cube).is_ok_and(|c| c.shard() == shard);
+                        let there = model.cube(&w.cube).ok().map(|c| (c.shard(), c.created_ms()));
+                        // (Moved since the transaction looked: it is told, and
+                        // prepares its writes where the cube is.)
+                        if there.is_some_and(|(at, made)| at != shard && w.made_ms == Some(made)) {
+                            return Err(Error::invalid(format!("cube '{}' {MOVED}", w.cube)));
+                        }
+                        let here = there.is_some_and(|(at, _)| at == shard);
                         if here || holder.owns(&w.cube) {
                             self.admit_write(shard, &w.cube, holder, deadline, &mut model, &mut accepted)?;
                         }
@@ -2186,9 +2191,6 @@ type MoveStep<'a, T> = dyn Fn(&Database) -> Result<T> + Sync + 'a;
 /// How long a move asks for the catalog's switch again while it is not
 /// known to be made.
 const MOVE_SWITCH_FOR: Duration = Duration::from_secs(300);
-/// How long a move keeps its cube for the leader of the cube's old shard to
-/// have the switch.
-const MOVE_SEEN_FOR: Duration = Duration::from_secs(60);
 
 /// A move's hold on its cube (see `Database::move_cube_copied`).
 struct MoveHold {
@@ -2199,8 +2201,6 @@ struct MoveHold {
     lost: Mutex<Option<String>>,
     /// The move has no more use for the cube.
     done: AtomicBool,
-    /// The leader of the cube's old shard has the cube on another shard.
-    left: AtomicBool,
 }
 
 impl MoveHold {

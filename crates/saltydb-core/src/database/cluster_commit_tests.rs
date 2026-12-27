@@ -2351,4 +2351,5 @@ fn a_shard_the_checkpoint_knows_is_kept_without_its_logs_folder() {
 }
 
 mod moved_snapshots;
+mod moves;
 mod orders;

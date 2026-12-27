@@ -228,6 +228,11 @@ impl Database {
         for op in ops {
             let Some(cube) = op.cells_of() else { continue };
             let expected = write.incarnations.iter().find(|(n, _)| names_equal(n, cube)).map(|(_, t)| *t);
+            if twophase::closed(model, shard, cube, expected) {
+                left_out(format!("'{cube}', entry {lsn} of shard {shard}: the cube is closed, as it is being moved"));
+                left.get_or_insert_with(|| cube.to_string());
+                continue;
+            }
             // The cube whose cells a write to staging cube `cube` (made at
             // `created`) is a part of the copy of, for this node: one moved
             // here by a move this entry is of.

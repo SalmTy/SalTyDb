@@ -1058,6 +1058,8 @@ fn entries_of_prepared_writes_are_found_again_and_cut_anywhere_the_log_opens_wit
             cells,
             add: false,
             clear: false,
+            closes: false,
+            made_ms: None,
             meant: vec![
                 (0..n).map(|i| meant(i, format!("e{i}"), None)).collect(),
                 vec![meant(70_000, "Total \u{e9}".into(), Some("alt"))],
@@ -1068,6 +1070,8 @@ fn entries_of_prepared_writes_are_found_again_and_cut_anywhere_the_log_opens_wit
             cells: vec![CellWrite { coords: vec![1, 2], value: CellValue::Number(-0.5) }],
             add: true,
             clear: false,
+            closes: false,
+            made_ms: None,
             meant: vec![vec![meant(1, "e1".into(), None)], vec![meant(2, "v".into(), None)]],
         };
         vec![set, add]

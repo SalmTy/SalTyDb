@@ -270,5 +270,13 @@ fn named_fig(
 ) -> crate::ops::NamedCells {
     let cells =
         coords.into_iter().enumerate().map(|(i, coords)| crate::ops::CellWrite { coords, value: value(i) }).collect();
-    crate::ops::NamedCells { cube: "Sales plan".into(), cells, add: false, meant, clear: false }
+    crate::ops::NamedCells {
+        cube: "Sales plan".into(),
+        cells,
+        add: false,
+        meant,
+        clear: false,
+        closes: false,
+        made_ms: None,
+    }
 }

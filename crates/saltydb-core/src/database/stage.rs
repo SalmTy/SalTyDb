@@ -1343,9 +1343,12 @@ fn stage_objects(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_li
             membership.may_follow(model.cluster.as_ref())?;
             model.cluster = Some(membership.clone());
         }
-        Op::MoveCube { cube, staged, pages } => {
+        Op::MoveCube { cube, staged, pages, made_ms } => {
             let c = model.cube(cube)?.clone();
             let s = model.cube(staged)?.clone();
+            if !model.replaying && made_ms.is_some_and(|made| made != (c.created_ms(), s.created_ms())) {
+                return Err(Error::invalid(format!("cube '{cube}' was made again while it was being moved")));
+            }
             if c.attribute_dimension().is_some() || c.dimensions() != s.dimensions() {
                 return Err(Error::invalid(format!("cube '{cube}' cannot take the cells of '{staged}'")));
             }

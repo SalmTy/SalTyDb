@@ -27,6 +27,11 @@ impl Keeps {
     pub(super) fn entries(&self) -> Vec<Entry> {
         self.entries.lock().clone()
     }
+
+    /// The node leads on, started again.
+    pub(super) fn goes_on_with(&self, db: &Arc<Database>) {
+        *self.db.lock() = Arc::downgrade(db);
+    }
 }
 
 impl Remote for Keeps {
@@ -116,6 +121,8 @@ pub(super) fn held(db: &Database) -> String {
 pub(super) enum Ahead {
     Catalog,
     Shards,
+    /// One shard is applied last.
+    Behind(u32),
     Drawn(u64),
 }
 
@@ -148,6 +155,7 @@ pub(super) fn applied(dir: &Path, entries: &[Entry], ahead: Ahead, restarts: usi
         let g = match ahead {
             Ahead::Catalog => open[0],
             Ahead::Shards => open[open.len() - 1],
+            Ahead::Behind(s) => *open.iter().find(|g| **g != s as usize + 1).unwrap_or(&open[0]),
             Ahead::Drawn(_) => {
                 drawn = drawn.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
                 open[(drawn >> 33) as usize % open.len()]
@@ -179,7 +187,9 @@ pub(super) fn alike(script: impl FnOnce(&Arc<Database>)) -> String {
     script(&db);
     let (want, entries) = (held(&db), keeps.entries());
     let mut wrong = Vec::new();
-    let orders = [Ahead::Catalog, Ahead::Shards].into_iter().chain((1..=12).map(Ahead::Drawn));
+    let orders = [Ahead::Catalog, Ahead::Shards, Ahead::Behind(0), Ahead::Behind(1)]
+        .into_iter()
+        .chain((1..=12).map(Ahead::Drawn));
     for (i, ahead) in orders.enumerate() {
         for restarts in [0, 1, 3] {
             let got = applied(&dir.path().join(format!("{i}-{restarts}")), &entries, ahead, restarts);
