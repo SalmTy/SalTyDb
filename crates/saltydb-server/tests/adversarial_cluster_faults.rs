@@ -1024,7 +1024,7 @@ fn holds(n: &Node, cube: &str) -> bool {
 fn storm(fleet: &Fleet, via: &[usize], cube: &str, from: usize, tail: u64, during: impl FnOnce()) -> Ledger {
     let leaves = fleet.leaves.load(Ordering::Relaxed);
     let stop = AtomicBool::new(false);
-    let made = AtomicUsize::new(0);
+    let made = saltydb_server::testkit::Pace::new();
     let writers: Vec<Arc<Node>> = via.iter().map(|i| fleet.n(*i)).collect();
     std::thread::scope(|sc| {
         let _ends = saltydb_server::testkit::Stops(&stop);
@@ -1038,7 +1038,7 @@ fn storm(fleet: &Fleet, via: &[usize], cube: &str, from: usize, tail: u64, durin
                     let mut slot = from + w;
                     while !stop.load(Ordering::Relaxed) && slot < leaves {
                         if ledger.put(n, cube, slot) == Told::Made {
-                            made.fetch_add(1, Ordering::Relaxed);
+                            made.add(1);
                         }
                         slot += count;
                         std::thread::sleep(Duration::from_millis(6));
@@ -1049,7 +1049,7 @@ fn storm(fleet: &Fleet, via: &[usize], cube: &str, from: usize, tail: u64, durin
             .collect();
         during();
         std::thread::sleep(Duration::from_millis(tail));
-        saltydb_server::testkit::more_than(&made, 50, || hs.iter().all(|h| h.is_finished()));
+        made.more_than(50, || hs.iter().all(|h| h.is_finished()));
         stop.store(true, Ordering::Relaxed);
         let mut all = Ledger::default();
         for h in hs {
@@ -1585,7 +1585,7 @@ fn many_cell_writes_while_the_leader_stops_are_whole() {
     let leader = fleet.leader(Some(fleet.shard("K0")));
     let via: Vec<Arc<Node>> = fleet.others(leader).iter().map(|i| fleet.n(*i)).collect();
     let stop = AtomicBool::new(false);
-    let so_far = AtomicUsize::new(0);
+    let so_far = saltydb_server::testkit::Pace::new();
     let mut ledger = Ledger::default();
     let mut groups = 0;
     std::thread::scope(|sc| {
@@ -1609,7 +1609,7 @@ fn many_cell_writes_while_the_leader_stops_are_whole() {
                         for slot in g * 5..g * 5 + 5 {
                             ledger.note(slot, s, &b);
                         }
-                        so_far.fetch_add(usize::from((200..300).contains(&s)), Ordering::Relaxed);
+                        so_far.add(usize::from((200..300).contains(&s)));
                         g += 2;
                         std::thread::sleep(Duration::from_millis(6));
                     }
@@ -1620,7 +1620,7 @@ fn many_cell_writes_while_the_leader_stops_are_whole() {
         std::thread::sleep(Duration::from_millis(300));
         fleet.stop(leader);
         std::thread::sleep(Duration::from_millis(1500));
-        saltydb_server::testkit::more_than(&so_far, 10, || hs.iter().all(|h| h.is_finished()));
+        so_far.more_than(10, || hs.iter().all(|h| h.is_finished()));
         stop.store(true, Ordering::Relaxed);
         for h in hs {
             let (l, g) = h.join().unwrap();
@@ -1657,7 +1657,7 @@ fn model_changes_while_the_catalog_leader_stops() {
     let leader = fleet.leader(None);
     let via: Vec<Arc<Node>> = fleet.others(leader).iter().map(|i| fleet.n(*i)).collect();
     let stop = AtomicBool::new(false);
-    let so_far = AtomicUsize::new(0);
+    let so_far = saltydb_server::testkit::Pace::new();
     let mut answers: Vec<(String, u16, Value)> = Vec::new();
     std::thread::scope(|sc| {
         let _ends = saltydb_server::testkit::Stops(&stop);
@@ -1673,7 +1673,7 @@ fn model_changes_while_the_catalog_leader_stops() {
                         let name = format!("Depot{w}x{k}");
                         let (s, b) = n.call("POST", "/Dimensions", Some(dim(&name, &["Yard", "Dock", "Shed"])));
                         answers.push((name, s, b));
-                        so_far.fetch_add(usize::from(s == 201), Ordering::Relaxed);
+                        so_far.add(usize::from(s == 201));
                         k += 1;
                         std::thread::sleep(Duration::from_millis(8));
                     }
@@ -1684,7 +1684,7 @@ fn model_changes_while_the_catalog_leader_stops() {
         std::thread::sleep(Duration::from_millis(300));
         fleet.stop(leader);
         std::thread::sleep(Duration::from_millis(1500));
-        saltydb_server::testkit::more_than(&so_far, 10, || hs.iter().all(|h| h.is_finished()));
+        so_far.more_than(10, || hs.iter().all(|h| h.is_finished()));
         stop.store(true, Ordering::Relaxed);
         for h in hs {
             answers.extend(h.join().unwrap());
@@ -1727,17 +1727,19 @@ fn a_clients_reads_never_go_back_while_the_leader_stops() {
     fleet.model(3, 1, 10);
     let leader = fleet.leader(Some(fleet.shard("K0")));
     let node = fleet.n(fleet.others(leader)[0]);
-    let (stop, acked, so_far) = (AtomicBool::new(false), AtomicU64::new(0), AtomicUsize::new(0));
+    let (stop, acked, so_far) = (AtomicBool::new(false), AtomicU64::new(0), saltydb_server::testkit::Pace::new());
+    let written = saltydb_server::testkit::Pace::new();
     let (mut reads, mut wrong) = (0, Vec::new());
     std::thread::scope(|sc| {
         let _ends = saltydb_server::testkit::Stops(&stop);
-        let (node, stop, acked, so_far) = (&node, &stop, &acked, &so_far);
+        let (node, stop, acked, so_far, written) = (&node, &stop, &acked, &so_far, &written);
         sc.spawn(move || {
             let mut v = 0;
             while !stop.load(Ordering::Relaxed) {
                 v += 1;
                 if (200..300).contains(&node.write("K0", "R2", "Units", v as f64).0) {
                     acked.store(v, Ordering::SeqCst);
+                    written.add(1);
                 }
             }
         });
@@ -1748,7 +1750,7 @@ fn a_clients_reads_never_go_back_while_the_leader_stops() {
                 if let Some(v) = node.cell("K0", "R2", "Units") {
                     let v = v.as_f64().unwrap_or(0.0);
                     reads += 1;
-                    so_far.fetch_add(1, Ordering::Relaxed);
+                    so_far.add(1);
                     if v < before || v < last {
                         wrong.push(format!("read {v} after {before} was acknowledged and {last} was read"));
                     }
@@ -1760,7 +1762,8 @@ fn a_clients_reads_never_go_back_while_the_leader_stops() {
         std::thread::sleep(Duration::from_millis(400));
         fleet.stop(leader);
         std::thread::sleep(Duration::from_millis(2000));
-        saltydb_server::testkit::more_than(so_far, 20, || reader.is_finished());
+        so_far.more_than(20, || reader.is_finished());
+        written.more_than(0, || reader.is_finished());
         stop.store(true, Ordering::Relaxed);
         (reads, wrong) = reader.join().unwrap();
     });
@@ -2951,7 +2954,7 @@ impl Fleet {
 /// `via`, one leaf each, until `during` returns and `tail` ms after.
 fn pairs(fleet: &Fleet, via: &[usize], batch: bool, tail: u64, during: impl FnOnce()) -> Vec<(usize, Told)> {
     let stop = AtomicBool::new(false);
-    let made = AtomicUsize::new(0);
+    let made = saltydb_server::testkit::Pace::new();
     let leaves = fleet.leaves.load(Ordering::Relaxed);
     let nodes: Vec<Arc<Node>> = via.iter().map(|i| fleet.n(*i)).collect();
     std::thread::scope(|sc| {
@@ -2987,7 +2990,7 @@ fn pairs(fleet: &Fleet, via: &[usize], batch: bool, tail: u64, during: impl FnOn
                                 _ => Told::Unknown,
                             }
                         };
-                        made.fetch_add(usize::from(t == Told::Made), Ordering::Relaxed);
+                        made.add(usize::from(t == Told::Made));
                         told.push((k, t));
                         k += count;
                         std::thread::sleep(Duration::from_millis(5));
@@ -2998,7 +3001,7 @@ fn pairs(fleet: &Fleet, via: &[usize], batch: bool, tail: u64, during: impl FnOn
             .collect();
         during();
         std::thread::sleep(Duration::from_millis(tail));
-        saltydb_server::testkit::more_than(&made, 12, || hs.iter().all(|h| h.is_finished()));
+        made.more_than(12, || hs.iter().all(|h| h.is_finished()));
         stop.store(true, Ordering::Relaxed);
         hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
     })
@@ -3113,7 +3116,7 @@ fn failed_runs_over_two_shards_leave_nothing_while_a_leader_is_cut_off() {
     let victim = fleet.two_shards();
     let shard = fleet.shard("K1");
     let stop = AtomicBool::new(false);
-    let so_far = AtomicUsize::new(0);
+    let so_far = saltydb_server::testkit::Pace::new();
     let nodes = fleet.up();
     let mut ran = 0;
     std::thread::scope(|sc| {
@@ -3133,7 +3136,7 @@ fn failed_runs_over_two_shards_leave_nothing_while_a_leader_is_cut_off() {
                             b["ProcessExecuteStatusCode"] != "CompletedSuccessfully",
                             "a run that fails said it completed: {s} {b}"
                         );
-                        so_far.fetch_add(1, Ordering::Relaxed);
+                        so_far.add(1);
                         k += 3;
                     }
                     k / 3
@@ -3145,7 +3148,7 @@ fn failed_runs_over_two_shards_leave_nothing_while_a_leader_is_cut_off() {
         wait_until("a leader among the others", || fleet.others(victim).iter().any(|o| fleet.n(*o).leads(Some(shard))));
         fleet.rejoin(victim);
         std::thread::sleep(Duration::from_millis(500));
-        saltydb_server::testkit::more_than(&so_far, 12, || hs.iter().all(|h| h.is_finished()));
+        so_far.more_than(12, || hs.iter().all(|h| h.is_finished()));
         stop.store(true, Ordering::Relaxed);
         ran = hs.into_iter().map(|h| h.join().unwrap()).sum();
     });
@@ -3171,7 +3174,7 @@ fn a_model_change_and_a_cell_write_in_one_transaction_while_the_catalog_leader_s
     let leader = fleet.leader(None);
     let via: Vec<Arc<Node>> = fleet.others(leader).iter().map(|i| fleet.n(*i)).collect();
     let stop = AtomicBool::new(false);
-    let so_far = AtomicUsize::new(0);
+    let so_far = saltydb_server::testkit::Pace::new();
     let mut told: Vec<(usize, Told)> = Vec::new();
     std::thread::scope(|sc| {
         let _ends = saltydb_server::testkit::Stops(&stop);
@@ -3194,7 +3197,7 @@ fn a_model_change_and_a_cell_write_in_one_transaction_while_the_catalog_leader_s
                         let made = s == 200
                             && b["responses"].as_array().is_some_and(|r| r.len() == 2 && r[0]["status"] == 201 && r[1]["status"] == 204);
                         told.push((k, if made { Told::Made } else { Told::Unknown }));
-                        so_far.fetch_add(usize::from(made), Ordering::Relaxed);
+                        so_far.add(usize::from(made));
                         k += 2;
                         std::thread::sleep(Duration::from_millis(10));
                     }
@@ -3205,7 +3208,7 @@ fn a_model_change_and_a_cell_write_in_one_transaction_while_the_catalog_leader_s
         std::thread::sleep(Duration::from_millis(300));
         fleet.stop(leader);
         std::thread::sleep(Duration::from_millis(1500));
-        saltydb_server::testkit::more_than(&so_far, 5, || hs.iter().all(|h| h.is_finished()));
+        so_far.more_than(5, || hs.iter().all(|h| h.is_finished()));
         stop.store(true, Ordering::Relaxed);
         told = hs.into_iter().flat_map(|h| h.join().unwrap()).collect();
     });

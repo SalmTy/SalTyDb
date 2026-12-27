@@ -1044,7 +1044,7 @@ fn holds(n: &Node, cube: &str) -> bool {
 fn storm(fleet: &Fleet, via: &[usize], cube: &str, from: usize, tail: u64, during: impl FnOnce()) -> Ledger {
     let leaves = fleet.leaves.load(Ordering::Relaxed);
     let stop = AtomicBool::new(false);
-    let made = AtomicUsize::new(0);
+    let made = saltydb_server::testkit::Pace::new();
     let writers: Vec<Arc<Node>> = via.iter().map(|i| fleet.n(*i)).collect();
     std::thread::scope(|sc| {
         let _ends = saltydb_server::testkit::Stops(&stop);
@@ -1058,7 +1058,7 @@ fn storm(fleet: &Fleet, via: &[usize], cube: &str, from: usize, tail: u64, durin
                     let mut slot = from + w;
                     while !stop.load(Ordering::Relaxed) && slot < leaves {
                         let told = ledger.put(n, cube, slot);
-                        made.fetch_add(usize::from(told == Told::Made), Ordering::Relaxed);
+                        made.add(usize::from(told == Told::Made));
                         slot += count;
                         std::thread::sleep(Duration::from_millis(6));
                     }
@@ -1068,7 +1068,7 @@ fn storm(fleet: &Fleet, via: &[usize], cube: &str, from: usize, tail: u64, durin
             .collect();
         during();
         std::thread::sleep(Duration::from_millis(tail));
-        saltydb_server::testkit::more_than(&made, 50, || hs.iter().all(|h| h.is_finished()));
+        made.more_than(50, || hs.iter().all(|h| h.is_finished()));
         stop.store(true, Ordering::Relaxed);
         let mut all = Ledger::default();
         for h in hs {
@@ -3148,7 +3148,7 @@ impl Made {
 /// `during` runs and `tail` ms after: what each was told.
 fn elements_while(fleet: &Fleet, via: &[usize], prefix: &str, cube: &str, tail: u64, during: impl FnOnce()) -> Made {
     let stop = AtomicBool::new(false);
-    let so_far = AtomicUsize::new(0);
+    let so_far = saltydb_server::testkit::Pace::new();
     let nodes: Vec<Arc<Node>> = via.iter().map(|i| fleet.n(*i)).collect();
     std::thread::scope(|sc| {
         let _ends = saltydb_server::testkit::Stops(&stop);
@@ -3163,7 +3163,7 @@ fn elements_while(fleet: &Fleet, via: &[usize], prefix: &str, cube: &str, tail: 
                     while !stop.load(Ordering::Relaxed) && i < 400 {
                         made.one(n, prefix, cube, i);
                         let whole = made.told.last().is_some_and(|t| t.1 == Told::Made && t.2 == Told::Made);
-                        so_far.fetch_add(usize::from(whole), Ordering::Relaxed);
+                        so_far.add(usize::from(whole));
                         i += count;
                         std::thread::sleep(Duration::from_millis(5));
                     }
@@ -3173,7 +3173,7 @@ fn elements_while(fleet: &Fleet, via: &[usize], prefix: &str, cube: &str, tail: 
             .collect();
         during();
         std::thread::sleep(Duration::from_millis(tail));
-        saltydb_server::testkit::more_than(&so_far, 5, || hs.iter().all(|h| h.is_finished()));
+        so_far.more_than(5, || hs.iter().all(|h| h.is_finished()));
         stop.store(true, Ordering::Relaxed);
         let mut all = Made::default();
         for h in hs {
@@ -3223,11 +3223,11 @@ fn the_shard_leader_killed_while_elements_are_added_and_written() {
 }
 
 /// Runs of `Insert` (`INSERT_AND_WRITE`) through `via` while `during`
-/// runs and `tail` ms after, and on until six completed (20 s at most: on
-/// a loaded machine few did in the time).
+/// runs and `tail` ms after, and on until six completed (on a loaded
+/// machine few did in the time), where a majority is left to complete them.
 fn inserts_while(fleet: &Fleet, via: &[usize], tail: u64, during: impl FnOnce()) -> Vec<(usize, Told, Value)> {
     let stop = AtomicBool::new(false);
-    let made = AtomicUsize::new(0);
+    let made = saltydb_server::testkit::Pace::new();
     let nodes: Vec<Arc<Node>> = via.iter().map(|i| fleet.n(*i)).collect();
     std::thread::scope(|sc| {
         let _ends = saltydb_server::testkit::Stops(&stop);
@@ -3241,7 +3241,7 @@ fn inserts_while(fleet: &Fleet, via: &[usize], tail: u64, during: impl FnOnce())
                     while !stop.load(Ordering::Relaxed) && i < 500 {
                         let id = n.me * 1000 + i;
                         let (t, b) = n.run_with("Insert", &[("pI", json!(id))]);
-                        made.fetch_add(usize::from(t == Told::Made), Ordering::Relaxed);
+                        made.add(usize::from(t == Told::Made));
                         out.push((id, t, b));
                         i += 1;
                         std::thread::sleep(Duration::from_millis(5));
@@ -3252,9 +3252,8 @@ fn inserts_while(fleet: &Fleet, via: &[usize], tail: u64, during: impl FnOnce())
             .collect();
         during();
         std::thread::sleep(Duration::from_millis(tail));
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while made.load(Ordering::Relaxed) < 6 && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
+        if fleet.up().len() > 1 {
+            made.more_than(5, || hs.iter().all(|h| h.is_finished()));
         }
         stop.store(true, Ordering::Relaxed);
         hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
@@ -3379,7 +3378,7 @@ fn element_and_cell_batches_while_a_shards_leader_is_cut_off() {
     let victim = fleet.leader(Some(shard));
     let nodes: Vec<Arc<Node>> = fleet.others(victim).iter().map(|i| fleet.n(*i)).collect();
     let stop = AtomicBool::new(false);
-    let made = AtomicUsize::new(0);
+    let made = saltydb_server::testkit::Pace::new();
     let told: Vec<(String, bool)> = std::thread::scope(|sc| {
         let _ends = saltydb_server::testkit::Stops(&stop);
         let hs: Vec<_> = nodes
@@ -3413,7 +3412,7 @@ fn element_and_cell_batches_while_a_shards_leader_is_cut_off() {
                             && b["responses"].as_array().is_some_and(|r| {
                                 r.len() == 3 && r.iter().all(|r| r["status"].as_u64().is_some_and(|s| s < 300))
                             });
-                        made.fetch_add(usize::from(ok), Ordering::Relaxed);
+                        made.add(usize::from(ok));
                         out.push((e, ok));
                         i += 1;
                         std::thread::sleep(Duration::from_millis(5));
@@ -3428,7 +3427,7 @@ fn element_and_cell_batches_while_a_shards_leader_is_cut_off() {
         std::thread::sleep(Duration::from_millis(300));
         fleet.rejoin(victim);
         std::thread::sleep(Duration::from_millis(500));
-        saltydb_server::testkit::more_than(&made, 5, || hs.iter().all(|h| h.is_finished()));
+        made.more_than(5, || hs.iter().all(|h| h.is_finished()));
         stop.store(true, Ordering::Relaxed);
         hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
     });

@@ -509,14 +509,73 @@ impl Drop for Stops<'_> {
     }
 }
 
-/// Waits until writers have made more than `count` changes, for 40 s at most
-/// or until they are `done`: how many are made in a fixed time goes by what
-/// else the machine does, and a test that needs some of them to be about
-/// anything had too few on a busy one.
-pub fn more_than(made: &std::sync::atomic::AtomicUsize, count: usize, done: impl Fn() -> bool) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(40);
-    while made.load(std::sync::atomic::Ordering::Relaxed) <= count && !done() && std::time::Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(10));
+/// The longest a cluster that has a majority may stand still: no change of
+/// any writer made, whatever leader stopped or was cut off. An election is
+/// called 0.75 to 1 s after the last word of a leader, up to 4 s later where
+/// elections failed before, and the first change through a new leader waits
+/// for a node that is gone (1 s) or silent (3 s): 8 s (see
+/// `docs/design/sharding.md`, "Consensus and failover"); the rest is room for
+/// a machine with too much to do.
+pub const STANDS_STILL: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// The changes a test's writers have made so far, and when: whether there
+/// were enough of them for the test to be about anything, and whether they
+/// stood still for longer than a change of leaders takes.
+pub struct Pace {
+    began: std::time::Instant,
+    made: std::sync::Mutex<Vec<std::time::Instant>>,
+}
+
+impl Default for Pace {
+    fn default() -> Pace {
+        Pace::new()
+    }
+}
+
+impl Pace {
+    pub fn new() -> Pace {
+        Pace { began: std::time::Instant::now(), made: Default::default() }
+    }
+
+    /// So many more were made just now.
+    pub fn add(&self, count: usize) {
+        let now = std::time::Instant::now();
+        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        made.extend(std::iter::repeat_n(now, count));
+    }
+
+    fn count(&self) -> usize {
+        self.made.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// The longest time without a change made, up to now.
+    pub fn stood_still(&self) -> std::time::Duration {
+        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        made.push(std::time::Instant::now());
+        made.sort();
+        let before = std::iter::once(self.began).chain(made.iter().copied());
+        made.iter().zip(before).map(|(at, before)| at.saturating_duration_since(before)).max().unwrap_or_default()
+    }
+
+    /// Waits until the writers have made more than `count` changes, for 40 s
+    /// at most or until they are `done`: how many are made in a fixed time
+    /// goes by what else the machine does, and a test that needs some of them
+    /// to be about anything had too few on a busy one. And until one was made
+    /// after this was asked: what went on before is over by then, and enough
+    /// may have been made before it. Fails where nothing was made for longer
+    /// than `STANDS_STILL` meanwhile, or since the writers began. (Waited for
+    /// alone, writes that stood still for 30 s after a leader change were
+    /// enough in the end.)
+    #[track_caller]
+    pub fn more_than(&self, count: usize, done: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(40);
+        let before = self.count();
+        while (self.count() <= count || self.count() == before) && !done() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let still = self.stood_still();
+        eprintln!("{} made in {:?}, the longest time without one {still:?}", self.count(), self.began.elapsed());
+        assert!(still < STANDS_STILL, "nothing was made for {still:?} (of {} in all)", self.count());
     }
 }
 
@@ -566,4 +625,22 @@ fn a_wait_that_fails_stops_the_threads_beside_it() {
         })
     });
     assert!(failed.is_err() && began.elapsed().as_secs() < 20, "{:?}", began.elapsed());
+}
+
+/// The longest time without a change made counts from the start, between two,
+/// and since the last.
+#[test]
+fn writers_that_stand_still_are_seen() {
+    use std::time::{Duration, Instant};
+    let now = Instant::now();
+    let ago = |seconds: u64| now - Duration::from_secs(seconds);
+    let still = |began: u64, made: &[u64]| {
+        let made = std::sync::Mutex::new(made.iter().map(|s| ago(*s)).collect());
+        Pace { began: ago(began), made }.stood_still().as_secs()
+    };
+    assert_eq!([still(9, &[2, 1]), still(9, &[1, 8]), still(9, &[8, 6]), still(9, &[])], [7, 7, 6, 9]);
+    let pace = Pace { began: ago(30), made: std::sync::Mutex::new(vec![ago(30), now]) };
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pace.more_than(1, || true))).is_err());
+    let pace = Pace { began: ago(30), made: std::sync::Mutex::new(vec![ago(15), now]) };
+    pace.more_than(1, || true);
 }
