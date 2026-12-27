@@ -187,11 +187,12 @@ struct Open {
 }
 
 /// What a user's groups are read from, as it was when they were read: the
-/// version of the memberships, and the dimensions of users and of groups
+/// version of the memberships and when their cube was made (made again, it
+/// counts its versions from the start), and the dimensions of users and of groups
 /// (by their addresses, held so that they stay their own).
 #[derive(Debug, Clone)]
 struct Stamp {
-    memberships: u64,
+    memberships: (u64, u64),
     clients: Arc<saltydb_core::Dimension>,
     groups: Option<Arc<saltydb_core::Dimension>>,
 }
@@ -199,7 +200,9 @@ struct Stamp {
 impl Stamp {
     fn of(model: &saltydb_core::Model, clients: &Arc<saltydb_core::Dimension>) -> Stamp {
         Stamp {
-            memberships: model.cube(saltydb_core::security::CLIENT_GROUPS).map_or(0, |c| c.data_version()),
+            memberships: model
+                .cube(saltydb_core::security::CLIENT_GROUPS)
+                .map_or((0, 0), |c| (c.created_ms(), c.data_version())),
             clients: clients.clone(),
             groups: model.dimension(saltydb_core::security::GROUPS).ok().cloned(),
         }
@@ -2151,6 +2154,36 @@ mod tests {
             assert!(basic(&db, &cred(who, "wrong-pw"), None).is_none(), "{who} is not let in");
             assert_eq!(spent() - before, 1, "{who}: the password checks spent");
         }
+    }
+
+    /// The memberships' cube deleted and made again counts its versions from
+    /// the start: at the version a session's groups were read at before, it
+    /// is still another cube, and they are read again.
+    #[test]
+    fn memberships_made_again_are_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::DatabaseConfig::in_dir("again", dir.path().join("db"));
+        cfg.storage.sync_mode = saltydb_core::config::SyncMode::Never;
+        let db = Arc::new(Database::open(cfg.engine()).unwrap());
+        let made =
+            |name: &str| Op::CreateUser { name: name.into(), friendly_name: None, password_hash: None, enabled: true };
+        let put = |user: &str| {
+            db.execute(vec![Op::SetUserGroups { user: user.into(), groups: vec![ADMIN.into()] }]).unwrap();
+            db.model().cube(saltydb_core::security::CLIENT_GROUPS).unwrap().data_version()
+        };
+        db.execute(vec![made("ann"), made("bo")]).unwrap();
+        let mut version = put("ann");
+        let s = sessions(Duration::from_secs(3600));
+        let session = s.create(user("ann"));
+        assert!(s.current(&session, &db).unwrap().admin);
+        let name = saltydb_core::security::CLIENT_GROUPS.to_string();
+        let dimensions = vec![saltydb_core::security::CLIENTS.into(), saltydb_core::security::GROUPS.into()];
+        db.execute(vec![Op::DeleteCube { name: name.clone() }]).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        db.execute(vec![Op::CreateCube { name, dimensions }]).unwrap();
+        let before = std::mem::replace(&mut version, put("bo"));
+        assert_eq!(version, before, "the version alone does not tell them apart");
+        assert!(!s.current(&session, &db).unwrap().admin);
     }
 
     /// A session's identity as `Sessions::current` worked it out before the
