@@ -351,11 +351,13 @@ pub fn direct_dependencies(model: &Model, cube: &Cube) -> Option<Vec<String>> {
     compiled.as_ref().as_ref().ok()?.deps.clone()
 }
 
-/// The cubes the values of a cube's rules depend on, through the rules of
-/// every cube they read (`None`: any cube).
-pub(crate) fn cubes_reached(model: &Model, cube: &Cube) -> Option<Vec<String>> {
+/// The cubes and the dimensions the values of a cube's rules depend on,
+/// through the rules of every cube they read (the dimensions those their
+/// functions name). `None`: any.
+pub(crate) fn cubes_and_dimensions_reached(model: &Model, cube: &Cube) -> Option<(Vec<String>, Vec<String>)> {
     let compiled = model.compiled_rules(cube)?;
-    reach(model, cube, compiled.as_ref().as_ref().ok()?).map(|r| r.cubes.clone())
+    let reach = reach(model, cube, compiled.as_ref().as_ref().ok()?)?;
+    Some((reach.cubes.clone(), reach.dims.clone()?))
 }
 
 /// The cubes and dimensions the values of a cube's rules depend on, through

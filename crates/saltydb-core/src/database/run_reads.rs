@@ -70,7 +70,9 @@ impl<D: std::ops::Deref<Target = Database> + Sync> RunReads<D> {
     }
 
     /// Whether another node reads `cube` as the run does: the run has changed
-    /// nothing of it, nor of what its rules read.
+    /// nothing of it, nor of what its rules read: cubes, and dimensions their
+    /// functions name (a rate kept as an attribute: a run that had set it was
+    /// given the cell by the rate of before).
     fn as_others_see_it(&self, model: &Model, cube: &Cube) -> bool {
         if cube.is_private() || self.reshaped(model, cube) || self.other_rules(model, cube) {
             return false;
@@ -80,13 +82,21 @@ impl<D: std::ops::Deref<Target = Database> + Sync> RunReads<D> {
         }
         let base = self.of.base.read().clone();
         let untouched = |name: &str| match (model.cube(name), base.cube(name)) {
+            (Ok(now), Ok(then)) => Arc::ptr_eq(now, then) && !self.other_rules(model, now),
+            (Err(_), Err(_)) => true,
+            _ => false,
+        };
+        let unchanged = |name: &str| match (model.dimension(name), base.dimension(name)) {
             (Ok(now), Ok(then)) => Arc::ptr_eq(now, then),
             (Err(_), Err(_)) => true,
             _ => false,
         };
-        match crate::rules::cubes_reached(model, cube) {
-            Some(cubes) => cubes.iter().all(|name| untouched(name)),
-            None => model.cubes().all(|c| untouched(c.name())),
+        let shaped = |name: &str| model.cube(name).map_or(true, |c| c.dimensions().iter().all(|d| unchanged(d)));
+        match crate::rules::cubes_and_dimensions_reached(model, cube) {
+            Some((cubes, dims)) => {
+                cubes.iter().all(|name| untouched(name) && shaped(name)) && dims.iter().all(|d| unchanged(d))
+            }
+            None => model.cubes().all(|c| untouched(c.name())) && model.dimensions().all(|d| unchanged(d.name())),
         }
     }
 

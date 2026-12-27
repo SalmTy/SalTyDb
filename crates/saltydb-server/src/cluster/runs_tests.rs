@@ -120,6 +120,7 @@ fn a_run_that_does_not_reach_a_cube_is_rolled_back_whole() {
             Op::SetProcess {
                 process: Process { prolog: format!("nN = CellGetN('{lost}', 'x', 'x');"), ..Process::new("Reads") },
             },
+            Op::SetProcess { process: Process { prolog: "ProcessCommit;".into(), ..Process::new("Commits") } },
             Op::CreateCube { name: "Ruled".into(), dimensions: vec!["D".into(), "M".into()] },
         ])
     });
@@ -156,6 +157,11 @@ fn a_run_that_does_not_reach_a_cube_is_rolled_back_whole() {
         ("a rule", prolog("nN = CellGetN('Ruled', 'x', 'x');".into())),
         ("a rule's condition", prolog("CellPutN(4, 'Ruled', 'y', 'x');".into())),
         ("a called process", prolog("nN = ExecuteProcess('Reads');".into())),
+        // (What the caller had done went with the commit, and it went on.)
+        (
+            "a commit in a called process",
+            prolog(format!("CellIncrementN(1, '{lost}', 'x', 'x'); nN = ExecuteProcess('Commits');")),
+        ),
         ("a view as the data source", sourced("Whole")),
         ("a query as the data source", sourced("Asked")),
         (
@@ -206,6 +212,19 @@ fn a_run_that_does_not_reach_a_cube_is_rolled_back_whole() {
     )
     .expect_err("not committed");
     assert!(matches!(e, Error::Cluster { sent: false, .. }), "nothing of it was made: {e}");
+    // One that had committed before is not one that nothing was done of.
+    let e = run(
+        &a,
+        &prolog(format!(
+            "CellIncrementN(2, '{mine}', 'y', 'x'); ProcessCommit; CellIncrementN(1, '{lost}', 'x', 'x');"
+        )),
+    )
+    .expect_err("not committed");
+    assert!(
+        matches!(&e, Error::Cluster { sent: true, message } if message.contains("was not made") && message.contains("stays")),
+        "{e}"
+    );
+    assert_eq!(cell(&a, &mine, "y"), 5.0);
     // A chore's task keeps what it did before an abort of its own, not this one.
     let chore = |code: String| {
         again(|| db.execute(vec![Op::SetProcess { process: Process { name: "Task".into(), ..prolog(code.clone()) } }]));
@@ -296,6 +315,20 @@ fn a_run_reads_a_cube_of_another_node_with_its_own_changes() {
     ] {
         assert_eq!(reads(before, &read), Ok(want), "{before} {read}");
     }
+    // A set over the cube's cells, as a subset and as the data source.
+    let sold = format!("SubsetCreateByMDX('Sold', '{{Filter([D].[D].Members, [{far}].([M].[M].[x]) > 5)}}');");
+    assert_eq!(reads(&sold, "SubsetGetSize('D', 'Sold')"), Ok(1.0));
+    let was = cell(a, &mine, "x");
+    let o = run(
+        a,
+        &Process {
+            data: format!("CellIncrementN(1, '{mine}', 'x', 'x');"),
+            ..prolog(
+                "DatasourceType = 'SUBSET'; DatasourceNameForServer = 'D'; DatasourceDimensionSubset = 'Sold';".into(),
+            )
+        },
+    );
+    assert_eq!((o.unwrap().status, cell(a, &mine, "x")), (Status::CompletedSuccessfully, was + 1.0));
     // The records of a query over the cube, one for each element, and its
     // cells emptied.
     let (was, elements) = (cell(a, &mine, "x"), db.model().dimension("D").unwrap().default_hierarchy().unwrap().len());
@@ -319,6 +352,31 @@ fn a_run_reads_a_cube_of_another_node_with_its_own_changes() {
         assert!(o.status == Status::Aborted && lines(&o).contains("run it through a node that holds shard"), "{o:?}");
     }
     assert!(db.model().dimension("D").unwrap().lookup("D", "n").is_err());
+    // A cell its rule gives from a rate the run has set, of a dimension the
+    // cube does not have: not by the rate the cube's node knows.
+    again(|| {
+        db.execute(vec![
+            Op::CreateDimension { name: "Currency".into() },
+            Op::AddElement {
+                dimension: "Currency".into(),
+                hierarchy: String::new(),
+                name: "EUR".into(),
+                element_type: saltydb_core::ElementType::Numeric,
+            },
+            Op::AddAttribute {
+                dimension: "Currency".into(),
+                name: "Rate".into(),
+                kind: saltydb_core::AttributeKind::Numeric,
+            },
+            Op::SetRules { cube: far.clone(), rules: Some("['z'] = N: ATTRN('Currency', 'EUR', 'Rate');".into()) },
+        ])
+    });
+    let rate = |v: f64| format!("AttrPutN({v}, 'Currency', 'EUR', 'Rate');");
+    assert_eq!(run(a, &prolog(rate(2.0))).unwrap().status, Status::CompletedSuccessfully);
+    wait_long("the rate", || cell(a, &far, "z") == 2.0, || "z".into());
+    assert_eq!(reads("", &get(&far, "z")), Ok(2.0));
+    let e = reads(&rate(3.0), &get(&far, "z")).unwrap_err();
+    assert!(e.contains("run it through a node that holds shard"), "{e}");
     drop(db);
     running.into_iter().for_each(stopped);
 }

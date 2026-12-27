@@ -302,11 +302,16 @@ usual. On Linux, install `unixodbc` and the drivers you need.
   whatever `OnMinorErrorDoItemSkip` and `MinorErrorLogMax` say. A process started apart
   (`RunProcess`, `AsyncExecuteProcess`) is a run of its own: it ends so by itself, and its result is
   11. A wait for a cube that another run holds (`LockWaitSeconds`) is no error of the cluster: it is
-  a minor error, as on one node.
+  a minor error, as on one node. A commit in the middle of a run (`ProcessCommit`, `CubeSliceCopy`)
+  that fails so ends the run as well, in a called process too: what the run and its callers had
+  changed since the commit before is gone, or, where the log says that it is not confirmed, may have
+  been made.
 * **When the commit fails.** What a run wrote with `CellIncrementN`, and its changes of the model,
   are sent as it commits. Where that is not done, `Execute` and `ExecuteWithReturn` answer `503`
   with the reason. An answer that begins with `Not sent:` says that nothing of the run is
-  committed: it can be run again. Any other says that a leader took the change and did not confirm
+  committed: it can be run again. One that says that the last commit of the run was not made is of a
+  run that had committed before (`ProcessCommit`, `CubeSliceCopy`): that part stays, and a run that
+  adds to cells would add it twice. Any other says that a leader took the change and did not confirm
   it: whether it was made is not known, and it may yet be (or, where the answer says so, that it is
   made and this node has yet to see it). Look for what the run writes before running it again.
 * **Flow control:**
@@ -415,11 +420,13 @@ holds no copy of a cube's shard (more nodes than `Cluster.Replicas`):
 
 * `CellGetN` and `CellGetS` read any cell of a cube the run has changed nothing of, and stored
   cells of one it has written, or after it changed the model, with its changes among them;
-* rules read cells of such a cube through `DB`, and a view defined by a query (`ViewCreateByMDX`)
-  can be the data source or be zeroed out;
+* rules read cells of such a cube through `DB`; a view defined by a query (`ViewCreateByMDX`)
+  can be the data source or be zeroed out; a dynamic subset whose set asks for the cube's cells
+  has the members it has elsewhere;
 * what needs all the cube's cells together with the run's changes ends the run, with an error that
   names the shard: a total, or a cell a rule calculates, of a cube the run has written or whose
-  dimensions it has changed; any cell of a cube after the run used `CellIncrementN` on it; a
+  dimensions it has changed; a cell a rule calculates from anything else the run has changed
+  (another cube, an attribute); any cell of a cube after the run used `CellIncrementN` on it; a
   native view as the data source or for `ViewZeroOut`; `CellPutProportionalSpread`. Run such a
   process through a node that holds the shard: `saltydb.ClusterStatus` lists the nodes of each.
 

@@ -404,6 +404,7 @@ fn execute_top(
         commits: 0,
         security: env.security_access,
         unreached: Unreached::default(),
+        lost: None,
     };
     if let Some(which) = env.refuse {
         run.tx.refuse(which);
@@ -420,7 +421,7 @@ fn execute_top(
             None => go(),
         }
     };
-    let Run { mut tx, child_logs, temporaries, drill, commits, unreached, .. } = run;
+    let Run { mut tx, child_logs, temporaries, drill, commits, unreached, lost, .. } = run;
     // (However the run took the refusal: a minor error, or none at all for
     // the clients and groups added at a procedure's end.)
     let outcome =
@@ -429,7 +430,7 @@ fn execute_top(
     // in the database: they go even when what came after is rolled back.
     let let_go = |tx: Transaction<'_>, temporaries: Vec<Temporary>| {
         drop(tx);
-        if commits > 0 && !temporaries.is_empty() {
+        if (commits > 0 || lost.is_some()) && !temporaries.is_empty() {
             let mut tx = db.begin();
             end_temporaries(&mut tx, temporaries);
             if let Err(e) = as_user(env, || tx.commit()) {
@@ -453,7 +454,7 @@ fn execute_top(
         Status::RollbackCalled => true,
         // (Also a chore's task, whose abort keeps what it did: this one is
         // not the process's, and what is missing of it is not known.)
-        Status::Aborted => !chore || unreached.told().is_some(),
+        Status::Aborted => !chore || lost.is_some() || unreached.told().is_some(),
         _ => false,
     };
     match rolls_back {
@@ -461,10 +462,31 @@ fn execute_top(
         false => {
             // Temporary objects exist for the run only.
             end_temporaries(&mut tx, temporaries);
-            as_user(env, || tx.commit())?;
+            as_user(env, || tx.commit()).map_err(|e| last_commit_failed(e, commits))?;
         }
     }
     Ok(Outcome { child_logs, drill, ..outcome })
+}
+
+/// The error of a run's last commit, where it had committed `commits` times
+/// before: those stay, whatever became of this one. (Told as it was, "not
+/// sent, nothing is committed", the run was one to do again, and what it had
+/// added to cells before was added twice.)
+fn last_commit_failed(e: Error, commits: usize) -> Error {
+    match e {
+        Error::Cluster { sent, message } if commits > 0 => {
+            let what = if sent { "is not known to be made" } else { "was not made" };
+            let message = message.trim_end_matches('.');
+            Error::Cluster {
+                sent: true,
+                message: format!(
+                    "The last commit of the run {what}: {message}. What the run had committed before it \
+                     (ProcessCommit, CubeSliceCopy) stays: run again, it does that part twice"
+                ),
+            }
+        }
+        e => e,
+    }
 }
 
 /// Ends a run's temporary objects, the last made first (each change by
@@ -676,6 +698,9 @@ struct Run<'db, 'e> {
     security: bool,
     /// What the run asked of other nodes and did not get.
     unreached: Unreached,
+    /// What a commit in the run's middle answered that failed for a reason of
+    /// the cluster (see [`Run::cut_off`]).
+    lost: Option<String>,
 }
 
 /// A temporary view or subset: gone when the run ends. One of a name that
@@ -831,7 +856,19 @@ impl<'db> Run<'db, '_> {
     /// logged and passed over as an element that is not there is: a run
     /// whose cells' leader was not reached left the cells out, or went on
     /// with 0 for those it read, and committed the rest.)
+    ///
+    /// So it is after a commit of the run that failed so: what the run had
+    /// written before it is gone, or may have been made. (In a process it
+    /// called, that was an error of the called one: the caller went on, and
+    /// committed what came after.)
     fn cut_off(&self) -> Option<String> {
+        if let Some(why) = &self.lost {
+            let before = match self.commits {
+                0 => "",
+                _ => "; what it had committed before stays",
+            };
+            return Some(format!("{why} The run ends here, as this was a commit in its middle{before}"));
+        }
         self.unreached.told().map(|why| {
             let before = match self.commits {
                 0 => "nothing of the run is committed",
@@ -839,6 +876,12 @@ impl<'db> Run<'db, '_> {
             };
             format!("{why} The run ends here, as the cluster could not serve it; {before}")
         })
+    }
+
+    /// Runs `f` with how this run works sets out.
+    fn sets<R>(&self, f: impl FnOnce(Sets<'_>) -> R) -> R {
+        let reads = self.tx.run_reads();
+        f(Sets { strict: self.strict_names(), reads: reads.as_ref().map(|r| r as &dyn saltydb_core::mdx::CellSource) })
     }
 
     /// Whether the database takes members by their full names only (see
@@ -1203,10 +1246,8 @@ impl<'db> Run<'db, '_> {
             self.tx.cells_here(cube).map_err(|e| e.to_string())?;
         }
         let model = self.data_model();
-        let (strict, database) = (self.strict_names(), self.tx.database().name());
-        let reads = self.tx.run_reads();
-        let reads = reads.as_ref().map(|r| r as &dyn saltydb_core::mdx::CellSource);
-        source::open(&model, f.process, &f.vars, &f.program, self.env, strict, database, reads)
+        let database = self.tx.database().name();
+        self.sets(|sets| source::open(&model, f.process, &f.vars, &f.program, self.env, database, sets))
     }
 
     /// Turns a signal that ended a statement list into the next step.
@@ -1853,11 +1894,11 @@ fn subset_members_in(
     dim: &str,
     hier: &str,
     subset: &str,
-    strict: bool,
+    sets: Sets<'_>,
 ) -> std::result::Result<Vec<String>, String> {
     let (d, h) = hierarchy_of(model, dim, hier)?;
     let sub = h.subset(subset).ok_or_else(|| no_subset(subset, d, h))?;
-    Ok(subset_elements(model, d, sub, strict))
+    Ok(subset_elements(model, d, sub, sets))
 }
 
 /// How a process works a set out: by the database's rule for the names
@@ -1869,6 +1910,25 @@ fn set_options(strict: bool) -> saltydb_core::mdx::MdxOptions {
     saltydb_core::mdx::MdxOptions { strict_names: strict, ..Default::default() }
 }
 
+/// How a process works sets out: by which rule for names (see
+/// [`set_options`]), and where the cells a set asks for are read.
+#[derive(Clone, Copy)]
+pub(crate) struct Sets<'a> {
+    pub(crate) strict: bool,
+    /// The run's reads on a cluster (`None`: every cell is here). (A set over
+    /// the cells of a cube this node has no copy of, a filter of customers by
+    /// their sales, read each of them as 0: the data source had no record, or
+    /// every one.)
+    pub(crate) reads: Option<&'a dyn saltydb_core::mdx::CellSource>,
+}
+
+impl Sets<'_> {
+    fn execute(self, model: &Model, expr: &str) -> Result<saltydb_core::mdx::AxisResult> {
+        let every = saltydb_core::mdx::AllowAll;
+        saltydb_core::mdx::execute_set_with(model, expr, set_options(self.strict), &every, self.reads)
+    }
+}
+
 /// The elements of a subset. (One whose set cannot be worked out has none,
 /// nor has one whose set is of another dimension, as on the reference
 /// server.)
@@ -1876,16 +1936,16 @@ pub(crate) fn subset_elements(
     model: &Model,
     d: &Dimension,
     sub: &saltydb_core::dimension::Subset,
-    strict: bool,
+    sets: Sets<'_>,
 ) -> Vec<String> {
     let Some(expr) = &sub.expression else { return sub.elements.clone() };
-    set_member_names(model, expr, strict, |dim| names_equal(dim, d.name()))
+    set_member_names(model, expr, sets, |dim| names_equal(dim, d.name()))
 }
 
 /// The names of the first members of a set's tuples, of the dimensions
 /// `keep` keeps (a set that cannot be worked out has none).
-fn set_member_names(model: &Model, expr: &str, strict: bool, keep: impl Fn(&str) -> bool) -> Vec<String> {
-    match saltydb_core::mdx::execute_set(model, expr, set_options(strict), &saltydb_core::mdx::AllowAll) {
+fn set_member_names(model: &Model, expr: &str, sets: Sets<'_>, keep: impl Fn(&str) -> bool) -> Vec<String> {
+    match sets.execute(model, expr) {
         Ok(r) => r
             .tuples
             .iter()
@@ -1932,12 +1992,12 @@ fn no_subset(subset: &str, d: &Dimension, h: &saltydb_core::dimension::Hierarchy
 }
 
 /// Element names of a view axis entry.
-pub(crate) fn axis_members(model: &Model, axis: &saltydb_core::view::ViewAxis, strict: bool) -> Vec<String> {
+pub(crate) fn axis_members(model: &Model, axis: &saltydb_core::view::ViewAxis, sets: Sets<'_>) -> Vec<String> {
     use saltydb_core::view::SubsetRef;
     match &axis.subset {
         SubsetRef::Elements(e) => e.clone(),
-        SubsetRef::Named(n) => subset_members_in(model, &axis.dimension, "", n, strict).unwrap_or_default(),
-        SubsetRef::Expression(x) => set_member_names(model, x, strict, |_| true),
+        SubsetRef::Named(n) => subset_members_in(model, &axis.dimension, "", n, sets).unwrap_or_default(),
+        SubsetRef::Expression(x) => set_member_names(model, x, sets, |_| true),
     }
 }
 

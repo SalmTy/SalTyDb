@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use super::parse::Program;
 use super::process::{DataSource, Process, VarKind};
-use super::run::{axis_members, subset_elements, Env, Val};
+use super::run::{axis_members, subset_elements, Env, Sets, Val};
 use saltydb_core::cube::Cube;
 use saltydb_core::dimension::{ElementId, ElementType};
 use saltydb_core::mdx::eval::MAX_SET_TUPLES;
@@ -150,9 +150,8 @@ pub(crate) fn open(
     vars: &[Val],
     program: &Program,
     env: &Env,
-    strict: bool,
     database: &str,
-    reads: Option<&dyn saltydb_core::mdx::CellSource>,
+    sets: Sets<'_>,
 ) -> Result<Records, String> {
     let kind = kind(process, vars, program).to_ascii_uppercase();
     let name = var_text(vars, program, "DatasourceNameForServer");
@@ -250,11 +249,11 @@ pub(crate) fn open(
             let view = var_text(vars, program, "DatasourceCubeview");
             if let Ok(v) = model.view(&cube, &view) {
                 if let saltydb_core::view::ViewKind::Mdx { mdx, extract } = &v.kind {
-                    return Ok(Box::new(mdx_view_records(model, &cube, mdx, *extract, database, reads)?.map(Ok)));
+                    return Ok(Box::new(mdx_view_records(model, &cube, mdx, *extract, database, sets.reads)?.map(Ok)));
                 }
             }
             // (What it gives and leaves out is the view's own setting.)
-            let cells = view_cells(model, &cube, &view, None, strict)?;
+            let cells = view_cells(model, &cube, &view, None, sets)?;
             let dims = model.cube_dimensions(&cube).map_err(|e| e.to_string())?.to_vec();
             // A record's names are built when it is its turn.
             Ok(Box::new(cells.into_iter().enumerate().map(move |(i, (coords, value))| {
@@ -282,7 +281,7 @@ pub(crate) fn open(
                 _ if all => h.members().len(),
                 Some(sub) if sub.expression.is_none() => sub.elements.len(),
                 Some(sub) => {
-                    let members = subset_elements(model, d, sub, strict);
+                    let members = subset_elements(model, d, sub, sets);
                     return Ok(Box::new(members.into_iter().enumerate().map(move |(i, m)| record(i, m))));
                 }
                 None => return Err(format!("Subset \"{subset}\" not found")),
@@ -895,7 +894,7 @@ const EXTRACT_BLOCK: usize = 1 << 16;
 /// subset that is missing gives none); every live element must be in the
 /// default hierarchy (a leaf of another hierarchy alone holds cells no
 /// view of the default one shows). Control and attribute cubes never.
-pub(crate) fn native_view_covers_entire_unruled_cube(model: &Model, cube: &Cube, view: &str, strict: bool) -> bool {
+pub(crate) fn native_view_covers_entire_unruled_cube(model: &Model, cube: &Cube, view: &str, sets: Sets<'_>) -> bool {
     use saltydb_core::view::ViewKind;
     if cube.is_control() || model.calculates(cube) {
         return false;
@@ -921,7 +920,7 @@ pub(crate) fn native_view_covers_entire_unruled_cube(model: &Model, cube: &Cube,
             return false;
         }
         let listed: rustc_hash::FxHashSet<ElementId> =
-            axis_members(model, e, strict).iter().filter_map(|n| d.try_lookup_in(h, n)).collect();
+            axis_members(model, e, sets).iter().filter_map(|n| d.try_lookup_in(h, n)).collect();
         if !h.members().all(|m| listed.contains(&m)) {
             return false;
         }
@@ -951,7 +950,7 @@ pub(crate) fn view_cells(
     cube: &Arc<Cube>,
     view: &str,
     ex: Option<ViewExtract>,
-    strict: bool,
+    sets: Sets<'_>,
 ) -> Result<ViewCells, String> {
     use saltydb_core::view::ViewKind;
     let v = model.view(cube, view).map_err(|_| format!("View \"{view}\" not found"))?;
@@ -967,7 +966,7 @@ pub(crate) fn view_cells(
         // (In the order of the elements, each once, whatever the order of
         // the subset: as on the reference server.)
         let mut list: Vec<ElementId> = match entries.iter().find(|e| names_equal(&e.dimension, d.name())) {
-            Some(e) => axis_members(model, e, strict).iter().filter_map(|n| d.try_lookup_in(h, n)).collect(),
+            Some(e) => axis_members(model, e, sets).iter().filter_map(|n| d.try_lookup_in(h, n)).collect(),
             None => h.members().collect(),
         };
         list.sort_by_cached_key(|e| h.index_of(*e));
@@ -1576,7 +1575,8 @@ mod tests {
         // Zeros kept, consolidated cells left out: the leaves walked, the
         // string at the total in its place.
         let leaves = ViewExtract { skip_zeroes: false, skip_calcs: true, ..ViewExtract::default() };
-        let got = names(view_cells(&model, &cube, "v", Some(leaves), true).unwrap());
+        const HERE: Sets<'static> = Sets { strict: true, reads: None };
+        let got = names(view_cells(&model, &cube, "v", Some(leaves), HERE).unwrap());
         assert_eq!(
             got,
             [
@@ -1589,7 +1589,7 @@ mod tests {
         );
         // Every cell, the total computed.
         let all = ViewExtract { skip_zeroes: true, skip_calcs: false, ..ViewExtract::default() };
-        let got = names(view_cells(&model, &cube, "v", Some(all), true).unwrap());
+        let got = names(view_cells(&model, &cube, "v", Some(all), HERE).unwrap());
         assert_eq!(
             got,
             [
