@@ -15,7 +15,7 @@ const ANSWER_WAIT: Duration = Duration::from_secs(4);
 /// higher one.
 const LAST_NUMBER: NodeId = 65_535;
 
-/// Where `Cluster::add_node` stands before it goes on (see
+/// Where a change of the nodes stands before it goes on (see
 /// `Cluster::hold_adding`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(feature = "test-support"), allow(dead_code))]
@@ -26,6 +26,8 @@ pub enum AddStep {
     Push,
     /// Before the cluster is recorded with the node.
     Record,
+    /// Before a group led here changes its voters, the new ones caught up.
+    Voters,
 }
 
 /// A membership with a node more, which takes over its share of the shards.
@@ -168,6 +170,11 @@ pub(super) fn newest(mut databases: Vec<Arc<Database>>) -> Option<ClusterMembers
 fn comes_too_soon(e: &RaftError<TypeConfig, ClientWriteError<TypeConfig>>) -> bool {
     use openraft::errors::ChangeMembershipError::{InProgress, UncommittedLeaderLog};
     matches!(e, RaftError::APIError(ClientWriteError::ChangeMembershipError(InProgress(_) | UncommittedLeaderLog(_))))
+}
+
+/// Whether a group's members were changed since they were looked at.
+fn is_overtaken(e: &RaftError<TypeConfig, ClientWriteError<TypeConfig>>) -> bool {
+    matches!(e, RaftError::APIError(ClientWriteError::PreconditionFailed(_)))
 }
 
 impl Cluster {
@@ -401,7 +408,7 @@ impl Cluster {
         }
     }
 
-    /// `add_node` comes to a step of its (tests: see `hold_adding`).
+    /// A change of the nodes comes to a step of its (tests: see `hold_adding`).
     #[cfg(feature = "test-support")]
     fn stand_at(&self, step: AddStep) {
         while *self.adding_held.lock() == Some(step) && !self.stop.load(Ordering::Acquire) {
@@ -1087,6 +1094,10 @@ impl Cluster {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
+        self.stand_at(AddStep::Voters);
+        if let Some(e) = self.take_the_joint_step(&raft, &group_name(database, group), &wanted, deadline)? {
+            return Ok(e);
+        }
         loop {
             let learners: BTreeSet<NodeId> = {
                 let m = raft.metrics();
@@ -1133,6 +1144,72 @@ impl Cluster {
                     )))
                 }
             };
+        }
+    }
+
+    /// Has a group whose voters change go by the voters of before and those
+    /// wanted, both, and waits until that is committed: the first half of
+    /// every change of its members. What it answers where this node does not
+    /// lead the group any more.
+    ///
+    /// The consensus library leaves that step out wherever every majority of
+    /// the voters of before meets every majority of the new ones: a node of a
+    /// group of two that was left out, or put beside a third, was sent nothing
+    /// of it, and the group went on without it, though its own log said for good
+    /// that nothing is committed without it. With the step, no voter is passed
+    /// over before most of the voters of before have it in their logs: one that
+    /// every majority needs always has. That is what a node left alone
+    /// goes by (see `lost`).
+    fn take_the_joint_step(
+        &self,
+        raft: &Raft,
+        group: &str,
+        wanted: &BTreeSet<NodeId>,
+        deadline: Instant,
+    ) -> Result<Option<Msg>> {
+        loop {
+            let (at, joint, mut nodes) = {
+                let m = raft.metrics();
+                let m = m.borrow_watched();
+                let members = m.membership_config.membership();
+                let nodes: BTreeMap<NodeId, BasicNode> = members.nodes().map(|(id, n)| (*id, n.clone())).collect();
+                (*m.membership_config.log_id(), members.get_joint_config().clone(), nodes)
+            };
+            // (Joint already: a change left halfway. Where that was to other
+            // voters, those wanted now are put beside both.)
+            if joint.contains(wanted) {
+                return Ok(None);
+            }
+            wanted.iter().for_each(|id| _ = nodes.entry(*id).or_default());
+            let both = openraft::Membership::new([joint, vec![wanted.clone()]].concat(), nodes)
+                .map_err(|e| io_err(format!("cannot change the members of {group}: {e}")))?;
+            let still = openraft::raft::Precondition::LastMembershipLogId { last_membership_log_id: at };
+            let (r, blank) = (raft.clone(), openraft::EntryPayload::Blank);
+            let step =
+                async move { tokio::time::timeout(WRITE_TIMEOUT, r.append_membership(both, blank, [still])).await };
+            match self.run(step)? {
+                Ok(Ok(_)) => return Ok(None),
+                Ok(Err(RaftError::APIError(ClientWriteError::ForwardToLeader(f)))) => {
+                    return Ok(Some(Msg::NotLeader { leader: f.leader_id }))
+                }
+                Ok(Err(e)) if (comes_too_soon(&e) || is_overtaken(&e)) && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Ok(Err(e)) => return Err(io_err(format!("cannot change the members of {group}: {e}"))),
+                Err(_) => {
+                    let m = raft.metrics();
+                    let m = m.borrow_watched();
+                    return Err(io_err(format!(
+                        "{group} did not reach a majority of the members it had for the change to its new ones (leader {:?}, term {}, applied {:?}, last {:?}, membership {:?}, replication {:?})",
+                        m.current_leader,
+                        m.current_term,
+                        m.last_applied,
+                        m.last_log_index,
+                        m.membership_config.membership(),
+                        m.replication
+                    )));
+                }
+            }
         }
     }
 

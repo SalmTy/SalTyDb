@@ -617,6 +617,13 @@ node left on another release stays out of the cluster until it runs the same one
   (15 s), and refuses the change otherwise: a node may have gone silent since, or the change be one
   the catalog has from before. The group goes on with the members it has, and the request, sent
   again, finishes it.
+  Every change of a group's voters is two entries: the voters of before and the new ones, both, and
+  once that is committed the new ones alone. The consensus library leaves the first out where every
+  majority of the old voters meets every majority of the new ones: a group of two that gave one of its
+  copies to a third node, or took a third in, committed the change and all after it without the node
+  it left or put beside, whose log said for good that nothing is committed without it. With both
+  entries a copy that every majority needed has the change in its log before anything is committed
+  without it. A change left halfway is ended the same way, whatever voters it was to.
   A membership says which cluster it is and
   the next number to give (`cluster`, `next`), and every change raises that counter. The catalog
   takes a membership of its own cluster with a higher counter only, and no number goes from one

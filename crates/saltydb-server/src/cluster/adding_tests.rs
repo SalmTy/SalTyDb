@@ -1191,3 +1191,121 @@ fn a_node_that_stops_looks_for_no_leader() {
     asked.join().unwrap();
     assert!(began.elapsed() < ROUTE_TIMEOUT / 2, "{:?}", began.elapsed());
 }
+
+/// Three nodes, shard 0 on nodes a and b with cube K0 in it and led by node
+/// a, and a membership recorded that places it on `on`: node c, where it is
+/// to have the shard, has caught up with it.
+fn shard_0_to_go(on: &[NodeId]) -> (Nodes, [Node; 3], Raft, ClusterMembership) {
+    let nodes = Nodes::new(&["a", "b", "c"], 2);
+    let list = ["a", "b", "c"];
+    let all = list.map(|me| nodes.start(me, &list));
+    wait_led(&all.iter().collect::<Vec<_>>());
+    model(&all[0], "P", 3);
+    let k0 = all[0].get("P").unwrap().model().cube("K0").unwrap().shard();
+    assert_eq!((k0, &cluster(&all[0]).membership().shards[0]), (0, &vec![1, 2]));
+    let raft = cluster(&all[0]).raft("P", Some(0)).unwrap();
+    wait_long("node a to lead shard 0", || cluster(&all[0]).is_leader(&raft), || said(&all.iter().collect::<Vec<_>>()));
+    // (Node b would shut its member down once it was left out.)
+    cluster(&all[1]).hold_retirement(true);
+    let mut m = raised(&cluster(&all[0]).membership());
+    m.shards[0] = on.to_vec();
+    let db = all[0].get("P").unwrap();
+    assert!(again(|| cluster(&all[0]).propose_nodes(db, &m)));
+    if on.contains(&3) {
+        let placed = || cluster(&all[2]).membership() == m;
+        wait_long("the shard placed on node c", placed, || said(&all.iter().collect::<Vec<_>>()));
+        let r = raft.clone();
+        cluster(&all[0]).run(async move { r.add_learner(3, BasicNode::default(), true).await }).unwrap().unwrap();
+    }
+    (nodes, all, raft, m)
+}
+
+/// The voters of a node's member of shard 0, committed or not.
+fn voters_of_0(node: &Node) -> Vec<BTreeSet<NodeId>> {
+    let raft = cluster(node).raft("P", Some(0)).unwrap();
+    let m = raft.metrics();
+    let m = m.borrow_watched();
+    m.membership_config.membership().get_joint_config().clone()
+}
+
+/// A group of two that changes its members, to one of the two, to one of them
+/// and a third, or to all three, goes by nothing that the node it leaves, or
+/// puts beside a third, has not in its log: neither the change nor a write is
+/// committed while that one takes nothing. Its log then says that the group
+/// may go on without it. (The consensus library made each of these changes in
+/// one entry, committed without that node, whose log said for good that the
+/// group was the two of them: alone, it would have gone on from before the
+/// writes made since.)
+#[test]
+fn a_group_of_two_that_changes_a_member_tells_the_one_it_leaves() {
+    for (on, half) in [(&[1][..], false), (&[1, 3], false), (&[1, 2, 3], false), (&[1, 2, 3], true)] {
+        let (_nodes, all, raft, m) = shard_0_to_go(on);
+        let [a, b, _c] = &all;
+        if half {
+            // (A change to node b alone was left halfway before.)
+            let voters = vec![BTreeSet::from([1, 2]), BTreeSet::from([2])];
+            let (r, both) = (raft.clone(), openraft::Membership::new_with_defaults(voters, [1, 2, 3]));
+            let step = async move { r.append_membership(both, openraft::EntryPayload::Blank, []).await };
+            cluster(a).run(step).unwrap().unwrap();
+        }
+        let at = || {
+            let m = raft.metrics();
+            let m = m.borrow_watched();
+            (m.last_applied, m.last_applied.map(|l| l.index) == m.last_log_index)
+        };
+        let placed: Vec<MemberNode> = on.iter().map(|id| m.node(*id).unwrap().clone()).collect();
+        // (Node c is caught up first, for which the group needs node b.)
+        cluster(a).hold_adding(Some(AddStep::Voters));
+        std::thread::scope(|s| {
+            let change = s.spawn(|| cluster(a).change_group_local("P", Some(0), &placed, false, 0));
+            std::thread::sleep(Duration::from_millis(1000));
+            wait_long("what was logged to be applied", || at().1, || said(&all.iter().collect::<Vec<_>>()));
+            let before = at().0;
+            cluster(b).hold_messages(Some(0), true);
+            cluster(a).hold_adding(None);
+            let write = s.spawn(|| a.get("P").unwrap().write_cell("K0", &["x".into(), "x".into()], 8.0));
+            std::thread::sleep(Duration::from_millis(1500));
+            let made = (change.is_finished(), write.is_finished());
+            let applied = at().0;
+            cluster(b).hold_messages(Some(0), false);
+            let (changed, written) = (change.join().unwrap(), write.join().unwrap());
+            assert_eq!((made, applied), ((false, false), before), "{on:?} {half}: committed without node b");
+            assert!(matches!(changed, Ok(Msg::Members { changed: true })), "{on:?}: {changed:?}");
+            written.unwrap();
+        });
+        let (old, new) = (BTreeSet::from([1, 2]), on.iter().copied().collect::<BTreeSet<_>>());
+        assert_eq!(voters_of_0(a), std::slice::from_ref(&new), "{on:?}");
+        let knows = || match on.contains(&2) {
+            true => voters_of_0(b) == std::slice::from_ref(&new),
+            false => voters_of_0(b) == [old.clone(), new.clone()],
+        };
+        wait_long("the change in node b's log", knows, || said(&all.iter().collect::<Vec<_>>()));
+        cluster(b).hold_retirement(false);
+        all.into_iter().for_each(stopped);
+    }
+}
+
+/// A change of members that stopped between its two entries, as its leader
+/// did, is ended by the request sent again.
+#[test]
+fn a_change_of_members_that_stopped_between_its_entries_is_ended() {
+    let (nodes, [a, b, c], raft, _) = shard_0_to_go(&[1, 3]);
+    let both = vec![BTreeSet::from([1, 2]), BTreeSet::from([1, 3])];
+    let voters = both.clone();
+    let half = openraft::Membership::new_with_defaults(voters, [1, 2, 3]);
+    let r = raft.clone();
+    let step = async move { r.append_membership(half, openraft::EntryPayload::Blank, []).await };
+    cluster(&a).run(step).unwrap().unwrap();
+    assert_eq!(voters_of_0(&a), both);
+    drop(raft);
+    stopped(a);
+    let a = nodes.start("a", &["a", "b", "c"]);
+    wait_led(&[&a, &b, &c]);
+    let at = address(&nodes, "c");
+    again(|| cluster(&b).add_node("c", &at));
+    assert_eq!(voters_of_0(&a), [BTreeSet::from([1, 3])]);
+    write(&b, "P", "K0", 8.0);
+    wait_cell(&[&a, &c], "K0", 8.0);
+    cluster(&b).hold_retirement(false);
+    [a, b, c].into_iter().for_each(stopped);
+}

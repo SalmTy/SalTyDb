@@ -671,9 +671,9 @@ pub struct Cluster {
     /// `hold_adding`).
     #[cfg(feature = "test-support")]
     adding_held: Mutex<Option<members::AddStep>>,
-    /// See `hold_catalog`.
+    /// See `hold_messages`.
     #[cfg(feature = "test-support")]
-    catalog_held: AtomicBool,
+    messages_held: Mutex<BTreeSet<Group>>,
     /// See `hold_catalog_commits`.
     #[cfg(feature = "test-support")]
     catalog_commits_held: AtomicBool,
@@ -825,7 +825,7 @@ impl Cluster {
             #[cfg(feature = "test-support")]
             adding_held: Mutex::new(None),
             #[cfg(feature = "test-support")]
-            catalog_held: AtomicBool::new(false),
+            messages_held: Mutex::default(),
             #[cfg(feature = "test-support")]
             catalog_commits_held: AtomicBool::new(false),
             contact: Mutex::new(HashMap::new()),
@@ -933,7 +933,19 @@ impl Cluster {
     /// go (tests: a node whose catalog is behind and whose shards are not).
     #[cfg(feature = "test-support")]
     pub fn hold_catalog(&self, held: bool) {
-        self.catalog_held.store(held, Ordering::Release);
+        self.hold_messages(None, held);
+    }
+
+    /// Has this node take nothing it is sent for a group (in any database), or
+    /// lets it go.
+    #[cfg(feature = "test-support")]
+    pub fn hold_messages(&self, group: Group, held: bool) {
+        let mut groups = self.messages_held.lock();
+        if held {
+            groups.insert(group);
+        } else {
+            groups.remove(&group);
+        }
     }
 
     /// Has this node log what the catalog's leader sends it and not be told
