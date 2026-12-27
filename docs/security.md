@@ -345,13 +345,30 @@ server: a client obtains the token from the provider and sends it.
 * Attribute values stay readable without a right on the attribute cube: element listings,
   `ElementAttributes` and MDX (`Properties`, attributes in `$select`) follow the rights on the
   dimension and its elements.
-* **The attributes of users are readable by every user**, as the names of all users are: `}Clients` and
-  `}Groups` are control dimensions, so the elements and their attributes are listed and queried by
-  everybody whatever `}DimensionSecurity` and `}CubeSecurity` say. The reference server finds no
-  `}Clients` for an ordinary user, and shows them in a query themselves alone. To close it, make
-  `}ElementSecurity_}Clients` and give each group the users it may know of (a user below `READ` is
-  not listed, found nor read an attribute of); until then keep nothing in an attribute of a user
-  that the others may not read.
+* **An ordinary user sees of the users themselves alone.** While there is no
+  `}ElementSecurity_}Clients`, whoever is in none of `ADMIN`, `DataAdmin` and `SecurityAdmin` (a user
+  in `OperationsAdmin` too) has `WRITE` on their own element of `}Clients` and nothing on any other, a
+  total of users included. It is element security in every respect: the others are left out of
+  element lists, counts, queries, subsets, views and picklists, their attributes are not read, and
+  another's name is answered as a hidden element's is. `Users` lists the same.
+  * A cube with `}Clients` as a dimension (settings of each user, say) is read and written at one's
+    own element by whoever has the right on the cube; a query that names no user reads one's own. A
+    cell at another user, or at a total of users, is hidden (`404` where it is written).
+  * So it is in the security cubes: who reads or writes `}ClientGroups`, `}ClientProperties` or
+    `}ElementAttributes_}Clients` by `}CubeSecurity` does so in their own row.
+  * Rules and processes read every user, whoever asks for the value or runs them.
+  * To let users see others, an administrator makes `}ElementSecurity_}Clients` and writes `READ` (or
+    `WRITE`) for a group on the users it may know of. **From the moment that cube is there it alone
+    decides, as for any dimension**: a user none of whose groups has a right on their own element no
+    longer sees even that, so write those rights too. To show everybody to a group, give it `READ`
+    on every user (a rule of the cube does it: `['Staff'] = S: 'READ';`). The cube deleted, each user
+    is alone with themselves again.
+* **The groups are named to everybody in queries.** Over REST `Groups` lists an ordinary user the
+  groups they are in, and `Dimensions('}Groups')` is not found, but a query or a set expression over
+  `}Groups` shows the names of all groups and their attributes, as on the reference server. **It cannot be
+  closed**: element security of the groups would be a cube over `}Groups` twice, which is refused. So
+  give groups names and attributes that everybody may know: a group named after its one member
+  tells who that user is.
 * A user reads their own groups through `ActiveUser/Groups`: those the
   database has them in and those the provider's token they signed in with gives them (also as
   `Users('me')/Groups`, `$expand=Groups`, and among the `Users` of such a group). A security
@@ -471,7 +488,8 @@ as strings: `NONE`, `READ`, `WRITE`, `RESERVE`, `LOCK`, `ADMIN`.
   exists, an object without an entry for any of the user's groups is `NONE`.
 * Control dimensions (`}...`) are not listed in `}Dimensions` and are readable, but for the
   attributes of a dimension: `}ElementAttributes_<dim>` is hidden from whoever may not read
-  `<dim>` (no right can be written for it). `}Cubes` and `}Dimensions` list every name, those of
+  `<dim>` (no right can be written for it), and for `}Clients` and `}Groups`, of which an ordinary
+  user is shown little (see [Users and groups](#users-and-groups)). `}Cubes` and `}Dimensions` list every name, those of
   hidden cubes and dimensions too. Control cubes are
   listed in `}Cubes` and read by their rights: see [Users and groups](#users-and-groups). Without
   `}CubeSecurity`, every user reads the control cubes and `DataAdmin` writes them.
@@ -487,7 +505,7 @@ Effect of the rights (checked against the reference server):
 | Cell write to a cube read with its values masked (`SecurityAdmin`, any cube but the security cubes) | `400`, code `67`, before the value is looked at (a picklist, a string to a numeric cell); a cellset's `PATCH` too |
 | Cellset `PATCH` of a cell of a cube read but not written | `400`, code `188` (the cube's update action: `144`, or `285` on a control cube) |
 | Cell write to an element at `READ` | `400`, code `149` |
-| Element at `NONE` | Hidden from element lists, MDX sets and cellsets, and counted nowhere: the `Cardinality` of hierarchies and levels, the number of levels and every `$count` are of the elements the user reads (a member once per parent they read, once where they read none of them). Direct access and writes return `404`. |
+| Element at `NONE`; to an ordinary user every other user, while there is no `}ElementSecurity_}Clients` | Hidden from element lists, MDX sets and cellsets, and counted nowhere: the `Cardinality` of hierarchies and levels, the number of levels and every `$count` are of the elements the user reads (a member once per parent they read, once where they read none of them). Direct access and writes return `404`. |
 | Element at `NONE` named by a private or session subset, or a private view, as it is made or changed | `404`, as for a name that is no element's. One made before its element was hidden opens without it. |
 | Picklist `dimension:` or `subset:` of a dimension below `READ` | Offers nothing and takes no value but an empty one: each is refused as one not in the list, whether or not the dimension has an element of the name. |
 | Picklist `subset:` of a dynamic subset whose query fails for the user because it reads a cube, a dimension or anything else hidden from them | The same: offers nothing and takes no value but an empty one. Give those who write such cells `READ` on what the subset's query reads. A query that fails for everybody is no list: any value is taken. |

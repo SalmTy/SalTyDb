@@ -194,6 +194,14 @@ impl mdx::MemberFilter for ForeignFilter {
         !self.principal.lock().sees_every_element()
     }
 
+    fn first_visible(
+        &self,
+        d: &saltydb_core::Dimension,
+        h: &saltydb_core::Hierarchy,
+    ) -> Option<saltydb_core::ElementId> {
+        self.principal.lock().first_seen(&self.model, d, h)
+    }
+
     fn cube_readable(&self, cube: &saltydb_core::Cube) -> bool {
         self.principal.lock().reads_cells(&self.model, cube)
     }
@@ -775,7 +783,7 @@ pub(crate) fn restrict_writes(
             .dimensions()
             .iter()
             .enumerate()
-            .filter(|(_, d)| model.cube(&format!("{}{d}", saltydb_core::security::ELEMENT_SECURITY_PREFIX)).is_ok())
+            .filter(|(_, d)| saltydb_core::security::secures_elements(model, d))
             .map(|(at, d)| (at, d.to_string()))
             .collect();
         let overlay = p.overlay(model, cube);

@@ -22,6 +22,11 @@
 //!   groups have on the cube, `DataAdmin` too (as on the reference server).
 //! * The built-in groups' rights are fixed: their cells in the cubes of
 //!   group rights take no value (see `fixed_group_right`).
+//! * While there is no `}ElementSecurity_}Clients`, an ordinary user (one
+//!   in `OperationsAdmin` too) sees of the users themselves alone, with
+//!   `WRITE`; once there is one, what it gives, as any other dimension's.
+//!   The groups are found over REST by these administrators alone, and are
+//!   named to all by queries.
 //! * The security cubes themselves: `SecurityAdmin` writes them; with
 //!   `Security.SecurityCubesByRights` (the default) `DataAdmin` reads them
 //!   and everyone else has what `}CubeSecurity` gives, as on the reference
@@ -142,6 +147,13 @@ pub const APPLICATION_ENTRIES: &str = "}ApplicationEntries";
 pub const CUBE_SECURITY: &str = "}CubeSecurity";
 pub const DIMENSION_SECURITY: &str = "}DimensionSecurity";
 pub const ELEMENT_SECURITY_PREFIX: &str = "}ElementSecurity_";
+
+/// Whether elements of a dimension may be hidden from an ordinary user:
+/// those of one with element security, and the users in any case (see
+/// `Principal::themselves_alone`).
+pub fn secures_elements(model: &Model, dimension: &str) -> bool {
+    names_equal(dimension, CLIENTS) || model.cube(&format!("{ELEMENT_SECURITY_PREFIX}{dimension}")).is_ok()
+}
 pub const PROCESSES: &str = "}Processes";
 pub const PROCESS_SECURITY: &str = "}ProcessSecurity";
 pub const CHORES: &str = "}Chores";
@@ -732,8 +744,14 @@ pub struct Seen {
 struct ElementRights {
     /// `}ElementSecurity_<dim>` (`None`: the elements are not secured).
     cube: Option<std::sync::Arc<Cube>>,
+    /// Of the users: that they see themselves alone, and which one that is
+    /// (see `Principal::themselves_alone`).
+    own: Option<Option<ElementId>>,
     /// Elements asked about cell by cell so far.
     asked: usize,
+    /// How often any was asked about (for the test).
+    #[cfg(test)]
+    checked: usize,
     /// Every element's level, from one pass over the security cube's stored
     /// cells (once many elements are asked about, and the cube has no
     /// rules); an element without an entry has `NONE`.
@@ -1175,7 +1193,9 @@ impl Principal {
         if !self.dimension_level(model, d.name()).can_read() {
             return Some(Default::default());
         }
-        model.cube(&format!("{ELEMENT_SECURITY_PREFIX}{}", d.name())).ok()?;
+        if !secures_elements(model, d.name()) {
+            return None;
+        }
         let depths = h.depth_table();
         if let Some((_, seen)) = self.counted.borrow().iter().find(|(k, _)| std::sync::Arc::ptr_eq(k, &depths)) {
             return Some(seen.clone());
@@ -1184,13 +1204,16 @@ impl Principal {
         // (A hierarchy as a kept cellset has it: each element as the one of
         // its name now.)
         let now = model.dimension(d.name()).ok().filter(|now| now.version() != d.version());
-        let readable: rustc_hash::FxHashSet<ElementId> = h
-            .members()
-            .filter(|&e| {
-                let id = now.map_or(Some(e), |now| d.element_in(e, now));
-                id.is_some_and(|id| self.element_allows(model, d.name(), id, Level::Read))
-            })
-            .collect();
+        let readable: rustc_hash::FxHashSet<ElementId> = match self.themselves_alone(model, d.name()) {
+            Some(own) if now.is_none() => own.filter(|e| h.index_of(*e).is_some()).into_iter().collect(),
+            _ => h
+                .members()
+                .filter(|&e| {
+                    let id = now.map_or(Some(e), |now| d.element_in(e, now));
+                    id.is_some_and(|id| self.element_allows(model, d.name(), id, Level::Read))
+                })
+                .collect(),
+        };
         let mut levels = Vec::new();
         for e in &readable {
             let Some(at) = depths.get(*e as usize).filter(|at| **at != u32::MAX).map(|at| *at as usize) else {
@@ -1204,6 +1227,46 @@ impl Principal {
         let seen = std::sync::Arc::new(Seen { places: h.places_among(&readable), levels });
         self.counted.borrow_mut().push((depths, seen.clone()));
         Some(seen)
+    }
+
+    /// Of the dimension of the users, while no element security is made for
+    /// it: the user, the one element an ordinary user sees of it (`None`
+    /// within: they are none of the users there). `None` for any other
+    /// dimension, and for whoever sees every element.
+    fn themselves_alone(&self, model: &Model, dim: &str) -> Option<Option<ElementId>> {
+        if self.every_element || !names_equal(dim, CLIENTS) {
+            return None;
+        }
+        if model.cube(&format!("{ELEMENT_SECURITY_PREFIX}{dim}")).is_ok() {
+            return None;
+        }
+        // (Not another user of whom their name is an alias.)
+        let clients = model.dimension(CLIENTS).ok()?;
+        Some(clients.lookup_default(&self.user).filter(|e| names_equal(clients.element_name(*e), &self.user)))
+    }
+
+    /// The first element of a hierarchy the user sees, a root before any
+    /// other: what stands for a dimension a query does not name. (Of the
+    /// users it is themselves: they are not gone through for it.)
+    pub fn first_seen(&self, model: &Model, d: &Dimension, h: &Hierarchy) -> Option<ElementId> {
+        if let Some(own) = self.themselves_alone(model, d.name()) {
+            return own.filter(|e| h.index_of(*e).is_some());
+        }
+        let seen = |e: &ElementId| self.element_allows(model, d.name(), *e, Level::Read);
+        h.roots().find(seen).or_else(|| h.members().find(seen))
+    }
+
+    /// Whether the user finds a dimension over REST: one they may read, but
+    /// not that of the groups, nor their attributes, as on the reference
+    /// server, where only its queries name the groups to everybody. (No
+    /// element security is made for them: its cube would be over
+    /// `}Groups` twice.)
+    pub fn finds_dimension(&self, model: &Model, dim: &str) -> bool {
+        let of = match crate::cube::is_attribute_object_name(dim) {
+            true => &dim[crate::cube::ATTRIBUTES_PREFIX.len()..],
+            false => dim,
+        };
+        self.dimension_level(model, dim).can_read() && (self.every_element || !names_equal(of, GROUPS))
     }
 
     /// Rights on an element of a dimension (shared by its hierarchies).
@@ -1239,10 +1302,20 @@ impl Principal {
             true => crate::name::with_key(dim, |k| all.get_mut(k).expect("present")),
             false => {
                 let cube = model.cube(&format!("{ELEMENT_SECURITY_PREFIX}{dim}")).ok().cloned();
-                all.entry(NameKey::new(dim)).or_insert(ElementRights { cube, ..Default::default() })
+                let own = self.themselves_alone(model, dim);
+                all.entry(NameKey::new(dim)).or_insert(ElementRights { cube, own, ..Default::default() })
             }
         };
-        let Some(cube) = rights.cube.clone() else { return Level::Write };
+        #[cfg(test)]
+        {
+            rights.checked += 1;
+        }
+        let Some(cube) = rights.cube.clone() else {
+            return match rights.own {
+                Some(own) if own != Some(element) => Level::None,
+                _ => Level::Write,
+            };
+        };
         if let Some(table) = &rights.table {
             return table.get(&element).copied().unwrap_or(Level::None);
         }
@@ -1748,8 +1821,12 @@ impl crate::mdx::MemberFilter for ElementFilter<'_> {
     }
 
     fn restricts_dimension(&self, dimension: &str) -> bool {
-        !self.principal.sees_every_element()
-            && self.model.cube(&format!("{ELEMENT_SECURITY_PREFIX}{dimension}")).is_ok()
+        !self.principal.sees_every_element() && secures_elements(self.model, dimension)
+    }
+
+    fn first_visible(&self, d: &Dimension, h: &Hierarchy) -> Option<ElementId> {
+        self.on_its_thread_when_asked();
+        self.principal.first_seen(self.model, d, h)
     }
 
     fn cube_readable(&self, cube: &Cube) -> bool {
@@ -1954,6 +2031,69 @@ mod common_password_tests {
         }
         for other in ["", "correct horse battery staple", "password-of-my-own", "12345678901"] {
             assert!(!common_password(other), "{other}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod users_tests {
+    use super::*;
+    use crate::{Database, DatabaseConfig, ElementType, Op};
+
+    const USERS: usize = 400;
+
+    /// What a query of a cube of each user's settings asks of the users
+    /// does not grow with them, for the last of them as for the first.
+    #[test]
+    fn a_query_that_names_no_user_asks_about_oneself_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = DatabaseConfig::in_dir("db", dir.path());
+        c.storage.sync_mode = crate::config::SyncMode::Never;
+        let db = Database::open(c).unwrap();
+        let user = |n: usize| Op::CreateUser {
+            name: format!("u{n}"),
+            friendly_name: None,
+            password_hash: None,
+            enabled: true,
+        };
+        let mut ops: Vec<Op> = (0..USERS).map(user).collect();
+        for d in ["Gauge", "Pier"] {
+            ops.push(Op::CreateDimension { name: d.into() });
+            ops.push(Op::AddElement {
+                dimension: d.into(),
+                hierarchy: String::new(),
+                name: "Depth".into(),
+                element_type: ElementType::Numeric,
+            });
+        }
+        ops.push(Op::CreateCube { name: "Harbor".into(), dimensions: vec!["Pier".into(), "Gauge".into()] });
+        ops.push(Op::CreateCube { name: "Settings".into(), dimensions: vec![CLIENTS.into(), "Gauge".into()] });
+        db.execute(ops).unwrap();
+        let model = db.model();
+        let cube = model.cube("Settings").unwrap();
+        let cells = (0..USERS)
+            .map(|n| crate::CellWrite {
+                coords: model.resolve(cube, &[format!("u{n}").as_str().into(), "Depth".into()]).unwrap(),
+                value: CellValue::Number(n as f64),
+            })
+            .collect();
+        db.execute(vec![Op::WriteCells { cube: "Settings".into(), cells }]).unwrap();
+        let model = db.model();
+        let queries = [
+            "SELECT {[Gauge].[Gauge].[Depth]} ON 0 FROM [Settings]",
+            "WITH MEMBER [Gauge].[Gauge].[f] AS [Settings].([Gauge].[Gauge].[Depth])
+                SELECT {[Gauge].[Gauge].[f]} ON 0 FROM [Harbor]",
+        ];
+        for n in [0, USERS - 1] {
+            for query in queries {
+                let who = Principal::for_user(&model, &format!("u{n}")).unwrap();
+                let filter = ElementFilter::new(&model, &who);
+                let parsed = crate::mdx::parse_query(query).unwrap();
+                let r = crate::mdx::execute(&model, &parsed, crate::mdx::MdxOptions::default(), &filter).unwrap();
+                assert_eq!(r.cells.get(0).unwrap().value, CellValue::Number(n as f64), "{query}");
+                let asked = who.elements.borrow().get(&NameKey::new(CLIENTS)).map_or(0, |e| e.checked);
+                assert!(asked < 10, "{asked} users asked about: {query}");
+            }
         }
     }
 }

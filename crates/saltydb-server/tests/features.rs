@@ -2357,13 +2357,14 @@ fn async_results_and_documents_are_not_everyones() {
         }
     };
     assert_eq!(wait(&other).status, 404);
-    // The members of a group, to a user who does not manage security: oneself.
+    // The members of a group, to a user who does not manage security: none,
+    // as only the groups they are in are found.
     let members = |who: &str| {
         let a = as_user(who, "GET", "Groups('ADMIN')/Users?$select=Name", &[], Value::Null);
-        a.json()["value"].as_array().map(|v| v.len())
+        (a.status, a.json()["value"].as_array().map(|v| v.len()))
     };
-    assert_eq!(members(&admin), Some(1));
-    assert_eq!(members(&other), Some(0));
+    assert_eq!(members(&admin), (200, Some(1)));
+    assert_eq!(members(&other), (404, None));
     assert_eq!(as_user(&other, "DELETE", &location, &[], Value::Null).status, 404);
     let mine = wait(&admin);
     assert_eq!(mine.status, 200, "{}", mine.text);

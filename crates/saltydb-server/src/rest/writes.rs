@@ -1380,6 +1380,12 @@ impl saltydb_core::mdx::MemberFilter for ListingFilter<'_, '_> {
     fn restricts_dimension(&self, dimension: &str) -> bool {
         !self.public && self.own.restricts_dimension(dimension)
     }
+    fn first_visible(&self, d: &Dimension, h: &saltydb_core::Hierarchy) -> Option<saltydb_core::ElementId> {
+        match self.public {
+            true => h.roots().next().or_else(|| h.members().next()),
+            false => self.own.first_visible(d, h),
+        }
+    }
     fn private_subset(&self, dimension: &str, hierarchy: &str, name: &str) -> Option<saltydb_core::dimension::Subset> {
         self.own.private_subset(dimension, hierarchy, name)
     }

@@ -392,6 +392,14 @@ impl Server {
         }
     }
 
+    /// Shows a group all the users, to write at each (without it an
+    /// ordinary user sees themselves alone).
+    #[track_caller]
+    pub fn users_open_to(&self, group: &str) {
+        self.elements("}Clients", group, "");
+        self.rules("}ElementSecurity_}Clients", &format!("['{group}'] = S: 'WRITE';"));
+    }
+
     /// A group's rights on objects, `C:READ`, in `}CubeSecurity`,
     /// `}DimensionSecurity`, `}ProcessSecurity` or `}ChoreSecurity`.
     #[track_caller]

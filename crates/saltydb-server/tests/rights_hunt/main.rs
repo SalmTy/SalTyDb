@@ -16,4 +16,5 @@ mod queries;
 mod roles;
 mod shapes;
 mod spreads;
+mod users;
 mod values;

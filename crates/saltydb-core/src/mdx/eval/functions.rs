@@ -772,8 +772,11 @@ impl<'a> Evaluator<'a> {
                     // (The first the user may read, as `first_root` of the
                     // query's own cube; all of them hidden, no cell.)
                     let h = names::main_hierarchy(d)?;
-                    let seen = |e: &ElementId| !self.secured || self.filter.visible(d.name(), h.name(), *e);
-                    match h.roots().find(seen).or_else(|| h.members().find(seen)) {
+                    let first = match self.secured {
+                        true => self.filter.first_visible(d, h),
+                        false => h.roots().next().or_else(|| h.members().next()),
+                    };
+                    match first {
                         Some(e) => e,
                         None if !h.is_empty() => return Ok(V::Empty),
                         None => return Err(err(format!("dimension '{}' is empty", d.name()))),

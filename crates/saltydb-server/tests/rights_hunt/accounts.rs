@@ -39,6 +39,10 @@ fn a_disabled_administrator_is_enabled_again_by_administrators_alone() {
     s.user("boss2", &["ADMIN"]);
     s.user("u2", &["G1"]);
     s.rights("}CubeSecurity", "G1", "}ClientProperties:WRITE");
+    // (Of the others too: by itself the right is for their own row.)
+    let enables = |user: &str| s.write("u1", "}ClientProperties", &[user, "IsDisabled"], 0).status;
+    assert_eq!((enables("u2"), enables("boss2")), (404, 404));
+    s.users_open_to("G1");
     for user in ["boss2", "u2"] {
         s.admin("PATCH", &format!("Users('{user}')"), json!({ "Enabled": false }));
     }
@@ -386,6 +390,7 @@ fn a_data_administrator_acting_as_a_writer_of_users_attributes_writes_none() {
     s.attribute("}Clients", "Known as", "Alias");
     let cube = "}ElementAttributes_}Clients";
     s.put("}CubeSecurity", &[cube, "G1"], "WRITE");
+    s.users_open_to("G1");
     let body = json!({ "Cells": [{ "Tuple": ["boss2", "Known as"] }], "Value": "mine" });
     let at = act(&at_cube(cube), "Update");
     s.acting("da", "u1", "POST", &at, body.clone()).refused(400, "63");
@@ -426,25 +431,6 @@ fn the_first_attribute_of_users_or_groups_gives_no_group_a_right() {
     // Any other dimension's are the groups' to write, as before.
     s.attribute("A", "Desk", "String");
     s.write("u1", "}ElementAttributes_A", &["a", "Desk"], "mine").ok();
-}
-
-/// What the documentation says of them (security.md, users and groups).
-#[test]
-fn attributes_of_users_are_read_by_all_until_element_security_hides_the_users() {
-    let s = started();
-    s.user("u2", &["G1"]);
-    s.rights("}CubeSecurity", "G1", "C:WRITE");
-    s.rights("}DimensionSecurity", "G1", "A:READ M:READ");
-    s.attribute("}Clients", "Desk", "String");
-    s.put("}ElementAttributes_}Clients", &["u2", "Desk"], "first floor");
-    let element = format!("{}/Elements('u2')", hier("}Clients"));
-    let property = "{FILTER([}Clients].[}Clients].Members, [}Clients].[}Clients].CurrentMember.Properties(\"Desk\") = \"first floor\")}";
-    assert_eq!(s.get("u1", &element).body["Attributes"]["Desk"], "first floor");
-    assert_eq!(s.set("u1", property), ["u2"]);
-    s.elements("}Clients", "G1", "u1:READ");
-    assert_eq!(s.get("u1", &element).status, 404);
-    assert_eq!(s.set("u1", property), Vec::<String>::new());
-    assert_eq!(s.names("u1", &format!("{}/Elements", hier("}Clients"))), ["u1"]);
 }
 
 #[test]

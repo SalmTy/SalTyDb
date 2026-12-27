@@ -686,8 +686,7 @@ impl Node {
         let now = std::cell::OnceCell::new();
         let readable = |d: &Dimension, id: ElementId| {
             let now = now.get_or_init(|| {
-                let secured = !who.admin
-                    && model.cube(&format!("{}{}", saltydb_core::security::ELEMENT_SECURITY_PREFIX, d.name())).is_ok();
+                let secured = !who.admin && saltydb_core::security::secures_elements(model, d.name());
                 model.dimension(d.name()).ok().filter(|_| secured).cloned()
             });
             let id = match now {
@@ -702,7 +701,7 @@ impl Node {
         // A dimension the caller may not read, reached through a cube or a
         // cellset that uses it, shows its name and no more (security M6).
         if let Node::Dimension(d) | Node::Hierarchy(d, _) = self {
-            if !who.dimension_level(model, d.name()).can_read() {
+            if !who.finds_dimension(model, d.name()) {
                 return Some(match p.as_str() {
                     "dimension" => Nav::One(Node::Dimension(d.clone())),
                     "defaulthierarchy" => Nav::Null("Hierarchy"),
@@ -832,8 +831,7 @@ impl Node {
                 let edges = hier(d, h).edges().map(|e| Node::Edge(d.clone(), h.clone(), e));
                 // (Unfiltered where nothing is hidden: the list is made at
                 // its size, not grown edge by edge.)
-                let hidden = !who.admin
-                    && model.cube(&format!("{}{}", saltydb_core::security::ELEMENT_SECURITY_PREFIX, d.name())).is_ok();
+                let hidden = !who.admin && saltydb_core::security::secures_elements(model, d.name());
                 Nav::Many(match hidden {
                     false => edges.collect(),
                     true => edges
@@ -997,7 +995,7 @@ impl Node {
                 c.dimensions()
                     .iter()
                     .filter_map(|d| model.dimension(d).ok())
-                    .filter(|d| who.dimension_level(model, d.name()).can_read())
+                    .filter(|d| who.finds_dimension(model, d.name()))
                     .map(|d| Node::Dimension(d.clone()))
                     .collect(),
             ),
@@ -1091,7 +1089,7 @@ impl Node {
     pub(super) fn nav_key(&self, model: &Model, prop: &str, k: &Key) -> R<Node> {
         let p = prop.to_ascii_lowercase();
         if let Node::Dimension(d) | Node::Hierarchy(d, _) | Node::Level(d, ..) | Node::Element(d, ..) = self {
-            if !principal().dimension_level(model, d.name()).can_read() {
+            if !principal().finds_dimension(model, d.name()) {
                 return Err(Error::not_found("Dimension", d.name().to_string()).into());
             }
         }
@@ -1694,7 +1692,7 @@ pub(super) fn root_nav(model: &Model, prop: &str) -> Option<(&'static str, Vec<N
             "Dimensions",
             model
                 .dimensions()
-                .filter(|d| p.dimension_level(model, d.name()).can_read())
+                .filter(|d| p.finds_dimension(model, d.name()))
                 .map(|d| Node::Dimension(d.clone()))
                 .collect(),
         )),
@@ -1716,8 +1714,16 @@ pub(super) fn root_nav(model: &Model, prop: &str) -> Option<(&'static str, Vec<N
     }
 }
 
-/// Groups defined in }Groups.
+/// The groups defined in `}Groups`: to those who manage security, as
+/// `Users` lists the users; to everybody else those they are in.
 fn group_names(model: &Model) -> Vec<String> {
+    let p = principal();
+    if !p.can_manage_security() {
+        return match user_node(model, &p.user) {
+            Some(Node::User(u, groups, _)) => groups_shown(&p, &u, &groups),
+            _ => p.groups.clone(),
+        };
+    }
     match model.dimension(saltydb_core::security::GROUPS) {
         Ok(d) => d
             .default_hierarchy()
@@ -1821,7 +1827,7 @@ pub(super) fn root_key(model: &Model, prop: &str, k: &Key) -> R<Node> {
     match prop.to_ascii_lowercase().as_str() {
         "dimensions" => {
             let d = model.dimension(name)?;
-            if !p.dimension_level(model, d.name()).can_read() {
+            if !p.finds_dimension(model, d.name()) {
                 return Err(Error::not_found("Dimension", name.clone()).into());
             }
             Ok(Node::Dimension(d.clone()))

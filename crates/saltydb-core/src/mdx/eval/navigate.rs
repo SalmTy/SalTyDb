@@ -101,7 +101,11 @@ impl<'a> Evaluator<'a> {
         {
             return Some(Mem::el(h, e));
         }
-        self.h(h).roots().find(shown).or_else(|| self.h(h).members().find(shown)).map(|e| Mem::el(h, e))
+        let first = match self.secured {
+            true => self.filter.first_visible(&self.hiers[h as usize].dim, hier),
+            false => hier.roots().next().or_else(|| hier.members().next()),
+        };
+        first.map(|e| Mem::el(h, e))
     }
 
     /// Whether a member is an element hidden from the user. Sets are

@@ -43,6 +43,13 @@ pub trait MemberFilter: Send + Sync {
     fn restricts_dimension(&self, _dimension: &str) -> bool {
         self.restricts_elements()
     }
+    /// The first element of a hierarchy the user may see, a root before any
+    /// other: where a cell is read whose place names nothing of the
+    /// dimension.
+    fn first_visible(&self, d: &Dimension, h: &Hierarchy) -> Option<ElementId> {
+        let seen = |e: &ElementId| self.visible(d.name(), h.name(), *e);
+        h.roots().find(seen).or_else(|| h.members().find(seen))
+    }
     /// The requesting user's private subset of that name (it takes
     /// precedence over a public subset with the same name).
     fn private_subset(&self, _dimension: &str, _hierarchy: &str, _name: &str) -> Option<crate::dimension::Subset> {
