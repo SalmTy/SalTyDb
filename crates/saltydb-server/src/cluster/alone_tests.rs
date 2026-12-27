@@ -77,6 +77,7 @@ fn nothing_acknowledged_to_the_last_moment_is_lost() {
     let dir = tempfile::tempdir().unwrap();
     let (registry, cluster) = one_of_two_members(dir.path());
     let over = AtomicBool::new(false);
+    let sent = std::sync::atomic::AtomicU64::new(1);
     let acknowledged = std::thread::scope(|s| {
         let sends = s.spawn(|| {
             let mut last = 1;
@@ -86,11 +87,13 @@ fn nothing_acknowledged_to_the_last_moment_is_lost() {
                     break;
                 }
                 last += 1;
+                sent.store(last, Ordering::Release);
                 std::thread::sleep(Duration::from_millis(1));
             }
             last
         });
-        std::thread::sleep(Duration::from_millis(100));
+        // (However long a busy machine takes for the first ones.)
+        wait_for(|| sent.load(Ordering::Acquire) > 10);
         let went = cluster.go_on_alone(DB, None, &lost_b(), false, "admin");
         over.store(true, Ordering::Release);
         let went = went.unwrap();
