@@ -842,6 +842,55 @@ fn cell_security_that_reads_another_node_asks_it_once_for_a_grid() {
     assert_eq!(shown, 12);
     let made = trips() - before;
     assert!((1..=12).contains(&made), "{made} round trips for a grid of 602 cells");
+    // Nor do the rights to write them, one by one or with a spreading code
+    // each: d90 is closed.
+    let write = |from: usize, to: usize, value: Value| {
+        let one = |d: usize| json!({ "Tuple": [format!("d{d}"), "v"], "Value": value });
+        let updates: Vec<Value> = (from..to).map(one).collect();
+        let before = trips();
+        let path = format!("Cubes('Log')/{SCHEMA_ALIAS}.UpdateCells");
+        let (status, v) = n.call(E, "POST", &path, json!({ "Updates": updates }));
+        assert!(status == 204 || status == 400, "{status}: {v}");
+        (status, trips() - before)
+    };
+    for value in [json!(1), json!("P1")] {
+        let (open, some_closed) = (write(1, 90, value.clone()), write(60, 120, value.clone()));
+        assert_eq!((open.0, some_closed.0), (204, 400), "{value}");
+        assert!(open.1 <= 8 && some_closed.1 <= 8, "{value}: {open:?} and {some_closed:?} round trips");
+    }
+    // Nor do those written through a cellset, by the action or a `PATCH`.
+    let mdx = "SELECT {[M].[M].[v]} ON 0, {[Day].[Day].[d1] : [Day].[Day].[d89]} ON 1 FROM [Log]";
+    let v = n.ok(E, "POST", "ExecuteMDX?$select=ID", json!({ "MDX": mdx }));
+    let id = v["ID"].as_str().unwrap();
+    let updates: Vec<Value> = (0..89).map(|i| json!({ "Ordinal": i, "Value": "P2" })).collect();
+    for (method, path, body) in [
+        ("POST", format!("Cellsets('{id}')/{SCHEMA_ALIAS}.UpdateCells"), json!({ "Updates": updates })),
+        ("PATCH", format!("Cellsets('{id}')/Cells"), json!(updates)),
+    ] {
+        let before = trips();
+        n.ok(E, method, &path, body);
+        let made = trips() - before;
+        assert!(made <= 8, "{method}: {made} round trips");
+    }
+    // Nor does a spread against a reference those on the leaves beneath it.
+    let hierarchy = "Dimensions('Day')/Hierarchies('Day')";
+    a.ok(E, "POST", &format!("{hierarchy}/Elements"), json!({ "Name": "Open", "Type": "Consolidated" }));
+    for d in 1..50 {
+        let edge = json!({ "ParentName": "Open", "ComponentName": format!("d{d}"), "Weight": 1.0 });
+        a.ok(E, "POST", &format!("{hierarchy}/Edges"), edge);
+    }
+    cl.settle();
+    let at = [format!("{hierarchy}/Elements('Open')"), "Dimensions('M')/Hierarchies('M')/Elements('v')".into()];
+    let update = json!({ "Tuple@odata.bind": at, "Value": "RP490", "ReferenceCell@odata.bind": at });
+    let before = trips();
+    n.ok(E, "POST", &format!("Cubes('Log')/{SCHEMA_ALIAS}.UpdateCells"), json!({ "Updates": [update] }));
+    let made = trips() - before;
+    assert!(made <= 8, "a relative spread: {made} round trips");
+    let mdx = "SELECT {[M].[M].[v]} ON 0, {[Day].[Day].[Open], [Day].[Day].[d7]} ON 1 FROM [Log]";
+    assert_eq!(n.values(E, "", mdx), nums(&[490, 10]));
+    let clear: Vec<Value> =
+        (1..90).filter(|d| d % 30 > 0).map(|d| json!({ "Tuple": [format!("d{d}"), "v"], "Value": 0 })).collect();
+    n.ok(E, "POST", &format!("Cubes('Log')/{SCHEMA_ALIAS}.UpdateCells"), json!({ "Updates": clear }));
     // One right that cannot be told (it rests on a circle) is none, and the
     // others are asked for together all the same.
     a.ok(E, "PATCH", "Cubes('Closed')", json!({ "Rules": "['d30'] = N: ['d30', 'v'] + 1;" }));

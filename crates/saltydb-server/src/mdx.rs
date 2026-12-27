@@ -530,6 +530,11 @@ fn update_cellset_as(
             .filter(|(other, _, c)| coded && !masked_cube && !read_only_cube && other.is_none() && c.is_control())
             .and_then(|(_, m, c)| m.cube_dimensions(c).ok());
         let mut pages = GridPages::default();
+        // (The list, until a value has its cell asked about by itself.)
+        let mut list = match &updates {
+            CellsetUpdates::Updates(body) | CellsetUpdates::Patch(body) => Some(*body),
+            CellsetUpdates::One(_) => None,
+        };
         let mut each = |event: crate::rest::ListEvent| -> R<()> {
             let (_, target_model, target_cube) = match &target {
                 Ok(set) => set,
@@ -595,6 +600,12 @@ fn update_cellset_as(
                     || !crate::rest::is_plain(target_model, target_cube, cell_coords, &value)?
                 {
                     let locks = locks.as_ref().map_err(Clone::clone)?;
+                    if let Some(body) = list.take() {
+                        crate::rest::rights_ahead(target_model, target_cube, body, |u| {
+                            let at = cells.coords(u.get("Ordinal")?.as_u64()? as usize)?.to_vec();
+                            cs.addresses(target_model, target_cube, &at).then_some(at)
+                        });
+                    }
                     crate::rest::check_target(target_model, target_cube, locks, cell_coords, &value)?;
                 }
                 crate::rest::spread_capabilities(target_model, target_cube, cell_coords, &value)?;

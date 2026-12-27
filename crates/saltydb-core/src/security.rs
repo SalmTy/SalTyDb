@@ -1767,15 +1767,23 @@ impl CellSecurity<'_> {
         }
     }
 
+    /// Whether a right at a cell may take a round trip to another node: many
+    /// are better asked for together (see `read_ahead`).
+    pub fn asks_elsewhere(&self) -> bool {
+        let slot = self.rights.borrow();
+        let rights = slot.as_ref().expect("rights");
+        self.principal.home.is_some() && !rights.stored && !rights.untold && !self.groups.is_empty()
+    }
+
     /// Works out the rights at many cells together, before each is asked
     /// about, where rules give them on a cluster: one that reads a cube
     /// another node leads was a round trip a cell.
     pub fn read_ahead<'k>(&self, cells: impl Iterator<Item = &'k [ElementId]>) {
-        let mut slot = self.rights.borrow_mut();
-        let rights = &mut **slot.as_mut().expect("rights");
-        if self.principal.home.is_none() || rights.stored || rights.untold || self.groups.is_empty() {
+        if !self.asks_elsewhere() {
             return;
         }
+        let mut slot = self.rights.borrow_mut();
+        let rights = &mut **slot.as_mut().expect("rights");
         let picked = self.positions.len();
         let mut keys: rustc_hash::FxHashSet<Box<[ElementId]>> = Default::default();
         for cell in cells {

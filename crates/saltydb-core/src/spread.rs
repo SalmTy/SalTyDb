@@ -509,10 +509,10 @@ pub fn is_command(text: &str) -> bool {
 pub struct Reference<'a> {
     pub cube: &'a Cube,
     pub coords: Vec<ElementId>,
-    /// Whether whoever spreads may read a cell of that cube: a leaf beneath
-    /// the reference that they may not refuses the spread (each of its
-    /// writes would tell the value of a leaf).
-    pub readable: &'a dyn Fn(&[ElementId]) -> bool,
+    /// Whether whoever spreads may read all these cells of that cube: a leaf
+    /// beneath the reference that they may not refuses the spread (each of
+    /// its writes would tell the value of a leaf).
+    pub readable: &'a dyn Fn(&[(Vec<ElementId>, f64)]) -> bool,
 }
 
 /// One cell of a cellset grid (one page of axes 0 and 1).
@@ -1044,7 +1044,7 @@ impl Ctx<'_> {
                 .collect()
         };
         let leaves = self.src.leaves(r.cube, &r.coords)?;
-        if leaves.iter().any(|(k, _)| !(r.readable)(k)) {
+        if !(r.readable)(&leaves) {
             return Err(Error::denied(crate::Denial::Cell));
         }
         let (_, refs) = self.part(ruled, leaves.into_iter().map(|(k, v)| (map(&k), v)).collect(), coords)?;
