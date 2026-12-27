@@ -186,3 +186,54 @@ fn a_leaf_led_to_by_members_that_meet_is_followed_beneath_a_total() {
         }
     }
 }
+
+/// A right on a process, read once a request and kept for it: none where
+/// it rests on a cell without a value, asked first and again; a request
+/// begun after the cell has one, or after the user came into another
+/// group, has the right of then.
+#[test]
+fn a_right_on_a_process_that_rests_on_a_circle_is_none_each_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = wharf(dir.path());
+    rules(&db, "Far", LOOP);
+    let mut ops: Vec<Op> = ["load", "count"]
+        .iter()
+        .map(|name| Op::AddElement {
+            dimension: "}Processes".into(),
+            hierarchy: String::new(),
+            name: name.to_string(),
+            element_type: ElementType::Numeric,
+        })
+        .collect();
+    let dimensions = vec!["}Processes".into(), "}Groups".into()];
+    ops.push(Op::CreateCube { name: "}ProcessSecurity".into(), dimensions });
+    ops.push(Op::CreateGroup { name: "Guests".into() });
+    ops.push(Op::CreateUser { name: "u".into(), friendly_name: None, password_hash: None, enabled: true });
+    db.execute(ops).unwrap();
+    rules(
+        &db,
+        "}ProcessSecurity",
+        "['Guests'] = S: 'READ'; ['load'] = S: IF(DB('Far', 'X', 'hide') > 0, 'READ', 'READ'); \
+         ['count'] = S: IF(DB('Far', 'Y', 'hide') > 0, 'READ', 'READ');",
+    );
+    let in_groups = |groups: &[&str]| {
+        let groups = groups.iter().map(|g| g.to_string()).collect();
+        db.execute(vec![Op::SetUserGroups { user: "u".into(), groups }]).unwrap();
+    };
+    let ask = || {
+        let model = db.model();
+        let u = Principal::for_user(&model, "u").unwrap();
+        let levels = || ["load", "count"].map(|p| u.process_level(&model, p));
+        let first = levels();
+        assert_eq!(levels(), first, "asked again");
+        first
+    };
+    in_groups(&["Crew"]);
+    assert_eq!(ask(), [Level::None, Level::Read]);
+    in_groups(&["Crew", "Guests"]);
+    assert_eq!(ask(), [Level::Read, Level::Read]);
+    in_groups(&["Crew"]);
+    assert_eq!(ask(), [Level::None, Level::Read]);
+    rules(&db, "Far", "['hide'] = N: 5;");
+    assert_eq!(ask(), [Level::Read, Level::Read]);
+}
