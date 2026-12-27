@@ -185,17 +185,21 @@ impl mdx::MemberFilter for ForeignFilter {
         self.principal.lock().element_allows(&self.model, dimension, element, saltydb_core::security::Level::Read)
     }
 
-    fn private_subset(&self, dimension: &str, hierarchy: &str, name: &str) -> Option<saltydb_core::dimension::Subset> {
-        self.model.private_subset(&self.principal.lock().user, dimension, hierarchy, name).cloned()
-    }
-
     fn restricts_elements(&self) -> bool {
-        !self.principal.lock().sees_every_element()
+        self.principal.lock().restricts_elements(&self.model)
     }
 
     fn restricts_dimension(&self, dimension: &str) -> bool {
-        self.restricts_elements()
-            && self.model.cube(&format!("{}{dimension}", saltydb_core::security::ELEMENT_SECURITY_PREFIX)).is_ok()
+        self.principal.lock().restricts_dimension(&self.model, dimension)
+    }
+
+    fn private_subset(
+        &self,
+        dimension: &str,
+        hierarchy: &str,
+        name: &str,
+    ) -> Option<Arc<saltydb_core::dimension::Subset>> {
+        self.model.private_subset(&self.principal.lock().user, dimension, hierarchy, name).cloned()
     }
 
     fn user(&self) -> &str {
@@ -321,7 +325,7 @@ fn execute_query(
                 let revision = t.model().sandbox(&owner, &name)?.revision();
                 Some((owner, name, revision))
             });
-            let session_subsets = if database.is_none() { db.session_subsets() } else { Vec::new() };
+            let session_subsets = if database.is_none() { db.session_subsets() } else { Default::default() };
             t.refuse_if_unfinished(cube.shard()).and_then(|()| {
                 cluster.execute_mdx(t.name(), cube.shard(), text, opts_mdx, &model, identity, sandbox, session_subsets)
             })

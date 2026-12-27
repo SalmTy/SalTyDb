@@ -1322,3 +1322,25 @@ fn a_deleted_users_locks_are_released() {
     assert_eq!(lock("u1", "Unlock"), (400, "248".into()));
     assert_eq!(lock("Admin", "Unlock"), (400, "248".into()));
 }
+
+/// An element security cube a process makes counts for a user's queries
+/// from the moment the process has ended: before it nothing is hidden (no
+/// such cube at all), after it only what the process gave is shown.
+#[test]
+fn element_security_made_by_a_process_counts_at_once() {
+    let s = guarded();
+    let q = "SELECT {HEAD(FILTER([A].[A].Members, 1 = 1), 2)} ON 0 FROM [C] WHERE ([M].[M].[v])";
+    let shown = || {
+        let a = read_as(&s, "u1", q);
+        assert_eq!(a.status, 201, "{}", a.text);
+        let tuples = a.body["Axes"][0]["Tuples"].as_array().unwrap().clone();
+        tuples.iter().map(|t| t["Members"][0]["Name"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+    };
+    assert_eq!(shown(), ["Tot", "a"]);
+    let prolog = "CubeCreate('}ElementSecurity_A', 'A', '}Groups');\n\
+                  CellPutS('READ', '}ElementSecurity_A', 'b', 'G1');\n\
+                  CellPutS('READ', '}ElementSecurity_A', 'c', 'G1');";
+    admin(&s, "POST", "Processes", json!({ "Name": "Secure", "HasSecurityAccess": true, "PrologProcedure": prolog }));
+    admin(&s, "POST", &format!("Processes('Secure')/{SCHEMA_ALIAS}.Execute"), json!({}));
+    assert_eq!(shown(), ["b", "c"]);
+}

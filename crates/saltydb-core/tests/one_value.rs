@@ -113,10 +113,10 @@ impl User<'_> {
 
 impl MemberFilter for User<'_> {
     /// (Everybody has a private subset `Mine`, of what is in `Kids`.)
-    fn private_subset(&self, d: &str, h: &str, name: &str) -> Option<saltydb_core::dimension::Subset> {
+    fn private_subset(&self, d: &str, h: &str, name: &str) -> Option<Arc<saltydb_core::dimension::Subset>> {
         let model = self.db.db.model();
         let kids = model.dimension(d).ok()?.hierarchy(h)?.subset("Kids").filter(|_| name == "Mine");
-        kids.map(|s| saltydb_core::dimension::Subset { name: "Mine".into(), ..s.clone() })
+        kids.map(|s| Arc::new(saltydb_core::dimension::Subset { name: "Mine".into(), ..s.clone() }))
     }
     fn visible(&self, dimension: &str, _: &str, e: u32) -> bool {
         dimension != "P" || !self.elements.contains(&&*self.name(dimension, e))

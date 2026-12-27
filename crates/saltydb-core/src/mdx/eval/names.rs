@@ -147,9 +147,11 @@ impl<'a> Evaluator<'a> {
     }
 
     /// A subset of a hierarchy: the user's private one first, then the public one.
-    pub(super) fn find_subset(&self, h: u16, name: &str) -> Option<crate::dimension::Subset> {
+    pub(super) fn find_subset(&self, h: u16, name: &str) -> Option<Arc<crate::dimension::Subset>> {
         let hi = &self.hiers[h as usize];
-        self.filter.private_subset(hi.dim.name(), &hi.hier, name).or_else(|| self.h(h).subset(name).cloned())
+        self.filter
+            .private_subset(hi.dim.name(), &hi.hier, name)
+            .or_else(|| self.h(h).subset(name).cloned().map(Arc::new))
     }
 
     /// The subset the subset function names, by its scope argument:
@@ -162,13 +164,13 @@ impl<'a> Evaluator<'a> {
         name: &str,
         scope: Option<&Expr>,
         ctx: &[Mem],
-    ) -> Result<crate::dimension::Subset> {
+    ) -> Result<Arc<crate::dimension::Subset>> {
         let public = match scope {
             Some(a) => Self::text(&self.eval_scalar(a, ctx)?).eq_ignore_ascii_case("public"),
             None => false,
         };
         match public {
-            true => self.h(h).subset(name).cloned(),
+            true => self.h(h).subset(name).cloned().map(Arc::new),
             false => self.find_subset(h, name),
         }
         .ok_or_else(|| Error::not_found("Subset", name.to_string()))

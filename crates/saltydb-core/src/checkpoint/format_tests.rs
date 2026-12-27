@@ -17,6 +17,7 @@ use crate::ops::{cell_frame, AddressedElement, CellWrite, NamedCells, Op};
 use crate::store::CellStore;
 use crate::test_alloc::peak_of;
 use crate::value::CellValue;
+use std::collections::BTreeMap;
 
 /// A seeded generator (xorshift).
 pub(crate) struct Gen(pub u64);
@@ -739,4 +740,25 @@ fn prepared_writes_damaged_are_refused_or_read() {
             }
         }
     });
+}
+
+/// A user's private subsets, shared in memory between versions of the
+/// model, are written as the subsets they are: byte for byte the piece
+/// that was written when each version held its own, which is read back.
+#[test]
+fn private_subsets_are_written_as_the_subsets_they_are() {
+    use crate::dimension::Subset;
+    let subsets = vec![
+        Subset { name: "Mine".into(), expression: None, elements: vec!["a".into(), "\u{e9}".into()] },
+        Subset { name: "Dyn".into(), expression: Some("{[P].Members}".into()), elements: Vec::new() },
+    ];
+    let of = |s: &str| s.to_string();
+    let plain = cbor(&BTreeMap::from([("PrivateSubsets", (of("ana"), of("P"), of("P"), subsets.clone()))]));
+    let shared: Vec<Arc<Subset>> = subsets.into_iter().map(Arc::new).collect();
+    let piece = Piece::PrivateSubsets(Cow::Owned((of("ana"), of("P"), of("P"), shared.clone())));
+    assert_eq!(cbor(&piece), plain);
+    match ciborium::from_reader::<Piece, _>(plain.as_slice()).unwrap() {
+        Piece::PrivateSubsets(read) => assert_eq!(read.3, shared),
+        _ => panic!("another piece"),
+    }
 }

@@ -1291,7 +1291,12 @@ impl saltydb_core::mdx::MemberFilter for ListingFilter<'_, '_> {
     fn restricts_dimension(&self, dimension: &str) -> bool {
         !self.public && self.own.restricts_dimension(dimension)
     }
-    fn private_subset(&self, dimension: &str, hierarchy: &str, name: &str) -> Option<saltydb_core::dimension::Subset> {
+    fn private_subset(
+        &self,
+        dimension: &str,
+        hierarchy: &str,
+        name: &str,
+    ) -> Option<Arc<saltydb_core::dimension::Subset>> {
         self.own.private_subset(dimension, hierarchy, name)
     }
     fn cube_readable(&self, cube: &saltydb_core::Cube) -> bool {

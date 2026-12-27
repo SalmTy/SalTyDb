@@ -45,7 +45,7 @@ pub trait MemberFilter: Send + Sync {
     }
     /// The requesting user's private subset of that name (it takes
     /// precedence over a public subset with the same name).
-    fn private_subset(&self, _dimension: &str, _hierarchy: &str, _name: &str) -> Option<crate::dimension::Subset> {
+    fn private_subset(&self, _dimension: &str, _hierarchy: &str, _name: &str) -> Option<Arc<crate::dimension::Subset>> {
         None
     }
     /// Whether the user may read `cube` at all: asked for a cube an

@@ -814,7 +814,7 @@ pub trait Backend {
         self.inner()?.sandbox()
     }
     /// The subsets of the request's session.
-    fn session_subsets(&self) -> Vec<crate::session_subsets::Entry> {
+    fn session_subsets(&self) -> crate::session_subsets::Entries {
         self.inner().map(Backend::session_subsets).unwrap_or_default()
     }
 }
@@ -1459,7 +1459,7 @@ fn sandbox_of(db: &dyn Backend, req: &Request) -> Result<Option<(String, String)
 /// holds them.
 struct InSession<'a> {
     inner: &'a mut dyn Backend,
-    subsets: Vec<crate::session_subsets::Entry>,
+    subsets: crate::session_subsets::Entries,
     /// The view of the model last asked for.
     seen: std::cell::RefCell<Option<(Arc<Model>, Arc<Model>)>>,
 }
@@ -1483,7 +1483,7 @@ impl Backend for InSession<'_> {
     fn inner(&self) -> Option<&dyn Backend> {
         Some(&*self.inner)
     }
-    fn session_subsets(&self) -> Vec<crate::session_subsets::Entry> {
+    fn session_subsets(&self) -> crate::session_subsets::Entries {
         self.subsets.clone()
     }
 }

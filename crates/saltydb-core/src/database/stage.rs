@@ -1055,21 +1055,19 @@ fn stage_user_objects(model: &mut Model, op: &Op) -> Result<()> {
             if map.contains_key(&NameKey::new(name)) {
                 return Err(Error::exists("Subset", name.clone()));
             }
-            map.insert(
-                NameKey::new(name),
-                crate::dimension::Subset {
-                    name: name.clone(),
-                    expression: expression.clone(),
-                    elements: elements.clone(),
-                },
-            );
+            let subset = crate::dimension::Subset {
+                name: name.clone(),
+                expression: expression.clone(),
+                elements: elements.clone(),
+            };
+            Arc::make_mut(map).insert(NameKey::new(name), Arc::new(subset));
         }
         Op::DeletePrivateSubset { user, dimension, hierarchy, name } => {
             let d = model.dimension(dimension)?.clone();
             let h = d.hierarchy_or_err(&hier_name(&d, hierarchy))?;
             let key = (NameKey::new(user), NameKey::new(d.name()), NameKey::new(h.name()));
             let ps = Arc::make_mut(&mut model.private_subsets);
-            let map = ps.get_mut(&key).ok_or_else(|| Error::not_found("Subset", name.clone()))?;
+            let map = Arc::make_mut(ps.get_mut(&key).ok_or_else(|| Error::not_found("Subset", name.clone()))?);
             map.shift_remove(&NameKey::new(name)).ok_or_else(|| Error::not_found("Subset", name.clone()))?;
             if map.is_empty() {
                 ps.shift_remove(&key);
@@ -1082,25 +1080,33 @@ fn stage_user_objects(model: &mut Model, op: &Op) -> Result<()> {
                 d.lookup_in(h, e)?;
             }
             let key = (NameKey::new(user), NameKey::new(d.name()), NameKey::new(h.name()));
-            let sub = Arc::make_mut(&mut model.private_subsets)
-                .get_mut(&key)
-                .and_then(|m| m.get_mut(&NameKey::new(name)))
-                .ok_or_else(|| Error::not_found("Subset", name.clone()))?;
+            let sub = own_subset_mut(model, &key, name)?;
             crate::dimension::add_to_static_subset(sub, elements, None)?;
         }
         Op::RemovePrivateSubsetElements { user, dimension, hierarchy, name, elements } => {
             let d = model.dimension(dimension)?.clone();
             let h = d.hierarchy_or_err(&hier_name(&d, hierarchy))?;
             let key = (NameKey::new(user), NameKey::new(d.name()), NameKey::new(h.name()));
-            let sub = Arc::make_mut(&mut model.private_subsets)
-                .get_mut(&key)
-                .and_then(|m| m.get_mut(&NameKey::new(name)))
-                .ok_or_else(|| Error::not_found("Subset", name.clone()))?;
+            let sub = own_subset_mut(model, &key, name)?;
             sub.elements = crate::dimension::kept_in_static_subset(&d, h, sub, elements.as_deref())?;
         }
         _ => unreachable!("stage_user_objects is given only its own operations"),
     }
     Ok(())
+}
+
+/// A private subset to change: a copy of its own where another version of
+/// the model still has it (everybody else's stay the ones they were).
+fn own_subset_mut<'m>(
+    model: &'m mut Model,
+    of: &(NameKey, NameKey, NameKey),
+    name: &str,
+) -> Result<&'m mut crate::dimension::Subset> {
+    Arc::make_mut(&mut model.private_subsets)
+        .get_mut(of)
+        .and_then(|own| Arc::make_mut(own).get_mut(&NameKey::new(name)))
+        .map(Arc::make_mut)
+        .ok_or_else(|| Error::not_found("Subset", name.to_string()))
 }
 
 /// Stages an operation on locks, two-phase transactions, data reservations and consolidation holds.

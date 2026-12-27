@@ -38,6 +38,8 @@ use crate::model::Model;
 use crate::name::NameKey;
 use crate::value::CellValue;
 
+pub mod work;
+
 pub const CLIENTS: &str = "}Clients";
 pub const GROUPS: &str = "}Groups";
 pub const CLIENT_GROUPS: &str = "}ClientGroups";
@@ -457,6 +459,9 @@ pub struct Principal {
     /// `masks_values`).
     cubes: RefCell<HashMap<NameKey, (Level, bool)>>,
     dimensions: RefCell<HashMap<NameKey, Level>>,
+    /// Rights on processes and on chores (see `ListedRights`).
+    processes: RefCell<ListedRights>,
+    chores: RefCell<ListedRights>,
     /// The user's groups as elements of `}Groups`, for the `}Groups`
     /// dimension they were looked up in (by its address).
     group_ids: RefCell<Option<(usize, std::sync::Arc<[ElementId]>)>>,
@@ -469,6 +474,20 @@ pub struct Principal {
     /// The database the rights are asked in, of a cluster (see
     /// `in_database`).
     home: Option<std::sync::Arc<crate::Database>>,
+    /// What was asked of it (see `work`).
+    asked: work::Asked,
+}
+
+/// One user's rights on the processes or on the chores asked about, for as
+/// long as the principal lives: whether a cell has a drill-through is asked
+/// of every cell of a grid, and the right on the same process with it.
+#[derive(Default, Debug)]
+struct ListedRights {
+    /// What they were read from: the security cube (its address, for a
+    /// transaction's own copy; its instance) at its version, and the
+    /// version of the dimension that lists the objects.
+    at: Option<(usize, u64, u64, u64)>,
+    levels: HashMap<NameKey, Level>,
 }
 
 /// What a cell of a security cube says.
@@ -605,9 +624,12 @@ impl Principal {
             elements: RefCell::new(HashMap::new()),
             cubes: RefCell::new(HashMap::new()),
             dimensions: RefCell::new(HashMap::new()),
+            processes: Default::default(),
+            chores: Default::default(),
             group_ids: RefCell::new(None),
             cell_rights: RefCell::new(Vec::new()),
             home: None,
+            asked: Default::default(),
         }
     }
 
@@ -752,7 +774,9 @@ impl Principal {
     /// exact level).
     fn level_in(&self, model: &Model, cube: &Cube, object: ElementId, enough: Level) -> Level {
         let mut best = Level::None;
+        let mut read = 0;
         for &gid in self.group_ids(model).iter() {
+            read += 1;
             if let Said::Text(v) = self.routed(|| said(model, cube, &[object, gid])) {
                 best = best.max(Level::parse(&v));
                 if best >= enough {
@@ -760,6 +784,7 @@ impl Principal {
                 }
             }
         }
+        work::Asked::count(&self.asked.reads, read);
         best
     }
 
@@ -782,6 +807,21 @@ impl Principal {
     /// right at all).
     pub fn sees_every_element(&self) -> bool {
         self.every_element
+    }
+
+    /// Whether an element of `model` may be hidden from the user: never
+    /// where nothing says who sees what (no element security cube). Asked
+    /// of the very model the elements are asked about: a transaction's has
+    /// the cube it made. (Everybody but administrators was taken to be
+    /// kept from some elements, and a query that wants the first few of a
+    /// set made all of it.)
+    pub fn restricts_elements(&self, model: &Model) -> bool {
+        !self.every_element && model.secures_elements()
+    }
+
+    /// The same of one dimension's elements.
+    pub fn restricts_dimension(&self, model: &Model, dimension: &str) -> bool {
+        self.restricts_elements(model) && model.cube(&format!("{ELEMENT_SECURITY_PREFIX}{dimension}")).is_ok()
     }
 
     fn cube_rights(&self, model: &Model, cube: &str) -> (Level, bool) {
@@ -847,7 +887,7 @@ impl Principal {
     /// user's groups lets it be seen and run. Without that cube, only
     /// administrators see processes (as in the reference server).
     pub fn process_level(&self, model: &Model, process: &str) -> Level {
-        self.listed_level(model, PROCESS_SECURITY, PROCESSES, process)
+        self.listed_level(model, &self.processes, PROCESS_SECURITY, PROCESSES, process)
     }
 
     /// Whether the user may read a cell: the cube, each element of the
@@ -952,22 +992,38 @@ impl Principal {
 
     /// Rights on a chore (`}ChoreSecurity`, like processes).
     pub fn chore_level(&self, model: &Model, chore: &str) -> Level {
-        self.listed_level(model, CHORE_SECURITY, CHORES, chore)
+        self.listed_level(model, &self.chores, CHORE_SECURITY, CHORES, chore)
     }
 
     /// Rights on an object listed in a control dimension and governed by a
-    /// security cube that, while missing, grants nothing.
-    fn listed_level(&self, model: &Model, security: &str, list: &str, object: &str) -> Level {
+    /// security cube that, while missing, grants nothing; read once and
+    /// `known` from then on.
+    fn listed_level(
+        &self,
+        model: &Model,
+        known: &RefCell<ListedRights>,
+        security: &str,
+        list: &str,
+        object: &str,
+    ) -> Level {
         if self.admin {
             return Level::Admin;
         }
-        match (model.cube(security), model.dimension(list)) {
-            (Ok(sec), Ok(dim)) => match dim.lookup_default(object) {
-                Some(id) => self.level_in(model, sec, id, Level::Admin),
-                None => Level::None,
-            },
-            _ => Level::None,
+        let (Ok(sec), Ok(dim)) = (model.cube(security), model.dimension(list)) else { return Level::None };
+        let at = Some((std::sync::Arc::as_ptr(sec) as usize, sec.instance(), sec.read_version(), dim.version()));
+        let mut known = known.borrow_mut();
+        if known.at != at {
+            *known = ListedRights { at, levels: HashMap::new() };
         }
+        if let Some(level) = crate::name::with_key(object, |k| known.levels.get(k).copied()) {
+            return level;
+        }
+        let level = match dim.lookup_default(object) {
+            Some(id) => self.level_in(model, sec, id, Level::Admin),
+            None => Level::None,
+        };
+        known.levels.insert(NameKey::new(object), level);
+        level
     }
 
     /// Rights on a dimension.
@@ -1017,6 +1073,7 @@ impl Principal {
         if self.every_element {
             return Level::Admin;
         }
+        work::Asked::count(&self.asked.elements, 1);
         let mut all = self.elements.borrow_mut();
         let rights = rights_of(&mut all, model, dim);
         let Some(cube) = rights.cube.clone() else { return Level::Write };
@@ -1601,18 +1658,22 @@ impl crate::mdx::MemberFilter for ElementFilter<'_> {
         self.principal.element_allows(self.model, dimension, element, Level::Read)
     }
 
-    fn private_subset(&self, dimension: &str, hierarchy: &str, name: &str) -> Option<crate::dimension::Subset> {
+    fn private_subset(
+        &self,
+        dimension: &str,
+        hierarchy: &str,
+        name: &str,
+    ) -> Option<std::sync::Arc<crate::dimension::Subset>> {
         self.on_its_thread();
         self.model.private_subset(&self.principal.user, dimension, hierarchy, name).cloned()
     }
 
     fn restricts_elements(&self) -> bool {
-        !self.principal.sees_every_element()
+        self.principal.restricts_elements(self.model)
     }
 
     fn restricts_dimension(&self, dimension: &str) -> bool {
-        !self.principal.sees_every_element()
-            && self.model.cube(&format!("{ELEMENT_SECURITY_PREFIX}{dimension}")).is_ok()
+        self.principal.restricts_dimension(self.model, dimension)
     }
 
     fn cube_readable(&self, cube: &Cube) -> bool {

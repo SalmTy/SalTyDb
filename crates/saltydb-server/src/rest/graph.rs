@@ -822,14 +822,14 @@ impl Node {
                 model
                     .private_subsets(&principal().user, d.name(), hier(d, h).name())
                     .into_iter()
-                    .map(|s| Node::Subset(d.clone(), h.clone(), Arc::new(s.clone()), SubsetOwner::Private))
+                    .map(|s| Node::Subset(d.clone(), h.clone(), s.clone(), SubsetOwner::Private))
                     .collect(),
             ),
             (Node::Hierarchy(d, h), "sessionsubsets") => Nav::Many(
                 model
                     .session_subsets(d.name(), hier(d, h).name())
                     .into_iter()
-                    .map(|s| Node::Subset(d.clone(), h.clone(), Arc::new(s.clone()), SubsetOwner::Session))
+                    .map(|s| Node::Subset(d.clone(), h.clone(), s.clone(), SubsetOwner::Session))
                     .collect(),
             ),
             (Node::Subset(d, h, ..), "hierarchy") => Nav::One(Node::Hierarchy(d.clone(), h.clone())),
@@ -1099,13 +1099,13 @@ impl Node {
             },
             (Node::Hierarchy(d, h), "privatesubsets", Key::Single(name)) => {
                 match model.private_subset(&principal().user, d.name(), hier(d, h).name(), name) {
-                    Some(s) => Ok(Node::Subset(d.clone(), h.clone(), Arc::new(s.clone()), SubsetOwner::Private)),
+                    Some(s) => Ok(Node::Subset(d.clone(), h.clone(), s.clone(), SubsetOwner::Private)),
                     None => Err(Error::not_found("Subset", name.clone()).into()),
                 }
             }
             (Node::Hierarchy(d, h), "sessionsubsets", Key::Single(name)) => {
                 match model.session_subset(d.name(), hier(d, h).name(), name) {
-                    Some(s) => Ok(Node::Subset(d.clone(), h.clone(), Arc::new(s.clone()), SubsetOwner::Session)),
+                    Some(s) => Ok(Node::Subset(d.clone(), h.clone(), s.clone(), SubsetOwner::Session)),
                     None => Err(Error::not_found("Subset", name.clone()).into()),
                 }
             }

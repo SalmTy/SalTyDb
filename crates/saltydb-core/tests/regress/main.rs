@@ -16,6 +16,7 @@ mod catalog_images;
 mod cells;
 mod concurrency;
 mod dimensions;
+mod element_free;
 mod gap_calls;
 mod process_calls;
 mod processes;

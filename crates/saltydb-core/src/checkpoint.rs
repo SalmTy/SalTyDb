@@ -1714,7 +1714,7 @@ pub(crate) struct CheckpointData {
     /// Private views: (user, cube, views).
     pub private_views: Vec<(String, String, Vec<crate::view::View>)>,
     /// Private subsets: (user, dimension, hierarchy, subsets).
-    pub private_subsets: Vec<(String, String, String, Vec<crate::dimension::Subset>)>,
+    pub private_subsets: Vec<(String, String, String, Vec<Arc<crate::dimension::Subset>>)>,
     /// Data spreading holds: (user, cube, holds).
     pub holds: Vec<(String, String, crate::spread::Holds)>,
     /// Processes in creation order.
@@ -1800,7 +1800,7 @@ enum Piece<'a> {
         revision: u64,
     },
     PrivateViews(Cow<'a, (String, String, Vec<crate::view::View>)>),
-    PrivateSubsets(Cow<'a, (String, String, String, Vec<crate::dimension::Subset>)>),
+    PrivateSubsets(Cow<'a, (String, String, String, Vec<Arc<crate::dimension::Subset>>)>),
     Holds(Cow<'a, (String, String, crate::spread::Holds)>),
     Process(Cow<'a, crate::ti::Process>),
     Chores(Cow<'a, [Arc<crate::ti::Chore>]>),
