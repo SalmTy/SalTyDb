@@ -804,6 +804,7 @@ impl Backend for Secured<'_> {
         if !self.fresh && ops.iter().any(needs_fresh_sign_in) {
             return Err(Error::sign_in_again("A change to users, groups, security or tokens"));
         }
+        credentials::check_giving_up(&*self.inner, self.svc, &ops)?;
         let model = self.inner.model();
         check_ops(&model, &self.principal, &ops)?;
         credentials::check_acting(&model, || credentials::acting(self.svc?), &ops)?;

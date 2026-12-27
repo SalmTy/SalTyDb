@@ -439,11 +439,16 @@ fn a_request_let_in_before_who_acts_is_disabled_changes_no_users_after() {
     );
     s.rights("}ProcessSecurity", "G1", "Off:READ");
     let off = act("Processes('Off')", "ExecuteWithReturn");
-    let r = signed_out_first(&s, "sub", "u1", &[("POST", &off, json!({})), token.clone()]);
+    // (A token of the user's is not taken from them either.)
+    let (theirs, _) = made(&s.by("u1", "POST", MAKE, json!({ "Name": "theirs" })));
+    let revoke = ("POST", "ActiveUser/saltydb.RevokeApiToken", json!({ "ID": id_of(&s, "u1", "theirs") }));
+    let r = signed_out_first(&s, "sub", "u1", &[("POST", &off, json!({})), token.clone(), revoke.clone()]);
     assert_eq!(r[0].1["ProcessExecuteStatusCode"], "CompletedSuccessfully", "{r:?}");
-    assert_eq!((enabled(&s, "sub"), r[1].0), (json!(false), 401), "{r:?}");
+    assert_eq!((enabled(&s, "sub"), r[1].0, r[2].0), (json!(false), 401, 401), "{r:?}");
+    assert!(signs_in(&s, &theirs));
     s.admin("PATCH", "Users('sub')", json!({ "Enabled": true }));
-    assert_eq!(signed_out_first(&s, "sub", "u1", &[token])[0].0, 201);
+    let r = signed_out_first(&s, "sub", "u1", &[token, revoke]);
+    assert_eq!((r[0].0, r[1].0, signs_in(&s, &theirs)), (201, 204, false), "{r:?}");
 }
 
 #[test]

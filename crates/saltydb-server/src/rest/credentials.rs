@@ -48,6 +48,27 @@ pub(crate) fn check_acting(
     }
 }
 
+/// Refuses a request let in before the administrator who acts as its user
+/// lost the right to: it takes no application token from the user either.
+/// (A user gives up their own by whatever they signed in with, see
+/// `needs_fresh_sign_in`.)
+pub(super) fn check_giving_up(db: &dyn Backend, svc: Option<&Services>, ops: &[Op]) -> saltydb_core::Result<()> {
+    fn gives_up(op: &Op) -> bool {
+        match op {
+            Op::DeleteApiToken { .. } => true,
+            Op::Addressed { op, .. } => gives_up(op),
+            _ => false,
+        }
+    }
+    let Some(svc) = svc.filter(|svc| svc.means.acting.is_some() && ops.iter().any(gives_up)) else { return Ok(()) };
+    match db.settings_of() {
+        Some(d) if !svc.means.holds(&d.model(), &svc.identity.user) => {
+            Err(Error::sign_in_again("A change to a user's tokens"))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Whether a change of a user's credentials may be made, asked before
 /// anything that looks at a password: by the rights, then by a recent
 /// sign-in, with a token that is still there (see `signed_in_lately`).

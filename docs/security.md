@@ -246,7 +246,7 @@ A session opened so ends with the right to open it: its next request is answered
 administrator who acts is disabled (enabled again meanwhile or not), deleted, no longer in `ADMIN`
 or `DataAdmin`, or has another password (where they signed in with one), and once the user is one
 they may not act as. A request already admitted goes on, but changes no user, group, right,
-password or token from then on (`401`). On a cluster, one disabled and enabled again on another node
+password or token from then on, and revokes no token of the user's (`401`). On a cluster, one disabled and enabled again on another node
 between two requests of the session is let on, as with their own sessions.
 
 Three things are not done with the user's rights but with those of who acts, since they outlast
