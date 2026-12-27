@@ -1009,3 +1009,47 @@ fn formulas_over_rights_that_rest_on_members_that_meet_at_every_node() {
         }
     }
 }
+
+/// Another user's rights that an administrator's review shows, or that a
+/// sandbox copied to them needs, given by rules that read a cube the other
+/// node leads: the same at both nodes, as those cells have it.
+#[test]
+fn another_users_rights_read_the_cubes_of_another_node_too() {
+    let cl = model_of(true);
+    let a = cl.n(0);
+    let post = |path: &str, body: Value| a.ok(E, "POST", path, body);
+    post("Groups", json!({ "Name": "G" }));
+    post("Users", json!({ "Name": "u", "Password": "pw", "Groups@odata.bind": ["Groups('G')"] }));
+    if cl.n(0).registry.get(E).unwrap().model().cube("}CubeSecurity").is_err() {
+        let dimensions = json!(["Dimensions('%7DCubes')", "Dimensions('}Groups')"]);
+        post("Cubes", json!({ "Name": "}CubeSecurity", "Dimensions@odata.bind": dimensions }));
+    }
+    let closed = |cube: &str, other: &str| format!("['{cube}'] = S: IF(DB('{other}', 'r2', 'v') > 0, 'NONE', 'READ');");
+    let text = format!("{} {}", closed("C0", "C1"), closed("C1", "C0"));
+    a.ok(E, "PATCH", "Cubes('%7DCubeSecurity')", json!({ "Rules": text }));
+    // (Who copies has the capability as nothing says otherwise.)
+    post("Users", json!({ "Name": "w", "Password": "pw" }));
+    let text = "['UseSandbox', 'G'] = S: IF(DB('C0', 'r2', 'v') + 0 * DB('C1', 'r2', 'v') > 0, 'DENY', 'GRANT');";
+    a.ok(E, "PATCH", "Cubes('%7DCapabilities')", json!({ "Rules": text }));
+    cl.settle();
+    let set = |user: &str, pw: &str| {
+        cl.nodes.iter().for_each(|n| *n.as_user.lock().unwrap() = Some((user.into(), pw.into())));
+    };
+    set("w", "pw");
+    a.ok(E, "POST", "Sandboxes", json!({ "Name": "plan" }));
+    cl.settle();
+    for i in 0..2 {
+        set("admin", ADMIN_PASSWORD);
+        let n = cl.n(i);
+        let review = n.ok(E, "POST", "saltydb.AccessReview", json!({}));
+        let of = |v: &Value| v["Users"].as_array().unwrap().iter().find(|u| u["Name"] == "u").cloned();
+        let rights = of(&review).or_else(|| of(&review["value"])).unwrap();
+        for cube in ["C0", "C1"] {
+            assert_eq!(rights["Cubes"].get(cube), None, "{cube} at node {}: {rights}", IDS[i]);
+        }
+        set("w", "pw");
+        let (s, v) =
+            n.call(E, "POST", "Sandboxes('plan')/saltydb.CopyTo", json!({ "User": "u", "Name": format!("p{i}") }));
+        assert_eq!(s, 400, "at node {}: {v}", IDS[i]);
+    }
+}

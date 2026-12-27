@@ -641,6 +641,13 @@ impl Principal {
         self
     }
 
+    /// The same, asked in the database `other` is asked in: another user's
+    /// rights in a request of `other`'s.
+    pub fn beside(mut self, other: &Principal) -> Principal {
+        self.home = other.home.clone();
+        self
+    }
+
     /// As `routed`, for a batch of reads: what their rules read of other
     /// nodes is asked for in one round trip a cube.
     fn routed_together<R>(&self, f: impl FnOnce() -> R) -> R {
