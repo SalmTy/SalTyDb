@@ -1721,3 +1721,125 @@ fn rules_that_calculate_nothing_leave_a_cube_a_plain_one() {
     drop(model);
     assert!(asked().1.iter().any(|c| c.1), "no cell of the query is a rule's");
 }
+
+/// Dale (d0..d5 under West, d0 to d2, and East, the rest), Area (West, East
+/// and d5 as leaves, and Rim, whose name is an alias of d0, under Whole),
+/// Term t0..t3, Fig. Yield is by Dale, Summary by Area, Rolling by Area and
+/// Term.
+fn valleys(db: &Database) {
+    let mut ops = Vec::new();
+    ops.push(Op::CreateDimension { name: "Dale".into() });
+    for (d, from) in [("West", 0), ("East", 3)] {
+        ops.push(add("Dale", d, ElementType::Consolidated));
+        for i in from..from + 3 {
+            ops.push(add("Dale", &format!("d{i}"), ElementType::Numeric));
+            ops.push(edge("Dale", d, &format!("d{i}")));
+        }
+    }
+    ops.push(Op::AddAttribute { dimension: "Dale".into(), name: "Called".into(), kind: AttributeKind::Alias });
+    ops.push(Op::SetAttribute {
+        dimension: "Dale".into(),
+        element: "d0".into(),
+        hierarchy: String::new(),
+        attribute: "Called".into(),
+        value: Some(AttrValue::Text("Rim".into())),
+    });
+    ops.push(Op::CreateDimension { name: "Area".into() });
+    ops.push(add("Area", "Whole", ElementType::Consolidated));
+    for a in ["West", "East", "d5", "Rim"] {
+        ops.push(add("Area", a, ElementType::Numeric));
+        ops.push(edge("Area", "Whole", a));
+    }
+    dimension(&mut ops, "Term", "t", 4);
+    measures(&mut ops, "Fig", &["Qty", "Twice", "Large", "Before"]);
+    for (cube, dims) in
+        [("Yield", &["Dale", "Fig"][..]), ("Summary", &["Area", "Fig"]), ("Rolling", &["Area", "Term", "Fig"])]
+    {
+        ops.push(Op::CreateCube { name: cube.into(), dimensions: dims.iter().map(|d| d.to_string()).collect() });
+    }
+    db.execute(ops).unwrap();
+}
+
+fn rules(db: &Database, cube: &str, text: &str) {
+    db.execute(vec![Op::SetRules { cube: cube.into(), rules: Some(text.into()) }]).unwrap();
+}
+
+/// A leaf that has the name of a consolidation of the cube it reads, or an
+/// alias of a leaf there: a total over such leaves is their sum, read alone
+/// or in a grid, after writes, and where the leaves are those of a cube
+/// read in between.
+#[test]
+fn leaves_that_are_other_elements_in_the_cube_read_are_in_the_totals() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    valleys(&db);
+    let qty = |d: &str, v: f64| write(&db, "Yield", vec![(vec![d.into(), "Qty".into()], v)]);
+    qty("d0", 3.0);
+    qty("d1", 4.0);
+    qty("d5", 5.0);
+    rules(&db, "Summary", "['Twice'] = N: DB('Yield', !Area, 'Qty') * 2; ['Large'] = N: IF(['Twice'] > 13, 1, 0);");
+    // (Each term reads the one before: the areas are left open on the way.)
+    rules(
+        &db,
+        "Rolling",
+        "['Twice'] = N: DB('Summary', !Area, 'Twice'); \
+         ['Before'] = N: DB('Rolling', !Area, DIMNM('Term', DIMIX('Term', !Term) - 1), 'Twice');",
+    );
+    let check = |west: f64, east: f64, d5: f64, d0: f64| {
+        let all = 2.0 * (west + east + d5 + d0);
+        let areas = [("West", west), ("East", east), ("d5", d5), ("Rim", d0)];
+        // (The totals first: nothing is kept of the leaves.)
+        assert_eq!(number(&db, "Summary", &["Whole", "Twice"]), all);
+        let large = areas.iter().filter(|(_, v)| v * 2.0 > 13.0).count();
+        assert_eq!(number(&db, "Summary", &["Whole", "Large"]), large as f64);
+        // (Before t0 comes the total of the four, before the others one.)
+        assert_eq!(number(&db, "Rolling", &["Whole", "All Term", "Twice"]), 4.0 * all);
+        assert_eq!(number(&db, "Rolling", &["Whole", "All Term", "Before"]), 7.0 * all);
+        let model = db.model();
+        let cube = model.cube("Rolling").unwrap();
+        let grid: Vec<Vec<u32>> = ["Whole", "West", "Rim"]
+            .iter()
+            .flat_map(|a| ["All Term", "t1", "t2"].map(|t| [*a, t, "Twice"]))
+            .map(|at| model.resolve(cube, &at.map(ElementSpec::new)).unwrap())
+            .collect();
+        let got = model.read_many(cube, &grid.iter().map(Vec::as_slice).collect::<Vec<_>>()).unwrap();
+        let want = [all, 2.0 * west, 2.0 * d0].into_iter().flat_map(|v| [4.0 * v, v, v]);
+        assert_eq!(got, want.map(CellValue::Number).collect::<Vec<_>>());
+        for (a, v) in areas {
+            assert_eq!(number(&db, "Summary", &[a, "Twice"]), 2.0 * v, "{a}");
+        }
+    };
+    check(7.0, 5.0, 5.0, 3.0);
+    qty("d1", 14.0);
+    check(17.0, 5.0, 5.0, 3.0);
+    qty("d3", 2.0);
+    check(17.0, 7.0, 5.0, 3.0);
+    qty("d0", 0.0);
+    check(14.0, 7.0, 5.0, 0.0);
+}
+
+/// A cube a rule reads, deleted, made again and written as often, has the
+/// versions of the first and other cells: a total kept to be brought up to
+/// date is not taken for that of the second.
+#[test]
+fn a_total_over_a_cube_made_again_is_of_the_new_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    valleys(&db);
+    write(&db, "Yield", vec![(vec!["d0".into(), "Qty".into()], 3.0)]);
+    let own = |v: f64| write(&db, "Rolling", vec![(vec!["Rim".into(), "t0".into(), "Qty".into()], v)]);
+    own(1.0);
+    rules(&db, "Rolling", "['Twice'] = N: DB('Yield', 'd0', 'Qty') * ['Qty'];");
+    for v in [8.0, 5.0, 7.0] {
+        let total = || number(&db, "Rolling", &["Whole", "All Term", "Twice"]);
+        total();
+        db.execute(vec![Op::DeleteCube { name: "Yield".into() }]).unwrap();
+        db.execute(vec![Op::CreateCube { name: "Yield".into(), dimensions: vec!["Dale".into(), "Fig".into()] }])
+            .unwrap();
+        write(&db, "Yield", vec![(vec!["d0".into(), "Qty".into()], v)]);
+        assert_eq!(total(), v);
+        own(2.0);
+        assert_eq!(total(), 2.0 * v);
+        own(1.0);
+    }
+}

@@ -56,7 +56,8 @@ same error code.
 **Headers, batch and async**
 * A dimension posted without its same-named hierarchy has no hierarchy (`"Hierarchies": []`,
   `"DefaultHierarchy": null`); posting that hierarchy later makes it the default.
-* `ETag` header on single-entity responses and on element collections (the hierarchy's tag);
+* `ETag` header on single-entity responses and on element collections (a tag of the listing's own,
+  where TM1 sends the hierarchy's: see [entity tags](rest-api.md#entity-tags));
   `ETag` and a relative `Location` on `201 Created`.
 * `$orderby` sorts strings ordinally (case-sensitive). On contained collections (elements, edges,
   hierarchies, also inside `$expand`) it adds `@odata.count` even without `$count=true`;
@@ -375,6 +376,7 @@ in the cube without `SKIPCHECK`, where everything counts as fed)
 | `NULL` among texts in `Order`, `TopCount` and `Rank` | After the texts | Before them, as an empty text | A text cell never written is empty and stands with the empty texts |
 | `Aggregate(<set>, <expression>)` | The expression at an unnamed total of the set, which has no attributes: empty for an attribute of the members | The sum of the expression over the set, texts left out | |
 | A comparison as a value in a rule (`['x'] > 1`, `(['x'] > 1) * 5`) | Syntax error: the rules do not compile | 1 or 0 | Harmless superset |
+| Where an unquoted `!Dimension` ends in a rule | At `\|`, `@`, `(`, `)`, `,`, `;` or `:` only, whatever the cube's dimensions: `'x' @= !R & 1 = 1` does not compile, and `'x' @= !R:Alt & 1 = 1` reads a hierarchy `Alt & 1 = 1`, so nothing, without a word. A comment after `!R` is read into the name too, and does not compile | There where that is one of the cube's dimensions (`!R&D`), else at the first operator or comment: both conditions are read as written. A hierarchy ends at the first operator (`AND` and `OR` too), bracket or comment; one with any of these in its name is written `!'R:By-Size'` (both servers read that). `!R:'Alt'`, no text there, does not compile | What the reference server compiles means the same, a hierarchy's name with an operator, a bracket, a `#` or a line break after the colon apart: those need the quotes here |
 | `UNDEFVALS` | Rule zeros come back as `0` (not `null`); an empty leaf's `FormattedValue` is empty; `ISUND` of an empty cell is still 0 | Rule zeros as `0`; `FormattedValue` of an empty leaf stays `0.00` | |
 | Drill names joined by `&` | A cell whose drill text names two processes reported no drill on the reference server | Each name with a process is a drill | Unverified |
 | Sandbox sharing and copying | Not offered over REST | `saltydb.Share`, `saltydb.CopyTo` | Spec: several users on one sandbox; copying a sandbox to a user |

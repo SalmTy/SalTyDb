@@ -925,10 +925,8 @@ impl<'db> Run<'db, '_> {
                         }],
                     )
                 } else {
-                    Ok(Val::Str(match model.read_cell(cs, &coords) {
-                        Ok(CellValue::String(v)) => v,
-                        _ => String::new(),
-                    }))
+                    let right = || saltydb_core::security::right_text(&model, cs, &coords);
+                    Ok(Val::Str(self.tx.database().routed(right).unwrap_or_default()))
                 }
             }
             Builtin::ElementSecurityPut => {
@@ -1048,10 +1046,7 @@ impl<'db> Run<'db, '_> {
                     let g = gd.lookup_default(&group)?;
                     let c =
                         model.cube(&format!("{}{}", saltydb_core::security::ELEMENT_SECURITY_PREFIX, d.name())).ok()?;
-                    match model.read_cell(c, &[e, g]).ok()? {
-                        CellValue::String(v) if !v.trim().is_empty() => Some(v),
-                        _ => None,
-                    }
+                    self.tx.database().routed(|| saltydb_core::security::right_text(&model, c, &[e, g]))
                 })();
                 Ok(Val::Str(stored.unwrap_or_else(|| {
                     if saltydb_core::security::is_admin_group(&model, &group) {

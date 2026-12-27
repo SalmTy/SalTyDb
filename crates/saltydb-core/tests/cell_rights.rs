@@ -325,3 +325,67 @@ fn users_with_hidden_cells_share_the_totals_kept() {
     let (_, last, work) = ask(&admin);
     assert_eq!((last, work), (all, kept));
 }
+
+/// Rights that rest on a cell worked out from a circular one, where the
+/// number in between is kept: in an evaluation over many cells (a query),
+/// and between two reads of one snapshot. Each right is `NONE`, not that
+/// asked first alone.
+#[test]
+fn a_right_is_none_where_the_undefined_cell_it_rests_on_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = harbor(dir.path());
+    let rules = |cube: &str, text: &str| {
+        db.execute(vec![Op::SetRules { cube: cube.into(), rules: Some(text.into()) }]).unwrap();
+        let model = db.model();
+        assert!(!model.rules_broken(model.cube(cube).unwrap()), "{text}");
+    };
+    db.execute(vec![Op::AddElement {
+        dimension: "Gauge".into(),
+        hierarchy: String::new(),
+        name: "Label".into(),
+        element_type: ElementType::String,
+    }])
+    .unwrap();
+    rules(
+        "Harbor",
+        "['p0', 'Swell'] = N: ['Swell'] + 1; ['p1', 'Swell'] = N: IF(['p0', 'Swell'] > 0, 9, 5); \
+         ['Label'] = S: IF(['Swell'] > 5, 'high', 'low');",
+    );
+    let hidden = "S: IF(DB('Harbor', 'p1', 'Swell') > 5, 'NONE', 'READ');";
+    rules("}CellSecurity_Harbor", &format!("['p2'] = {hidden} ['p3'] = {hidden} ['p4'] = S: 'READ';"));
+    let model = db.model();
+    let harbor = model.cube("Harbor").unwrap();
+    let p1 = model.resolve(harbor, &["p1".into(), "Swell".into()]).unwrap();
+    let at: Vec<Vec<u32>> = [2, 3, 4].iter().map(|i| coords(&db, *i)).collect();
+    let levels = || -> Vec<Option<Level>> {
+        let user = Principal::new("u".into(), vec!["Wardens".into()], false);
+        let rights = user.cell_security(&model, harbor).unwrap();
+        at.iter().map(|c| rights.level(c)).collect()
+    };
+    let want = [Some(Level::None), Some(Level::None), Some(Level::Read)];
+    assert_eq!(levels(), want);
+    {
+        let _query = saltydb_core::rules::evaluation();
+        assert_eq!(levels(), want, "in one evaluation");
+    }
+    {
+        let _query = saltydb_core::rules::evaluation();
+        assert_eq!(model.read_cell(harbor, &p1).unwrap(), CellValue::Number(5.0));
+        assert_eq!(levels(), want, "read by the query before");
+    }
+    {
+        // (The numbers that texts read are read before them, in a block.)
+        let _query = saltydb_core::rules::evaluation();
+        let labels: Vec<Vec<u32>> = (1..60)
+            .map(|i| model.resolve(harbor, &[format!("p{i}").as_str().into(), "Label".into()]).unwrap())
+            .collect();
+        let labels: Vec<&[u32]> = labels.iter().map(Vec::as_slice).collect();
+        assert_eq!(model.read_many(harbor, &labels).unwrap()[0], CellValue::String("low".into()));
+        assert_eq!(levels(), want, "read by the query before in a block");
+    }
+    let cubes: Vec<_> = model.cubes().cloned().collect();
+    let _snapshot = saltydb_core::cube::Snapshot::take(&cubes);
+    for n in 0..3 {
+        assert_eq!(levels(), want, "at a snapshot, asked {n} times before");
+    }
+}

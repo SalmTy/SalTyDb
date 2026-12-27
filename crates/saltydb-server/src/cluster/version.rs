@@ -22,7 +22,9 @@ use super::*;
 ///   of a consensus entry as one of a write, a batch or a piece, and the
 ///   cells of a prepared transaction as one frame at their ids (a name a
 ///   position a cell before).
-/// * 4: a cell at totals made for a query (`ReadTotal`).
+/// * 4: cells read for a right, each told whether it rests on a cell that
+///   has no value (`ReadCellsTelling`, answered `CellsToldAt`), and a cell
+///   at totals made for a query (`ReadTotal`).
 pub(super) const WIRE_VERSION: u32 = 4;
 
 /// What a connection between nodes begins with, before the version. (Read

@@ -48,7 +48,15 @@ user it was made for (see [Application tokens](#application-tokens)).
   in place.
 * A session is its user's as the user is now: the groups are read again when users or
   memberships change (an administrator taken out of `ADMIN` is none in a session opened
-  before), and the session of a user who is disabled or deleted is closed. A change of a user's
+  before), and the session of a user who is disabled or deleted is closed. A session opened by a
+  token is worth what the token is, also where its cookie alone is sent: it has the user's groups
+  as they are at the request and, of an OAuth token, the groups that very token names; it ends
+  with the token (an application token revoked or expired, an OAuth token past its `exp`). A
+  request that sends the cookie with a later credential of the same user goes on in the session
+  by that credential (one of before the user's password changed has ended all the same: the
+  request is answered with the cookie of a new session). A session opened [acting as another user](#acting-as-another-user) ends
+  too when who opened it may not act as that user any more, is disabled or deleted, or has
+  another password. A change of a user's
   password closes the user's other sessions; the session that changed it goes on. A request
   already admitted keeps the rights it was admitted with to its end: the requests of a `$batch`
   and a request answered later (`respond-async`) are one request, and what changed reaches the
@@ -177,7 +185,8 @@ application signs in with it instead of the user's password:
 * `Users('name')/...` does the same for another user: for security administrators (`ADMIN`,
   `SecurityAdmin`); to anyone else the user is not there (`404`).
 * A token acts as its user, with the user's groups as they are at each request. It stops working
-  when it expires, is revoked, or its user is disabled or deleted.
+  when it expires, is revoked, or its user is disabled or deleted, and so do the sessions it
+  opened.
 * Tokens are 256 random bits, start with `sdb_` (so they are told apart from OAuth tokens and are
   easy to spot where they should not be), and are stored as SHA-256 hashes on the user's record:
   in the log, checkpoints and replicas, never the token itself.
@@ -315,7 +324,8 @@ server: a client obtains the token from the provider and sends it.
 As on the reference server, `}Capabilities` (`}Features` x `}Permissions` x `}Groups`) grants
 or takes away features per group, with the cell at permission `EXECUTE`: `GRANT` or `DENY`. A
 group's `GRANT` gives the feature; otherwise a group's `DENY` takes it away; an empty cell grants
-it. `ADMIN` has every feature. The cube appears with the security objects.
+it. A cell that cannot be worked out (its rule fails, is circular or rests on a cell without a
+value, or the cube's rules do not compile) counts as `DENY`. `ADMIN` has every feature. The cube appears with the security objects.
 
 | Feature | Takes away |
 | --- | --- |
@@ -448,7 +458,19 @@ security does not reach `DataAdmin` on the reference server, an entry for it inc
 * `READ` cells are read-only, and `NONE` cells show no value; both report `Updateable`
   268435713, and writes to them fail (`400`, code 149);
 * consolidations still include restricted cells;
-* rules on the cell security cube work as on any cube;
+* rules on the cell security cube work as on any cube; `!}Groups` is the group the right is
+  asked for (`['Bonus'] = S: IF(!}Groups @= 'Payroll', 'READ', 'NONE');`), in every security cube;
+* a right that cannot be worked out is `NONE`: a cell whose rule fails, is circular or gives a
+  number, and every cell where the cube's rules do not compile. (Another group's right at the cell
+  counts as always, and administrators are not held back.) The event log names the cube and a cell,
+  once a minute a cube;
+* so is a right that rests on a cell without a value (a circular one, or an
+  [error cell](rules.md)) wherever that cell is: one the rule reads, one that the rules of the cells
+  it reads lead to, or one beneath a total or a `Consolidated...` function it reads, though the
+  total shows a number (a leaf's `IF(['Loop'] > 0, 9, 5)` is 5 where `Loop` goes round in a
+  circle). It is the same for everyone who asks and each time, in a sandbox by the sandbox's cells,
+  and at every node of a cluster. What lies beneath a child of weight 0 is no part of the total.
+  Overlays and capabilities follow the same: such a cell locks, or is a `DENY`;
 * a cell at which members of two hierarchies of one dimension meet (rows of one against columns of
   the other: [MDX](mdx.md)) is, where they share one leaf, that leaf's cell, and shows no value
   where the leaf is `NONE`. Where they share several it is a total: it includes the leaves among
@@ -462,6 +484,19 @@ security does not reach `DataAdmin` on the reference server, an entry for it inc
   (`[}ElementAttributes_Dim].(...)` over a row whose members share several leaves), the cell shows
   no value to a user from whom one of the elements it sums is hidden (it cannot include the hidden
   one, as other totals do: the attributes of a hidden element are not shown).
+
+What a right over a large total costs is worked out from the rules first: where no rule beneath the
+total can pass over a cell without a value, only the total is read. That is so for sums, for
+conditions over cells that always have a value (stored ones, and those worked out from them with
+`+`, `-`, `*`, `\` and the like), and for balances carried forward along the elements of one or two
+dimensions. Otherwise the leaves that can lead to such a cell are gone through, once until something
+they read is written, and after a write those the write leads to. A division leads to one only where
+there is something to divide (of `1 - ['Cost'] / ['Revenue']` the cells with a cost), or, where it
+divides a constant (`1 / (1 + ['Rate'])`), where something it reads is not empty: empty cells are not
+gone through and close nothing. Of a total with more than about
+four million such leaves it is not told, and the right is `NONE`: let the rule read a smaller total,
+or a cell that a process writes. (A number too large to hold, made by `+`, `-` or `*` alone, is
+found where it shows in the total, not where a rule passes over it.)
 
 What a `NONE` cell hides is its value where it is shown, not everything that follows from it, as
 on the reference server. A total the user may read includes the cells below it that they may
@@ -520,7 +555,8 @@ dimension or a rule: it is then a cell, which the user is shown as everybody is,
 ## Security overlays
 
 A security overlay locks cells against writes by users outside `ADMIN` (administrators still
-write them), as on the reference server. Processes maintain it:
+write them), as on the reference server. A cell whose lock cannot be worked out (as a right that
+cannot, under [cell security](#cell-security)) is locked. Processes maintain it:
 * `SecurityOverlayCreateGlobalDefault(cube, mask)` creates `}SecurityOverlayGlobal_<cube>` over the
   cube's dimensions the mask (`1:0:1`) picks, plus `}SecurityOverlay`;
 * `SecurityOverlayGlobalLockCell(1|0, cube, elements...)` and `SecurityOverlayGlobalLockNode` lock or

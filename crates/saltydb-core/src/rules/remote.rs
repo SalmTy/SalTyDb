@@ -14,6 +14,16 @@ pub trait CellRouter: Sync {
     }
     /// A cell at totals made for a query (see `read_total`).
     fn read_total(&self, model: &Model, cube: &Cube, coords: &[ElementId], totals: &Totals) -> Result<CellValue>;
+    /// As `read_many`, for a right: with each cell, whether it rests on a
+    /// cell that has no value (see [`read_telling`]).
+    fn read_telling(
+        &self,
+        model: &Model,
+        cube: &Cube,
+        coords: crate::places::Places,
+    ) -> Result<Vec<(CellValue, bool)>> {
+        read_telling(model, cube, &coords.refs())
+    }
     /// Whether this node holds the current data of a cube (its changes are
     /// visible to the consolidation cache).
     fn local(&self, cube: &Cube) -> bool;
@@ -86,11 +96,63 @@ pub(super) fn reads_blind() -> bool {
     ROUTER.with(|r| r.get()).is_none() && HOP.with(|h| h.get()) == Hop::Unchecked
 }
 
+/// Cells read from other nodes, and what is known of what they rest on
+/// (told where they were read for a right).
+type RemoteCells = FxHashMap<(usize, Vec<ElementId>), (CellValue, Rests)>;
+
+/// Cells asked of the node that has them: for a right, each with whether it
+/// rests on a cell without a value.
+fn ask(
+    r: &dyn CellRouter,
+    model: &Model,
+    cube: &Cube,
+    coords: crate::places::Places,
+    right: bool,
+) -> Result<Vec<(CellValue, Rests)>> {
+    if !right {
+        return Ok(r.read_many(model, cube, coords)?.into_iter().map(|v| (v, Rests::Unknown)).collect());
+    }
+    let told = |undefined| if undefined { Rests::OnUndefined } else { Rests::OnValues };
+    Ok(r.read_telling(model, cube, coords)?.into_iter().map(|(v, undefined)| (v, told(undefined))).collect())
+}
+
+/// Reads cells for a right another node works out: each cell's value, and
+/// whether it rests on a cell that has no value (a circular one, an error
+/// cell), itself or beneath a total, which the value may not show.
+pub fn read_telling(model: &Model, cube: &Cube, coords: &[&[ElementId]]) -> Result<Vec<(CellValue, bool)>> {
+    let _evaluation = evaluation();
+    // (Together first: totals are then worked out as a slice, and kept.)
+    if coords.len() >= PREFETCH_MIN_CELLS {
+        model.read_many(cube, coords)?;
+    }
+    let one = |k: &&[ElementId]| {
+        let before = UNDEFINED.with(Cell::get);
+        let v = for_a_right(|| model.read_cell(cube, k))?;
+        let none = matches!(v, CellValue::Number(n) if !n.is_finite());
+        Ok((v, none || UNDEFINED.with(Cell::get) != before))
+    };
+    let all = || coords.iter().map(one).collect::<Result<Vec<_>>>();
+    let compiled = model.compiled_rules(cube);
+    match compiled.as_deref().and_then(|c| c.as_ref().ok()) {
+        Some(c) if coords.len() >= PREFETCH_MIN_CELLS => routed(|r| match r {
+            Some(r) if reaches_remote(r, model, cube, c) => {
+                let ahead = || for_a_right(|| prefetch_remote(r, model, all));
+                if remembering() {
+                    ahead()
+                } else {
+                    with_remote_memo(ahead)
+                }
+            }
+            _ => all(),
+        }),
+        _ => all(),
+    }
+}
+
 thread_local! {
     /// Cells of cubes led by other nodes, read by rules during one query
     /// (`None` outside `with_remote_memo`).
-    pub(super) static REMOTE_MEMO: std::cell::RefCell<Option<FxHashMap<(usize, Vec<ElementId>), CellValue>>> =
-        const { std::cell::RefCell::new(None) };
+    pub(super) static REMOTE_MEMO: std::cell::RefCell<Option<RemoteCells>> = const { std::cell::RefCell::new(None) };
     /// While set, remote cells not in the memo are not fetched but noted
     /// here (by cube name), and read as empty (see `prefetch_remote`).
     pub(super) static COLLECTING: std::cell::RefCell<Option<FxHashMap<String, Vec<Vec<ElementId>>>>> =
@@ -129,19 +191,20 @@ pub(super) fn prefetch_remote<R>(r: &dyn CellRouter, model: &Model, f: impl Fn()
     // the node that leads it, and none waits for another's. (In turn, a
     // block whose rules read three cubes of other nodes waited for three
     // round trips one after the other.)
-    let answers: Vec<Option<Vec<CellValue>>> = if asks.len() > 1 {
+    let right = FOR_A_RIGHT.with(Cell::get);
+    let answers: Vec<Option<Vec<(CellValue, Rests)>>> = if asks.len() > 1 {
         std::thread::scope(|s| {
             let sent: Vec<_> = asks
                 .iter()
                 .map(|(cube, coords)| {
                     let carried = crate::context::Carried::capture();
-                    s.spawn(move || carried.run(|| r.read_many(model, cube, coords.clone()).ok()))
+                    s.spawn(move || carried.run(|| ask(r, model, cube, coords.clone(), right).ok()))
                 })
                 .collect();
             sent.into_iter().map(|h| h.join().ok().flatten()).collect()
         })
     } else {
-        asks.iter().map(|(cube, coords)| r.read_many(model, cube, coords.clone()).ok()).collect()
+        asks.iter().map(|(cube, coords)| ask(r, model, cube, coords.clone(), right).ok()).collect()
     };
     REMOTE_MEMO.with(|m| {
         if let Some(m) = m.borrow_mut().as_mut() {
@@ -206,13 +269,21 @@ pub fn with_remote_memo<R>(f: impl FnOnce() -> R) -> R {
     crate::scoped_ref(&REMOTE_MEMO, Some(FxHashMap::default()), f)
 }
 
+/// Whether the cells rules read from other nodes are remembered now.
+pub(super) fn remembering() -> bool {
+    REMOTE_MEMO.with(|m| m.borrow().is_some())
+}
+
 /// Reads a cell through the router, remembering cells of other nodes.
 pub(super) fn routed_read(r: &dyn CellRouter, model: &Model, cube: &Cube, coords: &[ElementId]) -> Result<CellValue> {
     if r.local(cube) {
         return r.read(model, cube, coords);
     }
     let key = (cube.instance() as usize, coords.to_vec());
-    if let Some(v) = REMOTE_MEMO.with(|m| m.borrow().as_ref().and_then(|m| m.get(&key).cloned())) {
+    // (Known of a query, and asked for a right now: asked again, what it
+    // rests on was not told.)
+    let known = REMOTE_MEMO.with(|m| m.borrow().as_ref().and_then(|m| m.get(&key).cloned()));
+    if let Some((v, _)) = known.filter(|k| may_take(k.1)) {
         return Ok(v);
     }
     let noted = COLLECTING.with(|c| {
@@ -221,12 +292,20 @@ pub(super) fn routed_read(r: &dyn CellRouter, model: &Model, cube: &Cube, coords
     if noted {
         return Ok(CellValue::Number(0.0));
     }
-    let v = r.read(model, cube, coords)?;
+    let read = if FOR_A_RIGHT.with(Cell::get) {
+        let one = ask(r, model, cube, crate::places::Places::one(coords), true)?.pop();
+        one.ok_or_else(|| Error::Remote("remote read returned no value".into()))?
+    } else {
+        (r.read(model, cube, coords)?, Rests::Unknown)
+    };
     REMOTE_MEMO.with(|m| {
         if let Some(m) = m.borrow_mut().as_mut() {
-            m.insert(key, v.clone());
+            m.insert(key, read.clone());
         }
     });
+    let (v, rests) = read;
+    // (Told, or not known, to what is worked out from it: as where kept.)
+    may_take(rests);
     Ok(v)
 }
 

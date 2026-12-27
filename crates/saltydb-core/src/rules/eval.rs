@@ -183,10 +183,11 @@ pub fn read(
             let key = MemoKey::of(coords);
             s.cells.iter().find_map(|g| g.get(&address).and_then(|c| c.get(&key).copied()))
         });
-        if let Some((v, ruled)) = hit {
+        if let Some((v, ruled, _)) = hit.filter(|h| may_take(h.2)) {
             return Ok((CellValue::Number(v), ruled));
         }
     }
+    let from = rests_from();
     let before = READS.with(|r| {
         r.set(r.get() + 1);
         r.get()
@@ -203,7 +204,7 @@ pub fn read(
         // once they are here. A query keeps its cells from one read to the
         // next, and kept a ratio of two totals as the 0 over 0 of that pass.)
         if READS.with(Cell::get) > before && DEPTH.with(Cell::get) > 0 && !collecting() {
-            scratch_mut(|s| s.keep_cell(address, coords, *v, *ruled));
+            scratch_mut(|s| s.keep_cell(address, coords, *v, *ruled, rests_since(from)));
         }
     }
     Ok(out)
@@ -216,7 +217,7 @@ pub(super) fn remember(cube: &Cube, coords: &[ElementId], v: f64) {
     if DEPTH.with(Cell::get) == 0 || collecting() {
         return;
     }
-    scratch_mut(|s| s.keep_cell(cube.instance() as usize, coords, v, true));
+    scratch_mut(|s| s.keep_cell(cube.instance() as usize, coords, v, true, Rests::Unknown));
 }
 
 pub(super) fn read_inner(
@@ -502,7 +503,14 @@ pub(super) fn read_total_inner(model: &Model, cube: &Cube, coords: &[ElementId],
     }
     // (Members summed together may count a leaf twice: looked at here.)
     let unit = weights.iter().all(|w| w.values().all(|x| *x == 1.0));
-    Ok(CellValue::Number(weighted_leaves(model, cube, compiled, &dims, &weights, unit, coords)?.value()))
+    let sum = figure(
+        |_| {
+            let under: Region = weights.iter().map(|w| Some(Arc::new(w.keys().copied().collect()))).collect();
+            rests_beneath(model, cube, compiled, &dims, Under::Leaves(&under), false)
+        },
+        || weighted_leaves(model, cube, compiled, &dims, &weights, unit, coords),
+    )?;
+    Ok(CellValue::Number(sum.value()))
 }
 
 /// A cell of the statement's own cube read from it: at the statement's
@@ -659,7 +667,7 @@ thread_local! {
     /// Cells read through `DB` at a snapshot version, per (cube, version):
     /// a snapshot's data never changes, and rules read the same cells of
     /// lookup cubes over and over.
-    pub(super) static SNAPSHOT_READS: std::cell::RefCell<FxHashMap<(usize, u64), FxHashMap<MemoKey, CellValue>>> =
+    pub(super) static SNAPSHOT_READS: std::cell::RefCell<FxHashMap<(usize, u64), FxHashMap<MemoKey, (CellValue, Rests)>>> =
         std::cell::RefCell::new(FxHashMap::default());
 }
 
@@ -711,9 +719,11 @@ pub(super) fn snapshot_read(model: &Model, cube: &Cube, coords: &[ElementId]) ->
     // a dropped one was, with the same versions, is another cube.)
     let key = (instance as usize, version);
     let cell = MemoKey::of(coords);
-    if let Some(v) = SNAPSHOT_READS.with(|m| m.borrow().get(&key).and_then(|c| c.get(&cell).cloned())) {
+    let kept = SNAPSHOT_READS.with(|m| m.borrow().get(&key).and_then(|c| c.get(&cell).cloned()));
+    if let Some((v, _)) = kept.filter(|k| may_take(k.1)) {
         return Ok(v);
     }
+    let from = rests_from();
     let v = model.read_cell(cube, coords)?;
     if matches!(&v, CellValue::String(s) if s.len() > SNAPSHOT_READS_TEXT) {
         return Ok(v);
@@ -723,14 +733,19 @@ pub(super) fn snapshot_read(model: &Model, cube: &Cube, coords: &[ElementId]) ->
         if m.values().map(FxHashMap::len).sum::<usize>() >= SNAPSHOT_READS_LIMIT || m.len() >= 64 {
             m.clear();
         }
-        m.entry(key).or_default().insert(cell, v.clone());
+        m.entry(key).or_default().insert(cell, (v.clone(), rests_since(from)));
     });
     Ok(v)
 }
 
 pub(super) fn cell_rv(v: CellValue) -> RV {
     match v {
-        CellValue::Number(n) => RV::Num(n),
+        CellValue::Number(n) => {
+            if !n.is_finite() {
+                note_undefined();
+            }
+            RV::Num(n)
+        }
         CellValue::String(s) => RV::Str(s),
     }
 }
@@ -775,15 +790,17 @@ pub(super) fn eval_node(ctx: &Ctx<'_>, e: &CExpr) -> Result<RV> {
         CExpr::PerElement(id, pos, inner) => {
             let key = (*id, ctx.coords[*pos]);
             if SCRATCH_USED.with(Cell::get) {
-                if let Some(v) = SCRATCH.with(|s| s.borrow().elements.get(&key).cloned()) {
+                let kept = SCRATCH.with(|s| s.borrow().elements.get(&key).cloned());
+                if let Some((v, _)) = kept.filter(|k| may_take(k.1)) {
                     return Ok(v);
                 }
             }
+            let from = rests_from();
             let v = eval(ctx, inner)?;
             if DEPTH.with(Cell::get) > 0 && !collecting() {
                 scratch_mut(|s| {
                     if s.elements.len() < ELEMENT_VALUES {
-                        s.elements.insert(key, v.clone());
+                        s.elements.insert(key, (v.clone(), rests_since(from)));
                     }
                 });
             }
@@ -931,15 +948,17 @@ pub(super) fn eval_node(ctx: &Ctx<'_>, e: &CExpr) -> Result<RV> {
                 };
                 let known = per_element
                     .filter(|_| SCRATCH_USED.with(Cell::get))
-                    .and_then(|key| SCRATCH.with(|s| s.borrow().targets.get(&key).copied()));
+                    .and_then(|key| SCRATCH.with(|s| s.borrow().targets.get(&key).copied()))
+                    .filter(|k| may_take(k.1));
                 let found = match known {
-                    Some(found) => found,
+                    Some((found, _)) => found,
                     None => {
+                        let from = rests_from();
                         let found = lookup(d, &sub!(ctx, a).as_text());
                         if let Some(key) = per_element.filter(|_| !collecting()) {
                             scratch_mut(|s| {
                                 if s.targets.len() < ELEMENT_VALUES {
-                                    s.targets.insert(key, found);
+                                    s.targets.insert(key, (found, rests_since(from)));
                                 }
                             });
                         }
@@ -1190,6 +1209,33 @@ pub(super) fn consolidated(ctx: &Ctx<'_>, kind: ConsKind, args: &[CExpr]) -> Res
     for a in args {
         vals.push(sub!(ctx, a));
     }
+    // (Without a value where it is NaN: a cell under it has none, or what
+    // it names is not there.)
+    let v = figure(
+        |(_, read): &(f64, Option<(&Cube, Region)>)| {
+            let Some((target, region)) = read else { return Ok(false) };
+            let compiled = ctx.model.compiled_rules(target);
+            let Some(rules) = compiled.as_deref().and_then(|c| c.as_ref().ok()) else { return Ok(false) };
+            let dims = ctx.model.cube_dimensions(target)?;
+            rests_beneath(ctx.model, target, rules, &dims, Under::Leaves(region), true)
+        },
+        || {
+            let mut read = None;
+            Ok((consolidated_figure(ctx, kind, args, &vals, &mut read)?, read))
+        },
+    )?;
+    Ok(cell_rv(CellValue::Number(v.0)))
+}
+
+/// The figure of `consolidated`, its arguments worked out. `read` is given
+/// the cube and leaves it reads (none where it reads no cell).
+fn consolidated_figure<'m>(
+    ctx: &Ctx<'m>,
+    kind: ConsKind,
+    args: &[CExpr],
+    vals: &[RV],
+    read: &mut Option<(&'m Cube, Region)>,
+) -> Result<f64> {
     let head = if kind == ConsKind::CountUnique { 3 } else { 2 };
     if vals.len() < head {
         return Err(Error::invalid("a Consolidated function needs a flag and a cube name"));
@@ -1202,7 +1248,7 @@ pub(super) fn consolidated(ctx: &Ctx<'_>, kind: ConsKind, args: &[CExpr]) -> Res
     let name = if own { ctx.cube.name().to_string() } else { name };
     // A cube or element that is not there makes an error cell (unlike DB,
     // which reads it as empty), as on the reference server.
-    let Ok(target) = ctx.model.cube(&name) else { return Ok(RV::Num(f64::NAN)) };
+    let Ok(target) = ctx.model.cube(&name) else { return Ok(f64::NAN) };
     let dims = ctx.model.cube_dimensions(target)?;
     let elements = &vals[head..];
     if elements.len() != dims.len() {
@@ -1255,7 +1301,7 @@ pub(super) fn consolidated(ctx: &Ctx<'_>, kind: ConsKind, args: &[CExpr]) -> Res
             _ if own => lookup_leaf(d, &v.as_text()),
             _ => lookup(d, &v.as_text()),
         };
-        let Some(e) = found else { return Ok(RV::Num(f64::NAN)) };
+        let Some(e) = found else { return Ok(f64::NAN) };
         named.push(e);
         // (A leaf under the element with weight 0 is not counted, as
         // on the reference server: the average of a total weighting
@@ -1270,17 +1316,18 @@ pub(super) fn consolidated(ctx: &Ctx<'_>, kind: ConsKind, args: &[CExpr]) -> Res
     // (Nothing to consolidate where every element is a leaf: empty, as on
     // the reference server.)
     if !at_met && named.iter().zip(dims.iter()).all(|(e, d)| d.element_type(*e) != ElementType::Consolidated) {
-        return Ok(RV::Num(0.0));
+        return Ok(0.0);
     }
     // The elements counted whatever their cells hold: no cell is read for
     // them. (Each was, and its candidates listed: the meters under each
     // of 1,507 totals took 2 s to count.)
     if kind == ConsKind::CountUnique && !skip_empty {
-        return Ok(RV::Num(leaves_counted as f64));
+        return Ok(leaves_counted as f64);
     }
     let total = weights.iter().fold(1.0f64, |a, w| a * w.len() as f64);
     let region: Region =
         weights.iter().map(|w| Some(Arc::new(w.keys().copied().collect::<FxHashSet<ElementId>>()))).collect();
+    *read = Some((target, region.clone()));
     let compiled = ctx.model.compiled_rules(target);
     let rules = compiled.as_deref().and_then(|c| c.as_ref().ok());
     // Kept while the target's cells, what its rules read and the
@@ -1302,7 +1349,7 @@ pub(super) fn consolidated(ctx: &Ctx<'_>, kind: ConsKind, args: &[CExpr]) -> Res
     });
     if let Some(k) = &kept_key {
         if let Some(Some(v)) = CONSOLIDATED_KEPT.read(&k.elements, |m| m.get(k).copied()) {
-            return Ok(RV::Num(v));
+            return Ok(v);
         }
     }
     let parts = region_parts(&region);
@@ -1419,7 +1466,7 @@ pub(super) fn consolidated(ctx: &Ctx<'_>, kind: ConsKind, args: &[CExpr]) -> Res
             kept.insert(k, value);
         });
     }
-    Ok(RV::Num(value))
+    Ok(value)
 }
 
 /// Cells a `Consolidated...` function reads at a time.
@@ -1551,7 +1598,7 @@ pub(super) fn call(ctx: &Ctx<'_>, f: Func, args: &[CExpr]) -> Result<RV> {
             Some((d, e)) => {
                 let attr = text(2)?;
                 match ctx.model.attribute(&d, &attr, e)?.map(std::borrow::Cow::into_owned) {
-                    Some(AttrValue::Number(n)) => RV::Num(n),
+                    Some(AttrValue::Number(n)) => cell_rv(CellValue::Number(n)),
                     Some(AttrValue::Text(t)) => RV::Str(t),
                     None if d.attribute(&attr).is_some_and(|a| a.kind != AttributeKind::Numeric) => {
                         RV::Str(String::new())
@@ -1565,7 +1612,7 @@ pub(super) fn call(ctx: &Ctx<'_>, f: Func, args: &[CExpr]) -> Result<RV> {
             Some((d, e)) => {
                 let attr = text(2)?;
                 match (ctx.model.attribute(&d, &attr, e)?.as_deref(), number) {
-                    (Some(AttrValue::Number(n)), true) => RV::Num(*n),
+                    (Some(AttrValue::Number(n)), true) => cell_rv(CellValue::Number(*n)),
                     (Some(AttrValue::Text(t)), true) => RV::Num(t.trim().parse().unwrap_or(0.0)),
                     // (A number is no text, as on the reference server.)
                     (Some(AttrValue::Number(_)), false) => RV::Str(String::new()),
@@ -1667,6 +1714,17 @@ pub(super) fn call(ctx: &Ctx<'_>, f: Func, args: &[CExpr]) -> Result<RV> {
                     None => op.nothing(),
                 },
             })
+        }
+        // (By the element, not its name: a consolidation of another
+        // hierarchy can have the same one.)
+        FuncKind::ElementIn => {
+            let (Some(CExpr::Str(of)), Some(CExpr::DimElem(p))) = (args.first(), args.get(1)) else { unreachable!() };
+            let d = &ctx.dims[*p];
+            let there = of
+                .split_once(':')
+                .and_then(|(_, h)| d.hierarchy(h))
+                .is_some_and(|h| h.index_of(ctx.coords[*p]).is_some());
+            RV::Str(if there && !ctx.total(*p) { d.element_name(ctx.coords[*p]).to_string() } else { String::new() })
         }
         FuncKind::IsLeaf if (0..ctx.coords.len()).any(|p| ctx.total(p)) => RV::Num(0.0),
         FuncKind::IsLeaf => {
