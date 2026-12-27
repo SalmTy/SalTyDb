@@ -801,6 +801,9 @@ fn cell_security_that_reads_another_node_asks_it_once_for_a_grid() {
         "Cubes",
         json!({ "Name": "Closed", "Dimensions@odata.bind": ["Dimensions('Day')", "Dimensions('M')"] }),
     );
+    // (The node asked leads Log, and works the query out itself.)
+    cl.settle();
+    set_apart(&cl, "Closed", "Log");
     let sec = "}CellSecurity_Log";
     a.ok(
         E,
@@ -831,6 +834,14 @@ fn cell_security_that_reads_another_node_asks_it_once_for_a_grid() {
     assert_eq!(shown, 6);
     let made = trips() - before;
     assert!((1..=6).contains(&made), "{made} round trips for a grid of 301 cells");
+    // Formulas over those cells ask for the rights on them together too.
+    let before = trips();
+    let mdx = "WITH MEMBER [M].[M].[twice] AS [M].[M].[v] * 2 \
+               SELECT {[M].[M].[v], [M].[M].[twice]} ON 0, {[Day].[Day].Members} ON 1 FROM [Log]";
+    let shown = n.values(E, "", mdx).iter().filter(|v| !v.is_null()).count();
+    assert_eq!(shown, 12);
+    let made = trips() - before;
+    assert!((1..=12).contains(&made), "{made} round trips for a grid of 602 cells");
 }
 
 /// Rights that read a cube the other node leads where a cell without a

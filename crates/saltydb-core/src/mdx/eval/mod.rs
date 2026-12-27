@@ -74,6 +74,9 @@ pub trait MemberFilter: Send + Sync {
     fn cell_hidden(&self, _cube: &Cube, _coords: &[ElementId]) -> bool {
         false
     }
+    /// Many cells `cell_hidden` is about to be asked about, a cell at a
+    /// time: what the answers take of other nodes is asked for together.
+    fn ask_ahead(&self, _cube: &Cube, _cells: &mut dyn Iterator<Item = &[ElementId]>) {}
 }
 
 /// The server's other databases, for `[database].[cube].(tuple)`.

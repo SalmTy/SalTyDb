@@ -814,11 +814,13 @@ impl<'a> Evaluator<'a> {
             for (calc, leaves) in calc_of.iter().zip(&row_of_leaf) {
                 leaves.iter().filter(|_| calc.is_some()).for_each(|r| of_program[*r] = true);
             }
+            let asked = |at: usize| of_program[at / read_strides[calc_axis] % rows.len()];
+            let of_programs = flat.chunks_exact(n).enumerate().filter(|(at, _)| asked(*at));
+            self.filter.ask_ahead(cube, &mut of_programs.map(|(_, ids)| ids));
             hidden.reserve_exact(read_total);
             for (at, ids) in flat.chunks_exact(n).enumerate() {
                 crate::cancel::check_every(at, 65536)?;
-                let row = at / read_strides[calc_axis] % rows.len();
-                hidden.push(of_program[row] && self.filter.cell_hidden(cube, ids));
+                hidden.push(asked(at) && self.filter.cell_hidden(cube, ids));
             }
         }
         // Every cell of the grid: an element cell is one of the cells read,

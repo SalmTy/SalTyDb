@@ -1706,6 +1706,16 @@ impl crate::mdx::MemberFilter for ElementFilter<'_> {
         self.principal.masks_values(self.model, cube.name())
             || self.cell_security(cube, |s| s.is_some_and(|s| !s.allows(coords, Level::Read)))
     }
+
+    fn ask_ahead(&self, cube: &Cube, cells: &mut dyn Iterator<Item = &[ElementId]>) {
+        if !self.principal.masks_values(self.model, cube.name()) {
+            self.cell_security(cube, |s| {
+                if let Some(s) = s {
+                    s.read_ahead(cells);
+                }
+            });
+        }
+    }
 }
 
 /// The passwords tried first by anyone guessing one: the heads of the

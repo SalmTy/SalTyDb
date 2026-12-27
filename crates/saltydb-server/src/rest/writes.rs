@@ -1319,6 +1319,9 @@ impl saltydb_core::mdx::MemberFilter for ListingFilter<'_, '_> {
     fn cell_hidden(&self, cube: &saltydb_core::Cube, coords: &[saltydb_core::ElementId]) -> bool {
         self.own.cell_hidden(cube, coords) || (self.public && self.hidden_element(cube, coords))
     }
+    fn ask_ahead(&self, cube: &saltydb_core::Cube, cells: &mut dyn Iterator<Item = &[saltydb_core::ElementId]>) {
+        self.own.ask_ahead(cube, cells)
+    }
 }
 
 /// `DELETE` of the elements a subset lists: `Subsets('s')/Elements('e')`
