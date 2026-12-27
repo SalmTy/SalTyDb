@@ -863,6 +863,13 @@ pub(super) fn answer(cluster: &Cluster, msg: Msg, to: NodeId) -> Result<Msg> {
             // (A shard's write: the catalog's own changes are proposed
             // where they are applied.)
             if group.is_some() {
+                // (Asked first: one that does not lead says so at once. It
+                // waited for its catalog, which may be behind just as it hears
+                // of a new leader, and the node asking, which had heard of that
+                // one meanwhile, took the write for one that may be made.)
+                if let Err(leader) = cluster.leading(db.name(), group) {
+                    return Ok(Msg::NotLeader { leader });
+                }
                 db.await_catalog(catalog)?;
             }
             saltydb_core::audit::acting_as(user, || {

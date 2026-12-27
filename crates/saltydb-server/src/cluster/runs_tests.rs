@@ -3,6 +3,7 @@
 
 use super::founding_tests::*;
 use super::number_tests::stopped;
+use super::tests::{node_b_answering, one_node_with_a_cube};
 use super::*;
 use saltydb_core::view::{NativeView, SubsetRef, View, ViewAxis, ViewKind, ViewTitle};
 use saltydb_ti::{Chore, ChoreTask, Env, Outcome, Process, Status};
@@ -320,4 +321,73 @@ fn a_run_reads_a_cube_of_another_node_with_its_own_changes() {
     assert!(db.model().dimension("D").unwrap().lookup("D", "n").is_err());
     drop(db);
     running.into_iter().for_each(stopped);
+}
+
+/// A write sent to a member that does not lead the shard is answered as
+/// what it is, also where that member's catalog is behind the sender's (as
+/// just after an election), and one whose answer takes a moment is waited for
+/// though the sender knows of another leader: the write then goes to that one.
+/// (The member waited for its catalog before it looked whether it led, and
+/// the sender gave the answer up after 0.2 s: "sent and not confirmed", of a
+/// write nobody had taken.)
+#[test]
+fn a_write_refused_by_a_member_that_does_not_lead_is_not_one_that_may_be_made() {
+    let nodes = Nodes::new(&["a", "b", "c"], 3);
+    let running: Vec<Node> = ["a", "b", "c"].iter().map(|me| nodes.start(me, &["a", "b", "c"])).collect();
+    let all: Vec<&Node> = running.iter().collect();
+    wait_led(&all);
+    model(all[0], "P", 1);
+    let shard = all[0].get("P").unwrap().model().cube("K0").unwrap().shard();
+    let leads = |n: &Node, g: Group| cluster(n).raft("P", g).is_some_and(|r| cluster(n).is_leader(&r));
+    let member = all.iter().find(|n| !leads(n, Some(shard)) && !leads(n, None)).expect("one that leads neither");
+    let sender = all.iter().find(|n| !Arc::ptr_eq(n, member)).unwrap();
+    cluster(member).hold_catalog(true);
+    let db = sender.get("P").unwrap().clone();
+    let behind = member.get("P").unwrap().last_lsn();
+    again(|| {
+        db.execute(vec![Op::CreateDimension { name: "Later".into() }]).map(|_| ()).or_else(|e| match e {
+            Error::AlreadyExists { .. } => Ok(()),
+            e => Err(e),
+        })
+    });
+    assert!(db.last_lsn() > behind && member.get("P").unwrap().last_lsn() == behind);
+    let model = db.model();
+    let at = model.resolve(model.cube("K0").unwrap(), &["x".into(), "x".into()]).unwrap();
+    let ops = vec![Op::IncrementCells {
+        cube: "K0".into(),
+        cells: vec![saltydb_core::CellWrite { coords: at, value: CellValue::Number(1.0) }],
+    }];
+    let write = Msg::Execute {
+        db: "P".into(),
+        group: Some(shard),
+        ops,
+        holder: 0,
+        owns: Vec::new(),
+        catalog: db.last_lsn(),
+        user: None,
+    };
+    let to = cluster(member).me();
+    let answer = cluster(sender).call(to, &write, false, Wait::Leading("P", Some(shard), to));
+    cluster(member).hold_catalog(false);
+    let told = answer.as_ref().map_or_else(|e| e.to_string(), Msg::kind);
+    assert!(matches!(answer, Ok(Msg::NotLeader { .. })), "{told}");
+    drop((db, model));
+    running.into_iter().for_each(stopped);
+
+    // One that takes its time (this node leads the group it is asked for).
+    let dir = tempfile::tempdir().unwrap();
+    let slow = Duration::from_millis(700);
+    let (_registry, leader, _db) = one_node_with_a_cube(dir.path());
+    let a = node_b_answering(move |_| {
+        std::thread::sleep(slow);
+        Msg::NotLeader { leader: Some(1) }
+    });
+    a.groups.write().insert(("P".into(), Some(0)), leader.group("P", Some(0)).unwrap());
+    let answer = a.call(2, &write, false, Wait::Leading("P", Some(0), 2));
+    let told = answer.as_ref().map_or_else(|e| e.to_string(), Msg::kind);
+    assert!(matches!(answer, Ok(Msg::NotLeader { leader: Some(1) })), "{told}");
+    // (A question, which can be asked again elsewhere, is not held up for it.)
+    let began = Instant::now();
+    assert!(a.call(2, &Msg::Clock, true, Wait::Leading("P", Some(0), 2)).is_err());
+    assert!(began.elapsed() < 2 * slow, "{:?}", began.elapsed());
 }

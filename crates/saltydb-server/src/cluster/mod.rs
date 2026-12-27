@@ -482,6 +482,8 @@ enum Proposed {
     /// entry is committed is not known.
     Discarded,
     Failed(String),
+    /// Not proposed: no log takes it.
+    TooLarge(String),
 }
 
 /// A write waiting to be proposed: the group, the write and where its
@@ -502,7 +504,7 @@ async fn propose(raft: Raft, cmd: Cmd) -> Proposed {
         Err(Whole::Entry(cmd)) => return propose_entry(&raft, cmd, WRITE_TIMEOUT).await,
         // (Not proposed: the log takes no entry of that size.)
         Err(Whole::TooLarge(bytes)) => {
-            return Proposed::Failed(format!(
+            return Proposed::TooLarge(format!(
                 "the change is {bytes} bytes written out, more than the {ENTRY_BYTES} one entry of the consensus log holds: make it as several changes"
             ))
         }
@@ -589,6 +591,7 @@ async fn proposer(mut waiting: tokio::sync::mpsc::UnboundedReceiver<Waiting>) {
                     Proposed::TimedOut => Proposed::TimedOut,
                     Proposed::Discarded => Proposed::Discarded,
                     Proposed::Failed(why) => Proposed::Failed(why.clone()),
+                    Proposed::TooLarge(why) => Proposed::TooLarge(why.clone()),
                     Proposed::Reply(_) => unreachable!("replies are matched above"),
                 }))
             }),
@@ -1184,6 +1187,8 @@ impl Cluster {
             let started = Instant::now();
             // Whether the wait was given up here (the node may be well).
             let mut gave_up = false;
+            // When another node was first seen to lead the group.
+            let mut led_elsewhere = None;
             // (No more cells are read in answer than were asked for.)
             let reply = saltydb_core::columns::at_most(msg.most_cells(), || {
                 read_reply(&mut s, || {
@@ -1201,8 +1206,14 @@ impl Cluster {
                             // a request sent on to the new leader was cut off
                             // and a write answered as not confirmed.)
                             let leader = self.raft(db, group).and_then(|r| self.raft_leader(&r));
-                            leader
-                                .filter(|l| *l != target)
+                            // (The node that led answers, unless it is frozen
+                            // or cut off, and is waited for a moment where the
+                            // request is not to be sent again: refused there,
+                            // it was taken for a write that may be made.)
+                            let since = leader.filter(|l| *l != target).map(|_| *led_elsewhere.get_or_insert(waited));
+                            let moment = if idempotent { Duration::ZERO } else { CATALOG_ASK };
+                            since
+                                .filter(|since| waited >= *since + moment)
                                 .map(|_| io_err(format!("node {node} no longer leads {}", group_name(db, group))))
                         }
                         _ => None,
@@ -1572,11 +1583,14 @@ impl Cluster {
         // confirmed in time, until it is resolved: see
         // `count_until_resolved`.)
         let late = raft.clone();
+        // (An error until here is one of a write that was not proposed: also
+        // where it says that another node, asked for a cell a rule reads, did
+        // not answer.)
         let (ops, shard, accepted) = match group {
-            None => (db.prepare_catalog(ops)?, None, None),
+            None => (db.prepare_catalog(ops).map_err(unsent)?, None, None),
             Some(shard) => {
                 self.settle_shard(db.name(), shard, CATALOG_ASK)?;
-                let (w, accepted) = db.prepare_shard(shard, &ops, holder)?;
+                let (w, accepted) = db.prepare_shard(shard, &ops, holder).map_err(unsent)?;
                 (ops, Some(w), Some(accepted))
             }
         };
@@ -1647,6 +1661,7 @@ impl Cluster {
                 })
             }
             Proposed::Failed(why) => Err(io_err(format!("consensus write failed: {why}"))),
+            Proposed::TooLarge(why) => Err(Error::invalid(why)),
         }
     }
 
