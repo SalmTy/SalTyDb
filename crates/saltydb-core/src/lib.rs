@@ -45,6 +45,10 @@ pub(crate) mod striped;
 pub use saltydb_store::store;
 #[cfg(test)]
 pub(crate) mod test_alloc;
+#[cfg(test)]
+mod test_lateness;
+#[cfg(test)]
+pub(crate) mod test_panics;
 /// (Tests: the bytes a piece of work holds at once, see `test_alloc`.)
 #[cfg(test)]
 #[global_allocator]

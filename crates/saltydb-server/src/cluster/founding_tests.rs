@@ -15,6 +15,7 @@ pub(super) struct Nodes {
     pub(super) dir: tempfile::TempDir,
     pub(super) ports: HashMap<&'static str, u16>,
     pub(super) replicas: u32,
+    pub(super) election_timeout_ms: u64,
     _turn: Turn,
 }
 
@@ -45,7 +46,7 @@ impl Nodes {
     pub(super) fn new(names: &[&'static str], replicas: u32) -> Nodes {
         let _turn = Turn::wait();
         let ports = names.iter().map(|n| (*n, free_port())).collect();
-        Nodes { dir: tempfile::tempdir().unwrap(), ports, replicas, _turn }
+        Nodes { dir: tempfile::tempdir().unwrap(), ports, replicas, election_timeout_ms: 250, _turn }
     }
 
     pub(super) fn folder(&self, me: &str, db: &str) -> PathBuf {
@@ -62,8 +63,9 @@ impl Nodes {
         };
         let databases: Vec<String> = databases.iter().map(of).collect();
         Config::from_json(&format!(
-            r#"{{"Cluster":{{"NodeId":"{me}","CatalogNode":"{catalog}","Secret":"{WIRE_SECRET}","Replicas":{},"Nodes":[{}]}},"Databases":[{}]}}"#,
+            r#"{{"Cluster":{{"NodeId":"{me}","CatalogNode":"{catalog}","Secret":"{WIRE_SECRET}","Replicas":{},"ElectionTimeoutMs":{},"Nodes":[{}]}},"Databases":[{}]}}"#,
             self.replicas,
+            self.election_timeout_ms,
             list.join(","),
             databases.join(",")
         ))

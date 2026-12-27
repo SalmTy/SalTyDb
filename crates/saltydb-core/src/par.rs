@@ -317,17 +317,18 @@ mod tests {
     }
 
     /// One work after another runs on the threads the first one made.
-    /// (Not under Miri: it tells by the time parts take which threads wait.)
+    /// (The four parts of a work wait for each other, so each has a thread
+    /// of its own however late one begins.)
     #[test]
-    #[cfg_attr(miri, ignore)]
     fn threads_are_kept_between_works() {
         let pool = pool(8);
         let ids = |pool| {
+            let all = std::sync::Barrier::new(4);
             scope_in(pool, |s| {
                 let parts: Vec<_> = (0..4)
                     .map(|_| {
                         spawn(s, || {
-                            std::thread::sleep(Duration::from_millis(20));
+                            all.wait();
                             std::thread::current().id()
                         })
                     })
@@ -338,7 +339,9 @@ mod tests {
         let first = ids(pool);
         assert_eq!((first.len(), pool.threads()), (4, 4));
         // (A thread counts as waiting a moment after its part is done.)
-        std::thread::sleep(Duration::from_millis(50));
+        while pool.state.lock().idle < 4 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let second = ids(pool);
         assert_eq!(pool.threads(), 4);
         assert_eq!(first, second);

@@ -260,7 +260,12 @@ enum Msg {
     },
     /// The cubes owned, by whom and for how much longer, and the node's
     /// transactions that have ended.
-    Owners(saltydb_core::ShardOwners),
+    /// With them, the last entry of the node's log of the catalog, whether
+    /// it knows it to be committed or not (see `settling`).
+    Owners {
+        owners: saltydb_core::ShardOwners,
+        catalog: Option<LogId>,
+    },
     /// Whether the node asked has applied a shard's log to `index`.
     AppliedHere {
         db: String,
@@ -295,6 +300,7 @@ enum Msg {
     },
 }
 
+mod elections;
 mod founding;
 mod frame;
 mod members;
@@ -302,6 +308,8 @@ mod net;
 mod number;
 mod resolve;
 mod serve;
+mod settling;
+mod story;
 mod version;
 mod wire;
 use founding::text_of;
@@ -377,6 +385,9 @@ impl Peer {
 /// How long a connection to another node may take to open (they are on one
 /// network: a node that does not answer in this time is down).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long a thread that served another node's connection waits for the
+/// next before it ends.
+const PEER_THREAD_WAITS: Duration = Duration::from_secs(60);
 /// How long a node that could not be reached is taken to be down: it is
 /// still tried, but with the short timeout of a probe.
 const DOWN_FOR: Duration = Duration::from_secs(1);
@@ -621,6 +632,8 @@ pub struct Cluster {
     /// The connections of the other nodes served here, closed when the
     /// node stops (see `serve::Served`).
     served: Mutex<(u64, HashMap<u64, TcpStream>)>,
+    /// The threads that serve them.
+    peer_threads: Arc<crate::thread_pool::Threads>,
     /// Per group started here, what its member's state machine still works
     /// with (see `StateMachine::working`): dead once nothing of the member
     /// touches the group's files any more.
@@ -658,6 +671,12 @@ pub struct Cluster {
     /// `hold_adding`).
     #[cfg(feature = "test-support")]
     adding_held: Mutex<Option<members::AddStep>>,
+    /// See `hold_catalog`.
+    #[cfg(feature = "test-support")]
+    catalog_held: AtomicBool,
+    /// See `hold_catalog_commits`.
+    #[cfg(feature = "test-support")]
+    catalog_commits_held: AtomicBool,
     /// Per group this node follows: when the leader last wrote to it, and
     /// the log position the leader had committed then.
     contact: Mutex<HashMap<(String, Group), (Instant, u64)>>,
@@ -668,9 +687,10 @@ pub struct Cluster {
     /// (see `hold_retirement`).
     #[cfg(feature = "test-support")]
     retire_held: AtomicBool,
-    /// The groups a thread is retiring this node's member of (see
+    /// The groups a thread is retiring this node's member of, and whether it
+    /// was told to again since it began (see
     /// `retire_later`).
-    retiring: Mutex<std::collections::HashSet<(String, Group)>>,
+    retiring: Mutex<HashMap<(String, Group), bool>>,
     /// Per shard this node leads, the term in which it took up the cube
     /// ownerships granted before it led (see `settle_owners`).
     settled: Mutex<HashMap<(String, u32), u64>>,
@@ -682,6 +702,17 @@ pub struct Cluster {
     /// Why the cluster is not founded yet, as the node that founds it last
     /// found (see `founding`).
     waits: Mutex<String>,
+    /// The votes being asked of the other nodes (see `elections`).
+    votes: elections::VoteTurns,
+    /// How long the databases' disks take (see `elections`).
+    disks: elections::Disks,
+    /// Per group started here, what its elections go by.
+    campaigns: Mutex<HashMap<(String, Group), Arc<elections::Campaign>>>,
+    /// See `answer_votes_after`.
+    #[cfg(feature = "test-support")]
+    votes_late: Mutex<Duration>,
+    /// What its groups went through (tests: see `story`).
+    story: story::Story,
 }
 
 /// A follower out of touch with its leader for longer than this serves no
@@ -777,6 +808,7 @@ impl Cluster {
             groups: RwLock::new(HashMap::new()),
             logs: Mutex::new(HashMap::new()),
             served: Mutex::new((0, HashMap::new())),
+            peer_threads: crate::thread_pool::Threads::new("saltydb-peer", PEER_THREAD_WAITS),
             working: Mutex::new(HashMap::new()),
             receiving: Mutex::new(HashMap::new()),
             starting: Mutex::new(()),
@@ -792,16 +824,26 @@ impl Cluster {
             changing: Mutex::new(HashMap::new()),
             #[cfg(feature = "test-support")]
             adding_held: Mutex::new(None),
+            #[cfg(feature = "test-support")]
+            catalog_held: AtomicBool::new(false),
+            #[cfg(feature = "test-support")]
+            catalog_commits_held: AtomicBool::new(false),
             contact: Mutex::new(HashMap::new()),
             tls: std::sync::OnceLock::new(),
             #[cfg(feature = "test-support")]
             retire_held: AtomicBool::new(false),
-            retiring: Mutex::new(std::collections::HashSet::new()),
+            retiring: Mutex::new(HashMap::new()),
             settled: Mutex::new(HashMap::new()),
             settling: Mutex::new(HashMap::new()),
             turned: Turned::default(),
             catalogs_led: Mutex::new(HashMap::new()),
             waits: Mutex::new(String::new()),
+            votes: elections::VoteTurns::default(),
+            disks: elections::Disks::default(),
+            campaigns: Mutex::new(HashMap::new()),
+            #[cfg(feature = "test-support")]
+            votes_late: Mutex::default(),
+            story: story::Story::default(),
         });
         if let Some(m) = known {
             cluster.take_up(held, &m, &counted);
@@ -871,7 +913,11 @@ impl Cluster {
         let raft =
             self.raft(db, group).ok_or_else(|| io_err(format!("no member of {} here", group_name(db, group))))?;
         raft.runtime_config().heartbeat(!held);
-        raft.runtime_config().elect(!held);
+        let campaign = self.campaigns.lock().get(&(db.to_string(), group)).cloned();
+        if let Some(campaign) = campaign {
+            campaign.held.store(held, Ordering::Release);
+            campaign.let_library_call(&raft);
+        }
         Ok(())
     }
 
@@ -883,11 +929,40 @@ impl Cluster {
         self.retire_held.store(held, Ordering::Release);
     }
 
+    /// Has this node take nothing the catalog's leader sends it, or lets it
+    /// go (tests: a node whose catalog is behind and whose shards are not).
+    #[cfg(feature = "test-support")]
+    pub fn hold_catalog(&self, held: bool) {
+        self.catalog_held.store(held, Ordering::Release);
+    }
+
+    /// Has this node log what the catalog's leader sends it and not be told
+    /// what of it is committed, or lets it be told (tests: a leader that dies
+    /// before the others hear what it committed).
+    #[cfg(feature = "test-support")]
+    pub fn hold_catalog_commits(&self, held: bool) {
+        self.catalog_commits_held.store(held, Ordering::Release);
+    }
+
     /// Holds `add_node` before a step, or lets it go (tests: another change
     /// made meanwhile, a node that dies there).
     #[cfg(feature = "test-support")]
     pub fn hold_adding(&self, before: Option<members::AddStep>) {
         *self.adding_held.lock() = before;
+    }
+
+    /// Has this node take so long to answer when it is asked for a vote
+    /// (tests: a disk or a processor with too much to do).
+    #[cfg(feature = "test-support")]
+    pub fn answer_votes_after(&self, late: Duration) {
+        *self.votes_late.lock() = late;
+    }
+
+    /// Has this node's votes take so much longer to be written to disk
+    /// (tests; for the groups that run by now).
+    #[cfg(feature = "test-support")]
+    pub fn save_votes_after(&self, late: Duration) {
+        self.logs.lock().values().for_each(|log| log.save_votes_after(late));
     }
 
     /// What this node's member of each group is at, a line each: its state,
@@ -904,9 +979,10 @@ impl Cluster {
             let Some(raft) = self.raft(db, group) else { continue };
             let m = raft.metrics();
             let m = m.borrow_watched();
+            let saves = self.logs.lock().get(&(db.to_string(), group)).map(|log| log.vote_saves());
             let _ = writeln!(
                 out,
-                "{}: {:?} term {} leader {:?} last {:?} applied {:?} snapshot {:?} purged {:?} acknowledged {:?} replication {:?} members {:?} running {:?}",
+                "{}: votes saved (how many, the last, the slowest) {saves:?} {:?} term {} leader {:?} last {:?} applied {:?} snapshot {:?} purged {:?} acknowledged {:?} replication {:?} members {:?} running {:?}",
                 group_name(db, group),
                 m.state,
                 m.current_term,
@@ -921,7 +997,7 @@ impl Cluster {
                 m.running_state,
             );
         }
-        out
+        out + &self.story.told()
     }
 
     /// The node's TLS, when the cluster has it (read once; an error is one
@@ -954,6 +1030,16 @@ impl Cluster {
     /// were exchanged), which answers for a number of its own. Where it was
     /// reached last is tried first.
     fn reach(&self, peer: &Peer) -> Result<Wire> {
+        let began = Instant::now();
+        let reached = self.reach_untold(peer);
+        self.story.tell(|| {
+            let how = reached.as_ref().map_or_else(|e| e.to_string(), |_| "open".into());
+            format!("connection to {} after {:?}: {how}", peer.name, began.elapsed())
+        });
+        reached
+    }
+
+    fn reach_untold(&self, peer: &Peer) -> Result<Wire> {
         let timeout = if peer.is_down() { PROBE_TIMEOUT } else { CONNECT_TIMEOUT };
         let recorded = || self.reach_at(peer, &peer.address, &peer.resolver, timeout);
         let Some((address, resolver)) = &peer.listed else { return recorded() };
@@ -1146,7 +1232,10 @@ impl Cluster {
                         peer.mark_down();
                     }
                     last = Some(e);
-                    if !idempotent || attempt == 1 {
+                    // (Nor is a node that is late asked the same again on
+                    // another connection.)
+                    let late = gave_up && matches!(wait, Wait::For(_));
+                    if !idempotent || attempt == 1 || late {
                         break;
                     }
                 }
@@ -1281,21 +1370,6 @@ impl Cluster {
         Ok(())
     }
 
-    /// Takes up the cube ownerships of every shard this node has come to
-    /// lead (see `settle_owners`): at once, not with the first write.
-    fn settle_led(&self) {
-        let led: Vec<(String, u32)> = self
-            .groups
-            .read()
-            .iter()
-            .filter_map(|((db, g), (raft, _))| g.filter(|_| self.is_leader(raft)).map(|s| (db.clone(), s)))
-            .collect();
-        for (db, shard) in led {
-            let _ = self.settle_owners(&db, shard);
-            self.release_cut_off(&db, shard);
-        }
-    }
-
     /// Lets go of the cubes of a shard this node leads that transactions of
     /// a node cut off from it own (see `OUT_OF_TOUCH`). Held to the end of
     /// their lease, every writer of such a cube through the nodes still up
@@ -1346,11 +1420,12 @@ impl Cluster {
     /// of members dropped steps down and still names itself, and was asked
     /// again and again until the request gave up), another only while it is
     /// a voter of the group's members as last committed here or while the
-    /// change that drops it has yet to commit (it leads until then).
+    /// change that drops it has yet to commit (it leads until then), and
+    /// heard from lately (see `elections::known_leader`).
     fn raft_leader(&self, raft: &Raft) -> Option<NodeId> {
         let m = raft.metrics();
         let m = m.borrow_watched();
-        let leader = m.current_leader?;
+        let leader = elections::known_leader(&m, Duration::from_millis(self.config.election_timeout_ms))?;
         if leader == self.me() {
             return (m.state == openraft::ServerState::Leader).then_some(leader);
         }
@@ -1505,7 +1580,7 @@ impl Cluster {
         let (ops, shard, accepted) = match group {
             None => (db.prepare_catalog(ops)?, None, None),
             Some(shard) => {
-                self.settle_owners(db.name(), shard)?;
+                self.settle_shard(db.name(), shard, CATALOG_ASK)?;
                 let (w, accepted) = db.prepare_shard(shard, &ops, holder)?;
                 (ops, Some(w), Some(accepted))
             }
@@ -1588,7 +1663,7 @@ impl Cluster {
         if let Err(leader) = self.leading(db.name(), Some(c.shard())) {
             return Ok(Msg::NotLeader { leader });
         }
-        self.settle_owners(db.name(), c.shard())?;
+        self.settle_shard(db.name(), c.shard(), CATALOG_ASK)?;
         db.own_cube(c, holder, wait, Some(lease))?;
         Ok(Msg::Locked { lsn: db.applied_lsn(Some(c.shard())) })
     }
@@ -1652,7 +1727,7 @@ impl Cluster {
         if c.shard() != shard {
             return Ok(Msg::Applied(false));
         }
-        self.settle_owners(db.name(), shard)?;
+        self.settle_shard(db.name(), shard, CATALOG_ASK)?;
         db.renew_cube(c, holder, lease)?;
         Ok(Msg::Applied(true))
     }
@@ -1673,7 +1748,7 @@ impl Cluster {
         if c.shard() != shard {
             return Err(Error::invalid(format!("cube '{cube}' is on another shard")));
         }
-        self.settle_owners(db.name(), shard)?;
+        self.settle_shard(db.name(), shard, CATALOG_ASK)?;
         db.transfer_cube(c, from, to, lease)?;
         Ok(Msg::Ok)
     }
@@ -1717,41 +1792,9 @@ impl Cluster {
         // was taken up afterwards, from the node that had granted it, and
         // held for the rest of its lease (every writer of the cube waited
         // for a transaction that had ended).
-        let _ = self.settle_owners(db.name(), c.shard());
+        let _ = self.settle_shard(db.name(), c.shard(), CATALOG_ASK);
         db.release_cube(c, holder);
         Ok(Msg::Ok)
-    }
-
-    /// Takes up the cube ownerships of a shard this node has come to lead:
-    /// what its own transactions own at the shard's leader, as it is before
-    /// the other nodes are asked (one that ends meanwhile gives its cube up
-    /// here once this is done: see `unlock_local`), and what the others
-    /// tell (`asked`).
-    fn take_up_owners(&self, db: &Database, shard: u32, asked: impl FnOnce() -> Vec<saltydb_core::ShardOwners>) {
-        let mut owners = saltydb_core::ShardOwners { owned: db.owned_at_leader(shard), ended: Vec::new() };
-        for told in asked() {
-            owners.owned.extend(told.owned);
-            owners.ended.extend(told.ended);
-        }
-        db.adopt_owners(shard, &owners);
-    }
-
-    /// The cube ownerships of a shard the other nodes know of (see
-    /// `settle_owners`).
-    fn ask_owners(&self, database: &str, shard: u32) -> Vec<saltydb_core::ShardOwners> {
-        let others: Vec<NodeId> = self.members(None).into_iter().filter(|n| *n != self.me()).collect();
-        let msg = Msg::ShardOwners { db: database.into(), shard };
-        let ask = |node: NodeId| match self.is_down(node) {
-            true => None,
-            false => match self.call(node, &msg, true, Wait::For(CATALOG_ASK)) {
-                Ok(Msg::Owners(owners)) => Some(owners),
-                _ => None,
-            },
-        };
-        std::thread::scope(|s| {
-            let asking: Vec<_> = others.into_iter().map(|n| s.spawn(move || ask(n))).collect();
-            asking.into_iter().filter_map(|a| a.join().ok().flatten()).collect()
-        })
     }
 
     /// The databases served (`None`: not yet, or no more).
@@ -1776,8 +1819,9 @@ impl Cluster {
     /// moment at most): a node that does not know what a request names may
     /// be the moment behind that the change takes to reach it. Where no
     /// leader is known, or it cannot be asked (a node just started), as far
-    /// as any of the other nodes.
-    pub fn catch_up_catalog(&self, db: &Database) {
+    /// as any of the other nodes. An error where it did not get there in
+    /// time: what this node holds is known to be of the past.
+    pub fn catch_up_catalog(&self, db: &Database) -> Result<()> {
         let ask = |id: NodeId| -> Option<u64> {
             let msg = Msg::CatalogPosition { db: db.name().to_string() };
             match self.call(id, &msg, true, Wait::For(CATALOG_ASK)) {
@@ -1789,11 +1833,11 @@ impl Cluster {
         if leader == Some(self.me()) {
             // (The leader itself may be behind: another node applied what
             // this one committed before this one did.)
-            let _ = db.await_catalog_for(self.catalog_reached(db), CATALOG_ASK);
+            db.await_catalog_for(self.catalog_reached(db), CATALOG_ASK)
         } else {
             let others = || self.members(None).into_iter().filter(|id| *id != self.me() && Some(*id) != leader);
             let furthest = leader.and_then(ask).or_else(|| others().filter_map(ask).max());
-            let _ = db.await_catalog_for(furthest.unwrap_or(0), CATALOG_ASK);
+            db.await_catalog_for(furthest.unwrap_or(0), CATALOG_ASK)
         }
     }
 
@@ -1869,6 +1913,7 @@ impl Cluster {
         }
         // What the other nodes still wait for here is not coming: they are
         // told at once, as when the process ends.
+        self.peer_threads.close();
         for (_, s) in self.served.lock().1.drain() {
             let _ = s.shutdown(std::net::Shutdown::Both);
         }
@@ -2026,7 +2071,7 @@ impl Remote for Cluster {
 
     fn follow_catalog(&self, database: &str) {
         if let Ok(db) = self.database(database) {
-            self.catch_up_catalog(&db);
+            let _ = self.catch_up_catalog(&db);
         }
     }
 
@@ -2052,29 +2097,24 @@ impl Remote for Cluster {
     /// a moment ago, is not waited for: what its transactions own lapses
     /// then, as when it is cut off from the leader. Done as soon as the node
     /// leads (see `settle_led`); a grant or write that comes first waits.
+    ///
+    /// Nor does it take a write before its catalog has everything that was
+    /// committed (see `settling`): a cube may have been moved to another
+    /// shard in what it lacks. (It took the cube to be on the shard still.
+    /// The write was acknowledged, dropped by every other node, which had the
+    /// move, and gone here too once this node had it.) Tried again for as
+    /// long as a request that is sent on is.
     fn settle_owners(&self, database: &str, shard: u32) -> Result<()> {
-        let Some(raft) = self.raft(database, Some(shard)) else { return Ok(()) };
-        let term = {
-            let m = raft.metrics();
-            let m = m.borrow_watched();
-            if m.current_leader != Some(self.me()) {
-                return Ok(());
+        let deadline = Instant::now() + ROUTE_TIMEOUT;
+        loop {
+            match self.settle_shard(database, shard, CATALOG_ASK) {
+                Err(e) if is_transport(&e) && Instant::now() < deadline && !self.stop.load(Ordering::Acquire) => {
+                    saltydb_core::cancel::check()?;
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                done => return done,
             }
-            m.current_term
-        };
-        let key = (database.to_string(), shard);
-        if self.settled.lock().get(&key) == Some(&term) {
-            return Ok(());
         }
-        let one = self.settling.lock().entry(key.clone()).or_default().clone();
-        let _settling = one.lock();
-        if self.settled.lock().get(&key) == Some(&term) {
-            return Ok(());
-        }
-        let db = self.database(database)?;
-        self.take_up_owners(&db, shard, || self.ask_owners(database, shard));
-        self.settled.lock().insert(key, term);
-        Ok(())
     }
 
     fn leads_shard(&self, database: &str, shard: u32) -> bool {
@@ -2217,6 +2257,8 @@ pub fn send_cellset(result: CellsetResult, model: &Model) -> Result<CellsetResul
 #[cfg(test)]
 mod adding_tests;
 #[cfg(test)]
+mod election_tests;
+#[cfg(test)]
 mod founding_tests;
 #[cfg(test)]
 mod measure;
@@ -2226,5 +2268,7 @@ mod measure_nodes;
 mod members_tests;
 #[cfg(test)]
 mod number_tests;
+#[cfg(test)]
+mod settling_tests;
 #[cfg(test)]
 mod tests;

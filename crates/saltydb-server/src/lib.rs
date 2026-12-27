@@ -41,6 +41,7 @@ pub mod sessions;
 pub mod snapshot;
 #[cfg(feature = "test-support")]
 pub mod testkit;
+mod thread_pool;
 pub mod threads;
 pub mod tls;
 

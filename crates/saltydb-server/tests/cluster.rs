@@ -34,6 +34,16 @@ struct Node {
     server: tokio::task::JoinHandle<()>,
 }
 
+/// (Of a test that failed: what the node was at.)
+impl Drop for Node {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let name = self.registry.cluster().map_or("?", |c| c.config().node_id.as_str());
+            eprintln!("{}", saltydb_server::testkit::cluster_report([(name, &*self.registry)]));
+        }
+    }
+}
+
 struct Cluster {
     rt: tokio::runtime::Runtime,
     peer_ports: Vec<u16>,
@@ -1102,7 +1112,22 @@ fn a_leader_that_gives_its_replica_up_reads_and_writes_through_the_new_leader() 
                 nodes[*i].registry.cluster().unwrap().hold("SalTyDB", Some(shard), held).unwrap();
             }
         };
-        hold(true);
+        // (With all of the log the others have: they are held, and a node
+        // with less gets no vote, however often it asks.)
+        let last = |i: usize| shard_of(&nodes[i], shard)["LastLogIndex"].as_u64();
+        let has = || last(leader).is_some() && others.iter().all(|i| last(*i) <= last(leader));
+        wait_until("the chosen node to have the others' log", || {
+            if !has() {
+                return false;
+            }
+            hold(true);
+            // (An entry may have come before they were held.)
+            let still = has();
+            if !still {
+                hold(false);
+            }
+            still
+        });
         wait_until("the chosen node leads the shard", || shard_of(&nodes[leader], shard)["LedHere"] == json!(true));
         hold(false);
         let name = json!(["a", "b", "c"][leader]);
@@ -1203,9 +1228,29 @@ fn a_leader_that_gives_its_replica_up_reads_and_writes_through_the_new_leader() 
     assert_eq!(shard_of(&nodes[0], 0)["LedHere"], json!(true), "a leads shard 0 still");
     assert_eq!(shard_of(&nodes[2], 0)["Term"], json!(0), "c's member of shard 0 started again");
 
-    // d leaves: shard 1 is placed back on b, which takes it up again.
+    // d leaves: shard 1 is placed back on b, which takes it up again, and
+    // shard 0 on c. Neither group's leader is deposed for it. (c had called
+    // an election after it was left out, before it was shut down: started
+    // again with its vote for itself in a later term, it refused a, which
+    // stepped down. The change failed now and then on a busy machine, with
+    // "did not catch up" or "No leader".)
+    let led = |nodes: &[Node]| {
+        [0, 1].map(|s| {
+            let g = shard_of(&nodes[0], s);
+            (g["Leader"].clone(), g["Term"].clone())
+        })
+    };
+    let before_d_left = led(&nodes);
+    let d_led = before_d_left.each_ref().map(|(leader, _)| *leader == json!("d"));
     let (s, body) = nodes[0].call("POST", "/saltydb.RemoveNode", Some(json!({ "Id": "d" })));
     assert_eq!(s, 204, "{body}");
+    wait_until("c's member of shard 0 caught up", || {
+        let g = shard_of(&nodes[2], 0);
+        g["Term"] != json!(0) && g["AppliedIndex"] == shard_of(&nodes[0], 0)["AppliedIndex"]
+    });
+    for (s, was) in before_d_left.iter().enumerate().filter(|(s, _)| !d_led[*s]) {
+        assert_eq!(led(&nodes)[s], *was, "the leader of shard {s} was deposed as a node was taken back");
+    }
     let left = nodes[0].registry.cluster().unwrap().membership();
     assert!(left.shards[1].contains(&b), "shard 1 placed back on b: {left:?}");
     nodes.pop().unwrap().stop();
@@ -1865,6 +1910,7 @@ fn cubes_move_between_shards() {
     // write lands on the new shard).
     let stop = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|s| {
+        let _ends = saltydb_server::testkit::Stops(&stop);
         for n in &nodes {
             let (stop, want) = (&stop, &want);
             s.spawn(move || {
@@ -2289,6 +2335,21 @@ fn a_cube_owned_at_a_leader_that_stops_stays_owned_at_the_next() {
 /// old shard as it had them (architecture L-T8, on a running cluster).
 #[test]
 fn a_replica_given_a_catalog_image_after_a_missed_move_has_the_moved_cells() {
+    given_an_image_after_a_missed_move(false);
+}
+
+/// The same with a snapshot of the new shard from between the move's copy
+/// and its switch: it has the cells under the staging cube's name, which is
+/// gone from the image of the catalog. (Writes to the shard before it put
+/// the copy where the leader takes a snapshot, every five entries. The cells
+/// were missing on the replica for good, `[10.0, 0.0, 0.0, 4.0]`, every
+/// time; without those writes now and then on a busy machine.)
+#[test]
+fn a_replica_given_a_snapshot_taken_during_a_missed_move_has_the_moved_cells() {
+    given_an_image_after_a_missed_move(true);
+}
+
+fn given_an_image_after_a_missed_move(snapshot_of_copy: bool) {
     let _turn = one_at_a_time();
     let dir = tempfile::tempdir().unwrap();
     let mut cl = Cluster::new(3, 3);
@@ -2323,6 +2384,26 @@ fn a_replica_given_a_catalog_image_after_a_missed_move_has_the_moved_cells() {
         let file = dir.path().join(["a", "b", "c"][n]).join("raft").join("catalog").join("purged");
         std::fs::metadata(file).and_then(|m| m.modified()).ok()
     };
+    if snapshot_of_copy {
+        let there = (0..).map(|k| format!("Other{k}")).find(|name| {
+            a.ok("POST", "/Cubes", cube(name));
+            a.db().model().cube(name).unwrap().shard() == to
+        });
+        let path = format!("/Cubes('{}')/{SCHEMA_ALIAS}.Update", there.unwrap());
+        let shard = |what: &str| {
+            let status = a.ok("POST", "/saltydb.ClusterStatus", json!({}));
+            let groups = status["Groups"].as_array().unwrap();
+            groups.iter().find(|g| g["Shard"] == json!(to)).unwrap()[what].as_u64().unwrap()
+        };
+        let applied = || shard("AppliedIndex");
+        let mut value = 0.0;
+        // (A snapshot has the first five entries, 0 to 4, the next five more.)
+        while !(applied() + 2).is_multiple_of(cl.snapshot_every) {
+            value += 1.0;
+            a.ok_again("POST", &path, update("North", value));
+            wait_until("the write applied on a", || applied() == shard("LastLogIndex"));
+        }
+    }
     let purged_before = (purged(0), purged(1));
     c.stop();
 
@@ -2368,6 +2449,164 @@ fn a_replica_given_a_catalog_image_after_a_missed_move_has_the_moved_cells() {
     a.stop();
     b.stop();
     c.stop();
+}
+
+/// A node that comes to lead a shard while its catalog lacks the move of a
+/// cube away from that shard takes no write of the cube there: it is made
+/// where the cube is now, once this node knows, or refused with nothing
+/// done.
+///
+/// (A node that had missed the move led the cube's old shard, took a write
+/// sent through it for the cube, and answered 204. The other nodes, which
+/// had the move, dropped its cells, and so did this one as it came to it:
+/// the write was gone.)
+#[test]
+fn a_new_leader_of_a_shard_takes_no_write_of_a_cube_that_moved_away_unknown_to_it() {
+    let _turn = one_at_a_time();
+    let dir = tempfile::tempdir().unwrap();
+    let cl = Cluster::new(3, 3);
+    let [a, b, c] = [0, 1, 2].map(|i| cl.start(i, dir.path()));
+    a.ok("POST", "/Dimensions", dim("Region", &["North", "South"]));
+    a.ok("POST", "/Dimensions", dim("Measure", &["Sales"]));
+    a.ok("POST", "/Cubes", cube("Mover"));
+    let path = concat!("/Cubes('Mover')/", schema_alias!(), ".Update");
+    a.ok_again("POST", path, update("North", 1.0));
+    let of = |n: &Node| n.registry.cluster().unwrap().clone();
+    let hold = |n: &Node, group: Option<u32>, held: bool| of(n).hold("SalTyDB", group, held).unwrap();
+    let from = a.db().model().cube("Mover").unwrap().shard();
+    let to = (from + 1) % 3;
+    let led = |n: &Node, group: Option<u32>| {
+        let status = n.ok("POST", "/saltydb.ClusterStatus", json!({}));
+        let shard = group.map_or(Value::Null, |s| json!(s));
+        status["Groups"].as_array().unwrap().iter().any(|g| g["Shard"] == shard && g["LedHere"] == json!(true))
+    };
+    let others = |held: bool, group: Option<u32>| [&a, &b].iter().for_each(|n| hold(n, group, held));
+    // The move, with node c told nothing of the catalog, and leading nothing.
+    [None, Some(from), Some(to)].iter().for_each(|g| hold(&c, *g, true));
+    wait_until("the others lead", || {
+        [None, Some(from), Some(to)].iter().all(|g| led(&a, *g) || led(&b, *g))
+            && c.db().visible_catalog() == a.db().visible_catalog()
+    });
+    of(&c).hold_catalog(true);
+    let (status, body) = a.call("POST", "/Cubes('Mover')/saltydb.MoveToShard", Some(json!({ "Shard": to })));
+    assert_eq!(status, 204, "{body}");
+    b.ok_again("POST", path, update("North", 10.0));
+    // Node c comes to lead the shard the cube was on.
+    others(true, Some(from));
+    hold(&c, Some(from), false);
+    wait_until("c leads the cube's old shard", || led(&c, Some(from)));
+    others(false, Some(from));
+    assert_eq!(c.db().model().cube("Mover").unwrap().shard(), from, "c has the move already");
+    let (status, body) = std::thread::scope(|s| {
+        let written = s.spawn(|| c.call("POST", path, Some(update("South", 7.0))));
+        std::thread::sleep(Duration::from_secs(3));
+        of(&c).hold_catalog(false);
+        hold(&c, None, false);
+        written.join().unwrap()
+    });
+    let south = "SELECT {[Region].[Region].[North],[Region].[Region].[South]} ON 0 FROM [Mover] WHERE ([Measure].[Measure].[Sales])";
+    wait_until("the move on c", || c.db().model().cube("Mover").unwrap().shard() == to);
+    if status == 503 {
+        c.ok_again("POST", path, update("South", 7.0));
+    } else {
+        assert_eq!(status, 204, "{body}");
+    }
+    for n in [&a, &b, &c] {
+        wait_for("the cells", || match n.mdx(south) {
+            v if v == [json!(10), json!(7)] => Ok(()),
+            v => Err(format!("{v:?}")),
+        });
+    }
+    [a, b, c].into_iter().for_each(Node::stop);
+}
+
+/// A node that comes to lead a shard takes no write of a cube there whose
+/// move away is in the logs of the nodes that are left and applied by none of
+/// them: the node that led everything made the move and died before the others
+/// heard that it was committed. The write is made where the cube is once the
+/// catalog has a leader again, or refused with nothing done.
+///
+/// (The new leader asked how far the others had applied the catalog. None had
+/// the move; it took the write, 204, and the move, applied a moment later,
+/// left the write's cell on no node.)
+#[test]
+fn a_new_leader_of_a_shard_takes_no_write_of_a_cube_whose_move_is_only_logged() {
+    let _turn = one_at_a_time();
+    // The move in both logs, in the other node's only, in the new leader's only.
+    for logged in [[true, true], [true, false], [false, true]] {
+        moved_by_a_leader_that_dies(logged);
+    }
+}
+
+/// See the test above. `logged`: whether nodes b and c have the move in
+/// their logs of the catalog; c comes to lead the cube's old shard.
+fn moved_by_a_leader_that_dies(logged: [bool; 2]) {
+    let dir = tempfile::tempdir().unwrap();
+    let cl = Cluster::new(3, 3);
+    let [a, b, c] = [0, 1, 2].map(|i| cl.start(i, dir.path()));
+    a.ok("POST", "/Dimensions", dim("Region", &["North", "South"]));
+    a.ok("POST", "/Dimensions", dim("Measure", &["Sales"]));
+    a.ok("POST", "/Cubes", cube("Mover"));
+    let path = concat!("/Cubes('Mover')/", schema_alias!(), ".Update");
+    a.ok_again("POST", path, update("North", 10.0));
+    let of = |n: &Node| n.registry.cluster().unwrap().clone();
+    let hold = |n: &Node, group: Option<u32>, held: bool| of(n).hold("SalTyDB", group, held).unwrap();
+    let from = a.db().model().cube("Mover").unwrap().shard();
+    let to = (from + 1) % 3;
+    let led = |n: &Node, group: Option<u32>| {
+        let status = n.ok("POST", "/saltydb.ClusterStatus", json!({}));
+        let shard = group.map_or(Value::Null, |s| json!(s));
+        status["Groups"].as_array().unwrap().iter().any(|g| g["Shard"] == shard && g["LedHere"] == json!(true))
+    };
+    // Node a leads the catalog and both shards.
+    let groups = [None, Some(from), Some(to)];
+    for g in groups {
+        [&b, &c].iter().for_each(|n| hold(n, g, true));
+    }
+    wait_until("a leads", || groups.iter().all(|g| led(&a, *g)));
+    wait_until("the others have the catalog", || {
+        [&b, &c].iter().all(|n| n.db().visible_catalog() == a.db().visible_catalog())
+    });
+    for (n, logs) in [&b, &c].into_iter().zip(logged) {
+        match logs {
+            true => of(n).hold_catalog_commits(true),
+            false => of(n).hold_catalog(true),
+        }
+    }
+    // (Asked for again where a page of cells was not confirmed: node a has led
+    // the shards for a moment only.)
+    a.ok_again("POST", "/Cubes('Mover')/saltydb.MoveToShard", json!({ "Shard": to }));
+    a.stop();
+    // Node c comes to lead the shard the cube was on; the catalog has no leader yet.
+    hold(&c, Some(from), false);
+    wait_until("c leads the cube's old shard", || led(&c, Some(from)));
+    for n in [&b, &c] {
+        assert_eq!(n.db().model().cube("Mover").unwrap().shard(), from, "the move is applied already");
+    }
+    let (status, body) = std::thread::scope(|s| {
+        let written = s.spawn(|| c.call("POST", path, Some(update("South", 7.0))));
+        std::thread::sleep(Duration::from_secs(2));
+        for n in [&b, &c] {
+            of(n).hold_catalog(false);
+            of(n).hold_catalog_commits(false);
+            groups.iter().for_each(|g| hold(n, *g, false));
+        }
+        written.join().unwrap()
+    });
+    wait_until("the move", || [&b, &c].iter().all(|n| n.db().model().cube("Mover").unwrap().shard() == to));
+    if status == 503 {
+        c.ok_again("POST", path, update("South", 7.0));
+    } else {
+        assert_eq!(status, 204, "{body}");
+    }
+    let both = "SELECT {[Region].[Region].[North],[Region].[Region].[South]} ON 0 FROM [Mover] WHERE ([Measure].[Measure].[Sales])";
+    for n in [&b, &c] {
+        wait_for("the cells", || match n.mdx(both) {
+            v if v == [json!(10), json!(7)] => Ok(()),
+            v => Err(format!("logged by {logged:?}, the write answered {status}: {v:?}")),
+        });
+    }
+    [b, c].into_iter().for_each(Node::stop);
 }
 
 /// A shard whose cells are held in sorted runs: its snapshots are a

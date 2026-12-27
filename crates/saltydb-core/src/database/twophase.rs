@@ -397,7 +397,7 @@ impl Database {
         }
         let lsn = match remote.execute(self.name(), None, decide) {
             Ok(r) => {
-                self.wait_catalog(r.catalog_lsn, CATALOG_WAIT)?;
+                self.wait_made(r.catalog_lsn, CATALOG_WAIT)?;
                 r.lsn
             }
             // The decision may have been made all the same (an entry that

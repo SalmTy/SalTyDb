@@ -130,7 +130,14 @@ missed, the cells it holds are those of the shard the cube left. Such a cube sta
 the node has applied of the copy (in the staging cube, if the node has it), and as the node
 applies the shard's log from where it was, the copy's records are written to the cube, and
 what the log holds for the cube itself up to the copy's end (an earlier stay of the cube on
-that shard) is left out.
+that shard) is left out. A snapshot of that shard is read the same way: one taken before the
+switch has the copy under the staging cube's name, and the moved cube takes it, whether or not
+this node still has the staging cube; cells of an earlier stay are left out.
+A node writes a checkpoint with the image in it before the image is seen, and holds its writers
+until the checkpoint is there: entries of a shard that waited for that catalog are in the shard's
+log only once the catalog is on disk. (The checkpoint came after. A node stopped in between had
+the cells written since the move, in its shard's log, and the cube on its old shard; given the
+image again it had none of the cube's cells, for good, as the shard's log was applied.)
 
 A write that was waiting on the old shard's leader when the cube moved, or that is applied
 after the cube left, is refused as moved and sent again where the cube is (for up to five
@@ -227,7 +234,27 @@ cubes that exceed one machine.
   rest of the lease.)
   A node that does not answer within 2 s, or that the new leader could not reach a moment
   before, is not waited for: what its transactions own lapses then, as it does when such a node
-  is cut off from the leader for longer than a lease.
+  is cut off from the leader for longer than a lease. Where a connection has to be opened first,
+  that takes up to 1 s to a node that is gone, and 3 s to one that is silent (it takes the
+  connection and says nothing): the first write or cube taken through a new leader waits so
+  long beyond the election, once.
+  With what it knows owned, each node tells the last entry of its log of the catalog, committed as
+  far as it knows or not. The new leader takes no write and grants no cube before a majority of the
+  catalog's voters has told that (itself among them) and it has applied the catalog that far: every
+  entry committed before it led is in the log of one of them, and by such an entry a cube may have
+  left the shard. (It asked how far the others had applied the catalog, and took no answer for one
+  that was not ahead. A cube moved by a node that led everything and died before the others heard
+  that the move was committed was taken to be on the shard still: a write of it was acknowledged,
+  and gone on every node once the move was applied.) The nodes are asked again until enough have
+  answered; meanwhile a write is sent on for 10 s, then answered `503` with nothing done. So a shard
+  whose copies have a majority, in a cluster whose catalog has none (three of five nodes down), goes
+  on under the leader it has, and takes no write under a new one until the catalog's majority is back.
+  Known limit: a node that moves a cube and is cut off from the new leader of the cube's old shard,
+  but not from the catalog's leader, may make the switch for up to a lease (`LockLeaseSeconds`) after
+  it last kept the cube; a write of the cube the new leader took meanwhile is lost with the switch.
+  A query through a node whose
+  catalog lacks a move still reads the cube as it was on its old shard, as it reads the model of
+  before a change it has yet to be told of.
 
 ## Consensus and failover
 
@@ -236,15 +263,40 @@ cubes that exceed one machine.
   1 on a single machine). The shard log *is* the Raft log.
 * Leader failure: a follower that has not heard from its leader for 0.75 to 1 s stands for
   election (twice `Cluster.ElectionTimeoutMs`, during which it would refuse another candidate
-  too, plus a wait of its own drawn between one and two times that value), and a majority
-  elects it in one round trip. A round that fails (two candidates at once, or a candidate whose
-  log is an entry behind) is followed by the next after the same wait. Measured in
-  containers: a new leader 0.9 to 2.3 s after a leader is killed, 1.6 s at the median, the
-  kill itself included; it was 1.4 to 4.2 s (median 3.5 s) with timeouts of 400 to 800 ms.
-  Routing follows the catalog's leader hints, clients retry transparently on the server side.
-* A node that comes back must hear from its leaders at once: a node left without word for
-  an election timeout stands for election itself, with a higher term, and unseats every
-  healthy leader. Other nodes therefore never skip a node they failed to reach: they try it
+  too, plus a wait of its own drawn between one and two times that value). It asks the others
+  first whether they would vote for it (a pre-vote: nothing is written and no term rises), and
+  where a majority would, that majority elects it in one more round trip. They would not where
+  they hear from a leader, or have more of the log; it asks again after the same wait. A round that
+  fails all the same (two candidates at once, or votes that come too late) is followed by the next
+  after the same wait, and by each after that after a
+  longer one: two to four times `Cluster.ElectionTimeoutMs` after the second round without a
+  leader, doubled up to eight to sixteen times (2 to 4 s), and on a disk that is slow eight to
+  sixteen times as long as the member's last vote took to be written (40 s at most). The disk is
+  timed again while a member waits for it (a small file written as a vote is, every half second or
+  as often as the disk lets it, once for the groups of a database): once it is fast, the wait is the
+  one of a fast disk, so that a disk slow for a moment costs a group seconds. A vote is
+  written to disk on both nodes before it counts; where that and the message take longer than the
+  time between two rounds, each round was ended by the next and no leader came for as long as the
+  nodes were slow. A vote that comes late still counts while a member waits. A node is asked for
+  one vote of a group at a time, and a late answer (to a vote for the longest wait, to a
+  heartbeat for four election timeouts) is waited for on the connection it was asked on: given up
+  sooner and asked again at once on a new connection, each cost the busy node a thread more. A
+  member told that another refused its vote for one of its own, though it has less of the log,
+  asks again within an election timeout: only one of the two can be elected. The threads that
+  serve the other nodes' connections are used again (a new one can begin seconds late on a busy
+  machine). Measured in containers: a new leader 0.9 to 2.3 s after a leader is killed, 1.6 s at
+  the median, the kill itself included; it was 1.4 to 4.2 s (median 3.5 s) with timeouts of 400
+  to 800 ms. Routing follows the catalog's leader hints, clients retry transparently on the
+  server side.
+* A node that was cut off comes back without unseating a leader: it asked for votes in vain and
+  never gave itself one, so its terms are where they were, also where a shard was placed elsewhere
+  and back on it meanwhile. (Each vote for itself raised its term. Back in touch, it refused its
+  leaders for their lower one, and every one of them stepped down.) What it can still have is a
+  vote of the moment it was cut off, for an election that a majority agreed to and it did not
+  finish: then the group elects once more. No vote given is ever forgotten for this. A member that
+  has not heard from its leader for a second names none (`ClusterStatus` and the requests it
+  routes).
+  It must also hear from its leaders at once, or it serves nothing: other nodes therefore never skip a node they failed to reach: they try it
   with a short timeout (100 ms instead of a second), and replication to it is tried again
   every 150 ms. A restarted node is caught up 0.4 s after it starts and no leader changes.
   (Before, a node that had failed was left alone for a second, renewed by every failed
@@ -588,11 +640,25 @@ node left on another release stays out of the cluster until it runs the same one
   leave it out (members that still count it, the joint ones on the way, keep it running: its
   vote may be needed; so do members from before those the node itself knows, told by a node
   that is behind). A member its group's leader writes to is never shut down: a node a shard is
-  placed on again reads that it gave the shard up in the logs it is brought up to date with. A shard placed back on a node
+  placed on again reads that it gave the shard up in the logs it is brought up to date with.
+  From the moment the catalog places the shard elsewhere, a member that hears from a leader calls
+  no elections until it is shut down, or until nobody says that it is left out and it has no
+  leader: a vote for itself in a later term, saved in that time, deposed the group's leader once
+  the shard was placed back on the node. (Since then a pre-vote comes before, see "Consensus and
+  failover"; the others may still agree to one while the group changes its members.) A shard placed back on a node
   whose member is still being shut down is started there once that member has applied what it had
   begun. A removed node's member of the catalog's group is shut down the same
   way once the catalog's members leave the node out (its process is meant to stop; left
-  running, it called elections and its own term rose). A removed node still answering requests
+  running, it called elections and its own term rose). A node removed while it was down or cut
+  off is sent neither: after 16 election timeouts (4 s) without a leader, and again after as long, a
+  voter asks the group's other members
+  the same question, and shuts its member down where members
+  that came after those it knows leave it out. Of the catalog's group, that is a removed node: its
+  event log says so, with an error, and what is to be done before its folders are emptied. Of a
+  shard's, it may be one of the cluster's still (the shard given to another node and back while it
+  was cut off, the group yet to be changed again): it warns that the member is down until its group
+  takes it in again, and says nothing of the folders, which hold good copies. A group the catalog
+  places elsewhere while it is asked about is asked about once more. A removed node still answering requests
   serves its catalog as it was when it left. A
   node that does not lead a group never takes itself for the leader from an old vote, nor a
   node the group's committed members leave out. Consensus groups a node is newly placed in

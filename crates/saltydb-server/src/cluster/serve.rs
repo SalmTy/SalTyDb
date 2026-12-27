@@ -87,9 +87,9 @@ pub fn start(registry: &Arc<Registry>, cluster: &Arc<Cluster>) -> Result<()> {
                         continue;
                     }
                     let (c, handshakes, peers, tls) = (c.clone(), handshakes.clone(), peers.clone(), tls.clone());
-                    let _ = std::thread::Builder::new()
-                        .name("saltydb-peer".into())
-                        .spawn(move || serve(stream, tls, c, handshakes, peers, PEER_FRAME_TIMEOUT));
+                    // (On a thread used again: see `thread_pool`.)
+                    let threads = c.peer_threads.clone();
+                    let _ = threads.run(move || serve(stream, tls, c, handshakes, peers, PEER_FRAME_TIMEOUT));
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(10)),
                 Err(e) => {
@@ -191,6 +191,10 @@ pub(super) fn start_group(
             // sent them again; without this its leader stops on finding it
             // behind what it acknowledged.
             allow_log_reversion: Some(true),
+            // A member that hears no leader asks the others first whether
+            // they would vote for it, and raises its term only where a
+            // majority would (see `elections`).
+            enable_pre_vote: Some(true),
             ..Default::default()
         }
         .validate()
@@ -256,6 +260,18 @@ pub(super) fn start_group(
     if let Some((log, after)) = sized {
         cluster.handle.spawn(watch_log_size(raft.clone(), log, after));
     }
+    let timeout = Duration::from_millis(cfg.election_timeout_ms);
+    let campaign = Arc::new(elections::Campaign::default());
+    cluster.campaigns.lock().insert((db.name().to_string(), group), campaign.clone());
+    let of = (db.name().to_string(), group);
+    cluster.handle.spawn(elections::space_elections(
+        Arc::downgrade(cluster),
+        raft.clone(),
+        log_of_group.clone(),
+        campaign.clone(),
+        timeout,
+        of,
+    ));
     // A group that stops on this node (a storage error) takes part in nothing
     // more until the server restarts: said, not left silent (robustness D1).
     let watched = raft.clone();
@@ -272,9 +288,20 @@ pub(super) fn start_group(
         // left out at once, and kept: were that the only time asked, a later
         // change dropping it again would leave it running.)
         let mut left = false;
+        let mut was = None;
         loop {
             if metrics.changed().await.is_err() {
                 return;
+            }
+            if let Some(c) = stopping.upgrade() {
+                let m = metrics.borrow_watched();
+                let now = Some((m.state, m.current_term, m.current_leader));
+                if now != was {
+                    c.story.tell(|| {
+                        format!("{name}: {:?} in term {}, leader {:?}", m.state, m.current_term, m.current_leader)
+                    });
+                    was = now;
+                }
             }
             let state = metrics.borrow_watched().running_state.clone();
             match state {
@@ -333,7 +360,7 @@ pub(super) fn started_at(dir: &std::path::Path) -> usize {
 async fn watch_log_size(raft: Raft, log: LogStore, after: u64) {
     loop {
         tokio::time::sleep(Duration::from_secs(1)).await;
-        let (written, image) = log.since_snapshot();
+        let (written, image) = crate::raft::on_disk(|| log.since_snapshot());
         if written >= after.max(image) {
             if raft.trigger().snapshot().await.is_err() {
                 return;
@@ -759,6 +786,10 @@ pub(super) fn handle(cluster: &Cluster, msg: Msg, to: NodeId) -> Result<Msg> {
 /// The consensus of the group a consensus message is for (see `raft_for`
 /// and `Cluster::refuse_while_held`).
 fn consensus(cluster: &Cluster, db: &str, group: Group, to: NodeId) -> Result<Raft> {
+    #[cfg(feature = "test-support")]
+    if group.is_none() && cluster.catalog_held.load(Ordering::Acquire) {
+        return Err(io_err("the catalog's messages are held here"));
+    }
     let (raft, held) = raft_for(cluster, db, group, to)?;
     Cluster::refuse_while_held(&held, db, group)?;
     Ok(raft)
@@ -769,8 +800,13 @@ fn consensus(cluster: &Cluster, db: &str, group: Group, to: NodeId) -> Result<Ra
 /// (elected while the read was routed), is answered here too.
 pub(super) fn answer(cluster: &Cluster, msg: Msg, to: NodeId) -> Result<Msg> {
     Ok(match msg {
-        Msg::Append { db, group, req } => {
+        #[cfg_attr(not(feature = "test-support"), allow(unused_mut))]
+        Msg::Append { db, group, mut req } => {
             let raft = consensus(cluster, &db, group, to)?;
+            #[cfg(feature = "test-support")]
+            if group.is_none() && cluster.catalog_commits_held.load(Ordering::Acquire) {
+                req.leader_commit = None;
+            }
             // Word from the leader only once the consensus has taken the
             // request as its leader's (a heartbeat of an old term, refused
             // with a higher vote, is not): taken as sent when it came, and
@@ -791,7 +827,24 @@ pub(super) fn answer(cluster: &Cluster, msg: Msg, to: NodeId) -> Result<Msg> {
         }
         Msg::Vote { db, group, req } => {
             let raft = consensus(cluster, &db, group, to)?;
-            Msg::VoteOk(cluster.run(async move { raft.vote(req).await })?.map_err(io_err)?)
+            let (began, asked) = (Instant::now(), req.vote);
+            #[cfg(feature = "test-support")]
+            {
+                // (Let go of first: the votes are late side by side.)
+                let late = *cluster.votes_late.lock();
+                std::thread::sleep(late);
+            }
+            let answer = cluster.run(async move { raft.vote(req).await })?.map_err(io_err)?;
+            cluster.story.tell(|| {
+                let (group, by) = (group_name(&db, group), asked.leader_id.node_id);
+                let granted = if answer.vote_granted { "granted" } else { "refused" };
+                format!(
+                    "vote for term {} of {group} served to {by} in {:?}: {granted}",
+                    asked.leader_id.term,
+                    began.elapsed()
+                )
+            });
+            Msg::VoteOk(answer)
         }
         Msg::PreVote { db, group, req } => {
             let raft = consensus(cluster, &db, group, to)?;
@@ -861,7 +914,10 @@ pub(super) fn answer(cluster: &Cluster, msg: Msg, to: NodeId) -> Result<Msg> {
             let nodes = cluster.membership().nodes;
             Msg::NodesAre(nodes.into_iter().chain(cluster.leaving()).collect())
         }
-        Msg::ShardOwners { db, shard } => Msg::Owners(cluster.database(&db)?.owners_of_shard(shard)),
+        Msg::ShardOwners { db, shard } => {
+            let owners = cluster.database(&db)?.owners_of_shard(shard);
+            Msg::Owners { owners, catalog: cluster.catalog_logged(&db)? }
+        }
         Msg::ReadCells { db, cube, coords, sandbox, catalog } => {
             let refs = coords.refs();
             let db = cluster.database(&db)?;

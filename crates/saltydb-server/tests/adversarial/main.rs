@@ -28,6 +28,8 @@ mod concurrency;
 mod corruption;
 mod inputs;
 mod isolation;
+#[path = "../../../saltydb-core/src/test_lateness.rs"]
+mod lateness;
 mod mdx;
 mod processes;
 mod rules;

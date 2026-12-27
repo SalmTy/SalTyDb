@@ -108,7 +108,7 @@ impl Net {
                 match listener.accept() {
                     Ok((s, _)) => {
                         let net = net.clone();
-                        std::thread::spawn(move || net.connection(s, to, target));
+                        saltydb_server::testkit::on_a_thread(move || net.connection(s, to, target));
                     }
                     Err(_) => std::thread::sleep(Duration::from_millis(2)),
                 }
@@ -166,7 +166,7 @@ impl Net {
         }
         for (mut src, mut dst) in [(client.try_clone().unwrap(), server.try_clone().unwrap()), (server, client)] {
             let (net, live) = (self.clone(), live.clone());
-            std::thread::spawn(move || {
+            saltydb_server::testkit::on_a_thread(move || {
                 let _live = live;
                 let _ = src.set_read_timeout(Some(Duration::from_millis(20)));
                 let mut buf = vec![0u8; 64 << 10];
@@ -286,11 +286,15 @@ impl Node {
     #[track_caller]
     fn ok_again(&self, method: &str, path: &str, body: Value) -> Value {
         let deadline = Instant::now() + Duration::from_secs(40);
+        // (Whether an answer before said that it is not known whether the
+        // change was made: it was, where it is refused as made already.)
+        let mut unknown = false;
         loop {
             let (s, v) = self.call(method, path, Some(body.clone()));
-            if (200..300).contains(&s) {
+            if (200..300).contains(&s) || (unknown && s == 400 && v.to_string().contains("already exists")) {
                 return v;
             }
+            unknown |= told(s, &v) == Told::Unknown;
             assert!(s == 503 && Instant::now() < deadline, "{method} {path} on {}: {s} {v}", IDS[self.me]);
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -399,6 +403,12 @@ struct Fleet {
 
 impl Drop for Fleet {
     fn drop(&mut self) {
+        // (Of a test that failed: what every node was at.)
+        if std::thread::panicking() {
+            let up = self.up();
+            let nodes = up.iter().map(|n| (IDS[n.me], &*n.registry));
+            eprintln!("{}", saltydb_server::testkit::cluster_report(nodes));
+        }
         self.stop_all();
         self.net.stop.store(true, Ordering::Relaxed);
         eprintln!("{:>6} ms  {}", self.began.elapsed().as_millis(), std::thread::current().name().unwrap_or("?"));
@@ -732,8 +742,14 @@ impl Fleet {
         found.unwrap()
     }
 
+    /// The shard of a cube, of whichever node has the cube already (made
+    /// through another node, it is not on every one at once).
+    #[track_caller]
     fn shard(&self, cube: &str) -> u32 {
-        self.up()[0].db().model().cube(cube).unwrap().shard()
+        let up = self.up();
+        let known = || up.iter().find_map(|n| n.db().model().cube(cube).ok().map(|c| c.shard()));
+        wait_until("a node that has the cube", || known().is_some());
+        known().unwrap()
     }
 
     /// The running nodes that are not `me`.
@@ -1002,22 +1018,28 @@ fn holds(n: &Node, cube: &str) -> bool {
 
 /// Writers, one through each node of `via`, each writing leaves of its
 /// own (one write each, a few ms apart) from `from` on while `during`
-/// runs and for `tail` ms after: what they were told.
+/// runs, for `tail` ms after, and until so many were made that the test is
+/// one of writes (on a busy machine few are in that time): what they were
+/// told.
 fn storm(fleet: &Fleet, via: &[usize], cube: &str, from: usize, tail: u64, during: impl FnOnce()) -> Ledger {
     let leaves = fleet.leaves.load(Ordering::Relaxed);
     let stop = AtomicBool::new(false);
+    let made = saltydb_server::testkit::Pace::new();
     let writers: Vec<Arc<Node>> = via.iter().map(|i| fleet.n(*i)).collect();
     std::thread::scope(|sc| {
+        let _ends = saltydb_server::testkit::Stops(&stop);
         let hs: Vec<_> = writers
             .iter()
             .enumerate()
             .map(|(w, n)| {
-                let (stop, count) = (&stop, writers.len());
+                let (stop, made, count) = (&stop, &made, writers.len());
                 sc.spawn(move || {
                     let mut ledger = Ledger::default();
                     let mut slot = from + w;
                     while !stop.load(Ordering::Relaxed) && slot < leaves {
-                        ledger.put(n, cube, slot);
+                        if ledger.put(n, cube, slot) == Told::Made {
+                            made.add(1);
+                        }
                         slot += count;
                         std::thread::sleep(Duration::from_millis(6));
                     }
@@ -1027,6 +1049,7 @@ fn storm(fleet: &Fleet, via: &[usize], cube: &str, from: usize, tail: u64, durin
             .collect();
         during();
         std::thread::sleep(Duration::from_millis(tail));
+        made.more_than(50, || hs.iter().all(|h| h.is_finished()));
         stop.store(true, Ordering::Relaxed);
         let mut all = Ledger::default();
         for h in hs {
@@ -1044,6 +1067,7 @@ fn bumps(fleet: &Fleet, via: &[usize], cube: &str, region: &str, tail: u64, duri
     let (made, unknown) = (AtomicU64::new(0), AtomicU64::new(0));
     let runners: Vec<Arc<Node>> = via.iter().map(|i| fleet.n(*i)).collect();
     std::thread::scope(|sc| {
+        let _ends = saltydb_server::testkit::Stops(&stop);
         for n in &runners {
             let (stop, made, unknown) = (&stop, &made, &unknown);
             sc.spawn(move || {
@@ -1561,14 +1585,16 @@ fn many_cell_writes_while_the_leader_stops_are_whole() {
     let leader = fleet.leader(Some(fleet.shard("K0")));
     let via: Vec<Arc<Node>> = fleet.others(leader).iter().map(|i| fleet.n(*i)).collect();
     let stop = AtomicBool::new(false);
+    let so_far = saltydb_server::testkit::Pace::new();
     let mut ledger = Ledger::default();
     let mut groups = 0;
     std::thread::scope(|sc| {
+        let _ends = saltydb_server::testkit::Stops(&stop);
         let hs: Vec<_> = via
             .iter()
             .enumerate()
             .map(|(w, n)| {
-                let stop = &stop;
+                let (stop, so_far) = (&stop, &so_far);
                 sc.spawn(move || {
                     let (mut ledger, mut g) = (Ledger::default(), w);
                     while !stop.load(Ordering::Relaxed) && g < 200 {
@@ -1583,6 +1609,7 @@ fn many_cell_writes_while_the_leader_stops_are_whole() {
                         for slot in g * 5..g * 5 + 5 {
                             ledger.note(slot, s, &b);
                         }
+                        so_far.add(usize::from((200..300).contains(&s)));
                         g += 2;
                         std::thread::sleep(Duration::from_millis(6));
                     }
@@ -1593,6 +1620,7 @@ fn many_cell_writes_while_the_leader_stops_are_whole() {
         std::thread::sleep(Duration::from_millis(300));
         fleet.stop(leader);
         std::thread::sleep(Duration::from_millis(1500));
+        so_far.more_than(10, || hs.iter().all(|h| h.is_finished()));
         stop.store(true, Ordering::Relaxed);
         for h in hs {
             let (l, g) = h.join().unwrap();
@@ -1629,13 +1657,15 @@ fn model_changes_while_the_catalog_leader_stops() {
     let leader = fleet.leader(None);
     let via: Vec<Arc<Node>> = fleet.others(leader).iter().map(|i| fleet.n(*i)).collect();
     let stop = AtomicBool::new(false);
+    let so_far = saltydb_server::testkit::Pace::new();
     let mut answers: Vec<(String, u16, Value)> = Vec::new();
     std::thread::scope(|sc| {
+        let _ends = saltydb_server::testkit::Stops(&stop);
         let hs: Vec<_> = via
             .iter()
             .enumerate()
             .map(|(w, n)| {
-                let stop = &stop;
+                let (stop, so_far) = (&stop, &so_far);
                 sc.spawn(move || {
                     let mut answers = Vec::new();
                     let mut k = 0;
@@ -1643,6 +1673,7 @@ fn model_changes_while_the_catalog_leader_stops() {
                         let name = format!("Depot{w}x{k}");
                         let (s, b) = n.call("POST", "/Dimensions", Some(dim(&name, &["Yard", "Dock", "Shed"])));
                         answers.push((name, s, b));
+                        so_far.add(usize::from(s == 201));
                         k += 1;
                         std::thread::sleep(Duration::from_millis(8));
                     }
@@ -1653,6 +1684,7 @@ fn model_changes_while_the_catalog_leader_stops() {
         std::thread::sleep(Duration::from_millis(300));
         fleet.stop(leader);
         std::thread::sleep(Duration::from_millis(1500));
+        so_far.more_than(10, || hs.iter().all(|h| h.is_finished()));
         stop.store(true, Ordering::Relaxed);
         for h in hs {
             answers.extend(h.join().unwrap());
@@ -1695,16 +1727,19 @@ fn a_clients_reads_never_go_back_while_the_leader_stops() {
     fleet.model(3, 1, 10);
     let leader = fleet.leader(Some(fleet.shard("K0")));
     let node = fleet.n(fleet.others(leader)[0]);
-    let (stop, acked) = (AtomicBool::new(false), AtomicU64::new(0));
+    let (stop, acked, so_far) = (AtomicBool::new(false), AtomicU64::new(0), saltydb_server::testkit::Pace::new());
+    let written = saltydb_server::testkit::Pace::new();
     let (mut reads, mut wrong) = (0, Vec::new());
     std::thread::scope(|sc| {
-        let (node, stop, acked) = (&node, &stop, &acked);
+        let _ends = saltydb_server::testkit::Stops(&stop);
+        let (node, stop, acked, so_far, written) = (&node, &stop, &acked, &so_far, &written);
         sc.spawn(move || {
             let mut v = 0;
             while !stop.load(Ordering::Relaxed) {
                 v += 1;
                 if (200..300).contains(&node.write("K0", "R2", "Units", v as f64).0) {
                     acked.store(v, Ordering::SeqCst);
+                    written.add(1);
                 }
             }
         });
@@ -1715,6 +1750,7 @@ fn a_clients_reads_never_go_back_while_the_leader_stops() {
                 if let Some(v) = node.cell("K0", "R2", "Units") {
                     let v = v.as_f64().unwrap_or(0.0);
                     reads += 1;
+                    so_far.add(1);
                     if v < before || v < last {
                         wrong.push(format!("read {v} after {before} was acknowledged and {last} was read"));
                     }
@@ -1726,6 +1762,8 @@ fn a_clients_reads_never_go_back_while_the_leader_stops() {
         std::thread::sleep(Duration::from_millis(400));
         fleet.stop(leader);
         std::thread::sleep(Duration::from_millis(2000));
+        so_far.more_than(20, || reader.is_finished());
+        written.more_than(0, || reader.is_finished());
         stop.store(true, Ordering::Relaxed);
         (reads, wrong) = reader.join().unwrap();
     });
@@ -2030,6 +2068,7 @@ fn every_node_cut_off_in_turn_under_writers() {
     let mut ledgers = Vec::new();
     let stop = AtomicBool::new(false);
     std::thread::scope(|sc| {
+        let _ends = saltydb_server::testkit::Stops(&stop);
         let fleet = &fleet;
         let hs: Vec<_> = ["K0", "K1", "K2"]
             .into_iter()
@@ -2117,7 +2156,10 @@ fn a_leader_whose_links_go_silent() {
     let leader = fleet.leader(Some(shard));
     let others = fleet.others(leader);
     let mut ledger = storm(&fleet, &others, "K0", 0, 0, || {
-        std::thread::sleep(Duration::from_millis(300));
+        // (After so many writes, not after a time: on a busy machine few
+        // were made in it.)
+        let own = |slot: usize| fleet.n(leader).own("K0", &format!("R{slot}"), "Sales");
+        wait_until("the first writes", || (0..40).filter(|slot| own(*slot) != 0.0).count() > 12);
         for o in &others {
             fleet.stall(leader, *o, true);
         }
@@ -2518,6 +2560,8 @@ fn increments_across_a_snapshot_are_counted_once() {
     fleet.model(3, 1, 10);
     fleet.stop(2);
     let mut counted = bumps(&fleet, &[0, 1], "K0", "R4", 600, || {});
+    // (Enough entries for a snapshot, however few runs came in that time.)
+    Ledger::default().fill_again(&fleet, &[0, 1], "K0", 0..10);
     fleet.purged_shard("K0");
     let more = bumps(&fleet, &[0, 1], "K0", "R4", 800, || {
         std::thread::sleep(Duration::from_millis(100));
@@ -2714,6 +2758,106 @@ fn a_follower_that_never_heard_it_was_voted_out_shuts_its_member_down() {
     assert!(given_up.iter().all(|s| term(*s) == json!(0)), "c's member started again");
 }
 
+/// A node cut off from the others while a node added took a shard of its
+/// over, and which is then given the shard back, deposes nobody: its term is
+/// where it was, and the shard's leader leads on, in the same term, once the
+/// node is back and has the shard. (It had called elections in vain
+/// meanwhile, each in a later term. Given the shard back, it refused the
+/// leader for that, which stepped down.)
+#[test]
+fn a_node_given_a_shard_back_after_it_was_cut_off_deposes_nobody() {
+    let fleet = Fleet::new(3, 3);
+    fleet.model(3, 1, 40);
+    let mut ledger = Ledger::default();
+    ledger.fill_again(&fleet, &[0, 1, 2], "K0", 0..8);
+    let terms = |i: usize| -> Vec<(Value, u64)> {
+        let status = fleet.n(i).status().unwrap_or(Value::Null);
+        let groups = status["Groups"].as_array().into_iter().flatten();
+        groups.map(|g| (g["Shard"].clone(), g["Term"].as_u64().unwrap_or(0))).collect()
+    };
+    fleet.isolate(2);
+    // (It led a group or two: the others elect their leaders.)
+    [None, Some(0), Some(1), Some(2)].into_iter().for_each(|g| {
+        wait_until("a leader among the others", || [0, 1].iter().any(|i| fleet.n(*i).leads(g)));
+    });
+    let cut_off = terms(2);
+    fleet.start(3);
+    let (s, b) = fleet.add_node(0, 3);
+    assert_eq!(s, 204, "{b}");
+    let m = fleet.n(0).registry.cluster().unwrap().membership();
+    let c = m.id_of("c").unwrap();
+    let given_up: Vec<u32> = (0..m.shards.len() as u32).filter(|s| !m.shards[*s as usize].contains(&c)).collect();
+    assert!(!given_up.is_empty(), "c gave no replica up: {m:?}");
+    // (Long enough for several elections.)
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(terms(2), cut_off, "a term of the node that is cut off rose");
+    // d goes, and c has the shard again, from the moment it is back.
+    // (Who leads each of them, in which term: all by a or b, as d is to go.)
+    let led = |i: usize, s: u32| -> Option<(usize, u64)> {
+        let term = |i: usize| terms(i).into_iter().find(|(g, _)| *g == json!(s)).map(|(_, t)| t);
+        fleet.n(i).leads(Some(s)).then(|| term(i)).flatten().map(|t| (i, t))
+    };
+    let leaders = || -> Vec<Option<(usize, u64)>> { given_up.iter().map(|s| led(0, *s).or(led(1, *s))).collect() };
+    let was = leaders();
+    assert!(was.iter().all(Option::is_some), "a shard c gave up is not led by a or b: {given_up:?} {was:?}");
+    fleet.rejoin(2);
+    fleet.n(0).ok_again("POST", "/saltydb.RemoveNode", json!({ "Id": "d" }));
+    fleet.stop(3);
+    let m = fleet.n(0).registry.cluster().unwrap().membership();
+    assert!(given_up.iter().all(|s| m.shards[*s as usize].contains(&c)), "c has not every shard back: {m:?}");
+    fleet.settle();
+    ledger.fill_again(&fleet, &[0, 1, 2], "K0", 8..20);
+    // (Node c has its members of the shards by now: one that calls an
+    // election as it starts has done so.)
+    let c_has = || given_up.iter().all(|s| terms(2).iter().any(|(g, t)| *g == json!(s) && *t > 0));
+    wait_until("c's members of the shards", c_has);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(
+        leaders(),
+        was,
+        "a leader of {given_up:?} was deposed; terms {:?} {:?} {:?}",
+        terms(0),
+        terms(1),
+        terms(2)
+    );
+    ledger.check(&fleet, "K0");
+}
+
+/// A node cut off from the others is removed (the removal does not wait for
+/// it), and hears nothing of it: back in touch, the groups it left keep
+/// their leaders, what it reads is what was acknowledged without it, and it
+/// learns from the others that it was taken out: its members of the groups
+/// are shut down. (They called elections for good.)
+#[test]
+fn a_node_removed_while_it_is_cut_off_leaves_its_groups_once_it_is_back() {
+    let fleet = Fleet::new(4, 3);
+    fleet.model(4, 1, 40);
+    let mut ledger = Ledger::default();
+    ledger.fill_again(&fleet, &[0, 1, 2, 3], "K0", 0..8);
+    let d = fleet.n(3);
+    let terms = |n: &Node| -> Vec<Value> {
+        let status = n.status().unwrap_or(Value::Null);
+        status["Groups"].as_array().into_iter().flatten().map(|g| g["Term"].clone()).collect()
+    };
+    fleet.isolate(3);
+    // (Asked again where a group had no leader yet after the cut.)
+    fleet.n(0).ok_again("POST", "/saltydb.RemoveNode", json!({ "Id": "d" }));
+    ledger.fill_again(&fleet, &[0, 1, 2], "K0", 8..20);
+    assert!(terms(&d).iter().filter(|t| **t != json!(0)).count() > 1, "d has members of its groups: {:?}", terms(&d));
+    let up: Vec<Arc<Node>> = [0, 1, 2].iter().map(|i| fleet.n(*i)).collect();
+    fleet.rejoin(3);
+    wait_until("d's members of the groups to shut down", || {
+        // (The configurations name it: it may ask the shard's leader.)
+        assert_eq!(d.leaves("K0").and_then(|read| ledger.wrong(&read)), None, "read through d");
+        terms(&d).iter().all(|t| *t == json!(0))
+    });
+    let before: Vec<_> = up.iter().map(|n| terms(n)).collect();
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(up.iter().map(|n| terms(n)).collect::<Vec<_>>(), before, "a term moved");
+    fleet.stop(3);
+    ledger.check(&fleet, "K0");
+}
+
 /// A node joins, and the moment the request is answered the node that
 /// led a cube's shard stops: the new node counts for the majority it was
 /// made a voter of, and the three nodes left have every write.
@@ -2875,14 +3019,16 @@ impl Fleet {
 /// `via`, one leaf each, until `during` returns and `tail` ms after.
 fn pairs(fleet: &Fleet, via: &[usize], batch: bool, tail: u64, during: impl FnOnce()) -> Vec<(usize, Told)> {
     let stop = AtomicBool::new(false);
+    let made = saltydb_server::testkit::Pace::new();
     let leaves = fleet.leaves.load(Ordering::Relaxed);
     let nodes: Vec<Arc<Node>> = via.iter().map(|i| fleet.n(*i)).collect();
     std::thread::scope(|sc| {
+        let _ends = saltydb_server::testkit::Stops(&stop);
         let hs: Vec<_> = nodes
             .iter()
             .enumerate()
             .map(|(w, n)| {
-                let (stop, count) = (&stop, nodes.len());
+                let (stop, made, count) = (&stop, &made, nodes.len());
                 sc.spawn(move || {
                     let mut told = Vec::new();
                     let mut k = w;
@@ -2909,6 +3055,7 @@ fn pairs(fleet: &Fleet, via: &[usize], batch: bool, tail: u64, during: impl FnOn
                                 _ => Told::Unknown,
                             }
                         };
+                        made.add(usize::from(t == Told::Made));
                         told.push((k, t));
                         k += count;
                         std::thread::sleep(Duration::from_millis(5));
@@ -2919,6 +3066,7 @@ fn pairs(fleet: &Fleet, via: &[usize], batch: bool, tail: u64, during: impl FnOn
             .collect();
         during();
         std::thread::sleep(Duration::from_millis(tail));
+        made.more_than(12, || hs.iter().all(|h| h.is_finished()));
         stop.store(true, Ordering::Relaxed);
         hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
     })
@@ -2975,6 +3123,7 @@ fn the_node_running_transactions_over_two_shards_is_killed() {
     let made = AtomicUsize::new(0);
     let mut told = Vec::new();
     std::thread::scope(|sc| {
+        let _ends = saltydb_server::testkit::Stops(&stop);
         let (node, stop, made) = (&node, &stop, &made);
         let h = sc.spawn(move || {
             let mut told = Vec::new();
@@ -3032,14 +3181,16 @@ fn failed_runs_over_two_shards_leave_nothing_while_a_leader_is_cut_off() {
     let victim = fleet.two_shards();
     let shard = fleet.shard("K1");
     let stop = AtomicBool::new(false);
+    let so_far = saltydb_server::testkit::Pace::new();
     let nodes = fleet.up();
     let mut ran = 0;
     std::thread::scope(|sc| {
+        let _ends = saltydb_server::testkit::Stops(&stop);
         let hs: Vec<_> = nodes
             .iter()
             .enumerate()
             .map(|(w, n)| {
-                let stop = &stop;
+                let (stop, so_far) = (&stop, &so_far);
                 sc.spawn(move || {
                     let mut k = w;
                     while !stop.load(Ordering::Relaxed) && k < 300 {
@@ -3050,6 +3201,7 @@ fn failed_runs_over_two_shards_leave_nothing_while_a_leader_is_cut_off() {
                             b["ProcessExecuteStatusCode"] != "CompletedSuccessfully",
                             "a run that fails said it completed: {s} {b}"
                         );
+                        so_far.add(1);
                         k += 3;
                     }
                     k / 3
@@ -3061,6 +3213,7 @@ fn failed_runs_over_two_shards_leave_nothing_while_a_leader_is_cut_off() {
         wait_until("a leader among the others", || fleet.others(victim).iter().any(|o| fleet.n(*o).leads(Some(shard))));
         fleet.rejoin(victim);
         std::thread::sleep(Duration::from_millis(500));
+        so_far.more_than(12, || hs.iter().all(|h| h.is_finished()));
         stop.store(true, Ordering::Relaxed);
         ran = hs.into_iter().map(|h| h.join().unwrap()).sum();
     });
@@ -3086,13 +3239,15 @@ fn a_model_change_and_a_cell_write_in_one_transaction_while_the_catalog_leader_s
     let leader = fleet.leader(None);
     let via: Vec<Arc<Node>> = fleet.others(leader).iter().map(|i| fleet.n(*i)).collect();
     let stop = AtomicBool::new(false);
+    let so_far = saltydb_server::testkit::Pace::new();
     let mut told: Vec<(usize, Told)> = Vec::new();
     std::thread::scope(|sc| {
+        let _ends = saltydb_server::testkit::Stops(&stop);
         let hs: Vec<_> = via
             .iter()
             .enumerate()
             .map(|(w, n)| {
-                let stop = &stop;
+                let (stop, so_far) = (&stop, &so_far);
                 sc.spawn(move || {
                     let mut told = Vec::new();
                     let mut k = w;
@@ -3107,6 +3262,7 @@ fn a_model_change_and_a_cell_write_in_one_transaction_while_the_catalog_leader_s
                         let made = s == 200
                             && b["responses"].as_array().is_some_and(|r| r.len() == 2 && r[0]["status"] == 201 && r[1]["status"] == 204);
                         told.push((k, if made { Told::Made } else { Told::Unknown }));
+                        so_far.add(usize::from(made));
                         k += 2;
                         std::thread::sleep(Duration::from_millis(10));
                     }
@@ -3117,6 +3273,7 @@ fn a_model_change_and_a_cell_write_in_one_transaction_while_the_catalog_leader_s
         std::thread::sleep(Duration::from_millis(300));
         fleet.stop(leader);
         std::thread::sleep(Duration::from_millis(1500));
+        so_far.more_than(5, || hs.iter().all(|h| h.is_finished()));
         stop.store(true, Ordering::Relaxed);
         told = hs.into_iter().flat_map(|h| h.join().unwrap()).collect();
     });
@@ -3365,12 +3522,30 @@ fn a_node_stopped_while_it_installs_a_snapshot_of_runs_starts_again() {
     // The node starts, and stops when it has begun to write run files
     // (the list of those no checkpoint names is written first, and removed
     // once a checkpoint names them).
+    // That list is there for some milliseconds: where this thread did not
+    // run in them the node is done, and is put back to where it was.
     let mark = fleet.folder(2).join("runs.unnamed");
-    fleet.start(2);
-    let began = Instant::now();
-    while !mark.exists() {
-        assert!(began.elapsed() < Duration::from_secs(30), "the node wrote no run file");
-        std::thread::yield_now();
+    let was = tempfile::tempdir().unwrap();
+    copy_dir(&fleet.folder(2), was.path()).unwrap();
+    let started_until_marked = || {
+        let node = fleet.start(2);
+        let began = Instant::now();
+        while !mark.exists() {
+            assert!(began.elapsed() < Duration::from_secs(30), "the node wrote no run file");
+            if node.db().model().cube("Grid").is_ok() && own(&node) == CellValue::Number(5005.0) && !mark.exists() {
+                return false;
+            }
+            std::thread::yield_now();
+        }
+        true
+    };
+    let mut tries = 1;
+    while !started_until_marked() {
+        tries += 1;
+        assert!(tries <= 20, "the node was done each time before it was seen to begin");
+        fleet.stop(2);
+        std::fs::remove_dir_all(fleet.folder(2)).unwrap();
+        copy_dir(was.path(), &fleet.folder(2)).unwrap();
     }
     fleet.slots[2].lock().unwrap().take().unwrap().halt();
     // (Whatever of the stopped node was still at work has ended.)

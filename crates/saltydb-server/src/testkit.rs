@@ -488,3 +488,159 @@ pub mod http {
         }
     }
 }
+
+/// Runs `job` on a thread of this process that is used again (the relays
+/// between a test's nodes: see `crate::thread_pool`).
+pub fn on_a_thread(job: impl FnOnce() + Send + 'static) {
+    static THREADS: std::sync::OnceLock<Arc<crate::thread_pool::Threads>> = std::sync::OnceLock::new();
+    let threads =
+        THREADS.get_or_init(|| crate::thread_pool::Threads::new("test-relay", std::time::Duration::from_secs(30)));
+    threads.run(job).expect("a thread of a relay");
+}
+
+/// Tells the threads of a scope to stop as it ends, by a panic too. (A wait
+/// that ran out beside writers that go on until told left them running, for
+/// minutes, and with them the test: its message was never seen.)
+pub struct Stops<'a>(pub &'a std::sync::atomic::AtomicBool);
+
+impl Drop for Stops<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The longest a cluster that has a majority may stand still: no change of
+/// any writer made, whatever leader stopped or was cut off. An election is
+/// called 0.75 to 1 s after the last word of a leader, up to 4 s later where
+/// elections failed before, and the first change through a new leader waits
+/// for a node that is gone (1 s) or silent (3 s): 8 s (see
+/// `docs/design/sharding.md`, "Consensus and failover"); the rest is room for
+/// a machine with too much to do.
+pub const STANDS_STILL: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// The changes a test's writers have made so far, and when: whether there
+/// were enough of them for the test to be about anything, and whether they
+/// stood still for longer than a change of leaders takes.
+pub struct Pace {
+    began: std::time::Instant,
+    made: std::sync::Mutex<Vec<std::time::Instant>>,
+}
+
+impl Default for Pace {
+    fn default() -> Pace {
+        Pace::new()
+    }
+}
+
+impl Pace {
+    pub fn new() -> Pace {
+        Pace { began: std::time::Instant::now(), made: Default::default() }
+    }
+
+    /// So many more were made just now.
+    pub fn add(&self, count: usize) {
+        let now = std::time::Instant::now();
+        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        made.extend(std::iter::repeat_n(now, count));
+    }
+
+    fn count(&self) -> usize {
+        self.made.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// The longest time without a change made, up to now.
+    pub fn stood_still(&self) -> std::time::Duration {
+        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        made.push(std::time::Instant::now());
+        made.sort();
+        let before = std::iter::once(self.began).chain(made.iter().copied());
+        made.iter().zip(before).map(|(at, before)| at.saturating_duration_since(before)).max().unwrap_or_default()
+    }
+
+    /// Waits until the writers have made more than `count` changes, for 40 s
+    /// at most or until they are `done`: how many are made in a fixed time
+    /// goes by what else the machine does, and a test that needs some of them
+    /// to be about anything had too few on a busy one. And until one was made
+    /// after this was asked: what went on before is over by then, and enough
+    /// may have been made before it. Fails where nothing was made for longer
+    /// than `STANDS_STILL` meanwhile, or since the writers began. (Waited for
+    /// alone, writes that stood still for 30 s after a leader change were
+    /// enough in the end.)
+    #[track_caller]
+    pub fn more_than(&self, count: usize, done: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(40);
+        let before = self.count();
+        while (self.count() <= count || self.count() == before) && !done() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let still = self.stood_still();
+        eprintln!("{} made in {:?}, the longest time without one {still:?}", self.count(), self.began.elapsed());
+        assert!(still < STANDS_STILL, "nothing was made for {still:?} (of {} in all)", self.count());
+    }
+}
+
+/// What every node of a cluster is at, for the message of a test that
+/// failed: each group's state, leader, term and positions, what the node
+/// went through lately (terms, votes and connections, each with the time it
+/// took), and how late this process's own threads and timers are now (an
+/// election has 250 to 500 ms: later than that, no leader is elected).
+pub fn cluster_report<'a>(nodes: impl IntoIterator<Item = (&'a str, &'a Registry)>) -> String {
+    use std::fmt::Write as _;
+    use std::time::{Duration, Instant};
+    let asked = Instant::now();
+    let thread = std::thread::spawn(move || asked.elapsed()).join().unwrap_or_default();
+    let slept = Instant::now();
+    std::thread::sleep(Duration::from_millis(10));
+    let late = slept.elapsed().saturating_sub(Duration::from_millis(10));
+    let mut out = format!("a thread begins {thread:?} late in this process, a sleep of 10 ms ends {late:?} late\n");
+    for (name, r) in nodes {
+        let Some(c) = r.cluster() else { continue };
+        let waits = if c.held().number == 0 { c.waiting() } else { String::new() };
+        let _ = writeln!(out, "node {name} is {:?} {waits}", c.held());
+        for db in r.databases() {
+            let applied: Vec<u64> = (0..c.membership().shards.len() as u32).map(|s| db.applied_lsn(Some(s))).collect();
+            let at = (db.visible_catalog(), applied, db.prepared_transactions());
+            let _ = writeln!(out, "its catalog, shards and prepared transactions are at {at:?}");
+            out += &c.consensus_report(db.name());
+        }
+    }
+    out
+}
+
+/// A wait that fails beside threads that go on until told ends them.
+#[test]
+fn a_wait_that_fails_stops_the_threads_beside_it() {
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let began = std::time::Instant::now();
+    let failed = std::panic::catch_unwind(|| {
+        std::thread::scope(|s| {
+            let _ends = Stops(&stop);
+            s.spawn(|| {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) && began.elapsed().as_secs() < 30 {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            });
+            // (Not told to the hook, by which another test counts the panics.)
+            std::panic::resume_unwind(Box::new("the wait ran out"));
+        })
+    });
+    assert!(failed.is_err() && began.elapsed().as_secs() < 20, "{:?}", began.elapsed());
+}
+
+/// The longest time without a change made counts from the start, between two,
+/// and since the last.
+#[test]
+fn writers_that_stand_still_are_seen() {
+    use std::time::{Duration, Instant};
+    let now = Instant::now();
+    let ago = |seconds: u64| now - Duration::from_secs(seconds);
+    let still = |began: u64, made: &[u64]| {
+        let made = std::sync::Mutex::new(made.iter().map(|s| ago(*s)).collect());
+        Pace { began: ago(began), made }.stood_still().as_secs()
+    };
+    assert_eq!([still(9, &[2, 1]), still(9, &[1, 8]), still(9, &[8, 6]), still(9, &[])], [7, 7, 6, 9]);
+    let pace = Pace { began: ago(30), made: std::sync::Mutex::new(vec![ago(30), now]) };
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pace.more_than(1, || true))).is_err());
+    let pace = Pace { began: ago(30), made: std::sync::Mutex::new(vec![ago(15), now]) };
+    pace.more_than(1, || true);
+}

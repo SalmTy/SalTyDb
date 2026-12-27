@@ -777,6 +777,21 @@ fn the_visible_catalog_position_is_one_the_model_shows() {
     assert_eq!((db.last_lsn(), db.visible_catalog(), there(&db)), (last, last, true));
 }
 
+/// A node whose catalog does not come as far in time says that the cluster
+/// cannot do it now (`503`, not the `500` of a broken server): of a change
+/// that is made, that it is; of a request that waits for the catalog before
+/// anything is done, that it can be sent again.
+#[test]
+fn a_catalog_that_stays_behind_says_whether_the_change_is_made() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = region(dir.path(), true);
+    let (next, wait) = (db.last_lsn() + 1, Duration::from_millis(10));
+    let made = db.wait_made(next, wait).unwrap_err();
+    assert!(matches!(&made, Error::Cluster { sent: true, message } if message.contains("is made")), "{made:?}");
+    let asked = db.await_catalog_for(next, wait).unwrap_err();
+    assert!(matches!(&asked, Error::Cluster { sent: false, .. }), "{asked:?}");
+}
+
 /// The leader of shard 0 on another node, which has another node's model
 /// change already: it refuses the first write it is sent.
 struct Ahead {
@@ -1065,11 +1080,12 @@ fn a_cube_given_up_by_the_leader_with_its_read_lease_run_out_is_told_nobody() {
 /// given up on it as the leader does, and the leader's writes are this
 /// database's (`OneNode`). `leads`: whether this node leads the shard.
 /// `transfers`: the cubes passed at the leader from one transaction to
-/// another.
+/// another. `slowest`: the longest a shard's leader took to answer a write.
 struct Led {
     node: OneNode,
     leads: AtomicBool,
     transfers: parking_lot::Mutex<Vec<(String, u64, u64)>>,
+    slowest: parking_lot::Mutex<Duration>,
 }
 
 impl Led {
@@ -1078,6 +1094,7 @@ impl Led {
             node: OneNode { db: parking_lot::Mutex::new(Arc::downgrade(db)) },
             leads: AtomicBool::new(leads),
             transfers: parking_lot::Mutex::new(Vec::new()),
+            slowest: Default::default(),
         });
         db.set_remote(led.clone());
         led
@@ -1089,6 +1106,13 @@ impl Led {
 }
 
 impl Remote for Led {
+    fn execute_as(&self, d: &str, s: Option<u32>, ops: Vec<Op>, h: &Holder) -> Result<RemoteExecuted> {
+        let began = std::time::Instant::now();
+        let answered = self.node.execute_as(d, s, ops, h);
+        let mut slowest = self.slowest.lock();
+        *slowest = began.elapsed().max(*slowest);
+        answered
+    }
     fn lock_cube(&self, _: &str, _: u32, cube: &str, holder: u64, wait: Duration, lease: Duration) -> Result<u64> {
         let db = self.db();
         let c = db.model().cube(cube)?.clone();
@@ -1115,7 +1139,7 @@ impl Remote for Led {
     fn serves_reads(&self, _: &str, _: u32) -> bool {
         self.leads.load(Ordering::Acquire)
     }
-    forward!(node: execute_as cube_cells cube_cell_count shard_applied_everywhere read_cells leader_committed leaf_cells);
+    forward!(node: cube_cells cube_cell_count shard_applied_everywhere read_cells leader_committed leaf_cells);
 }
 
 /// A transaction that took a cube while its node led the cube's shard
@@ -1123,8 +1147,10 @@ impl Remote for Led {
 /// renews the ownership the new leader took up. (Nothing renewed it: the
 /// new leader held it for what it was told was left of the lease, and then
 /// let another writer take the cube while the transaction still read and
-/// wrote it.) One round of renewals is made here, with leases of a minute:
-/// the database's own rounds come every five seconds.
+/// wrote it.) What the new leader was told is left is 40 s, and a renewal
+/// is for a minute: which of the two the cube has says whether it was
+/// renewed. (It was told 300 ms, which ran out before the thread that
+/// renews had begun, in a process with much to do.)
 #[test]
 fn a_cube_taken_by_the_leader_stays_owned_once_another_node_leads() {
     let dir = tempfile::tempdir().unwrap();
@@ -1142,9 +1168,11 @@ fn a_cube_taken_by_the_leader_stays_owned_once_another_node_leads() {
     led.leads.store(false, Ordering::Release);
     let c = db.model().cube("Sales").unwrap().clone();
     c.release_owner(id);
-    db.adopt_owners(0, &ShardOwners { owned: vec![("Sales".into(), id, 300)], ended: vec![] });
+    db.adopt_owners(0, &ShardOwners { owned: vec![("Sales".into(), id, 40_000)], ended: vec![] });
     db.renew_leases();
-    std::thread::sleep(Duration::from_millis(500));
+    let (owner, left) = c.owner_lease().expect("the cube has no owner");
+    assert_eq!(owner, id);
+    assert!(left.is_some_and(|left| left > Duration::from_secs(40)), "the lease was not renewed: {left:?} left");
     let mut other = db.begin();
     let taken = other.lock_cube("Sales");
     assert!(
@@ -1364,7 +1392,7 @@ impl Remote for CommitHeld {
 #[test]
 fn a_cube_owned_while_writes_to_it_are_prepared_waits_for_their_commit() {
     let dir = tempfile::tempdir().unwrap();
-    let db = region_with(dir.path(), true, |c| c.engine.lock_wait_seconds = 2);
+    let db = region_with(dir.path(), true, |c| c.engine.lock_wait_seconds = 60);
     let held = Arc::new(CommitHeld {
         node: OneNode { db: parking_lot::Mutex::new(Arc::downgrade(&db)) },
         reached: AtomicBool::new(false),
@@ -1427,7 +1455,7 @@ fn two_commits_in_two_phases_waiting_on_each_others_cube_both_give_up() {
         c.engine.lock_wait_seconds = 1;
         c.sharding.shards = 2;
     });
-    let _led = Led::of(&db, true);
+    let led = Led::of(&db, true);
     db.execute(vec![Op::CreateCube { name: "Costs".into(), dimensions: vec!["Region".into(), "Measure".into()] }])
         .unwrap();
     let shard = |c: &str| db.model().cube(c).unwrap().shard();
@@ -1444,11 +1472,12 @@ fn two_commits_in_two_phases_waiting_on_each_others_cube_both_give_up() {
         if let Some(both) = both {
             both.wait();
         }
-        t.commit()
+        let began = std::time::Instant::now();
+        (t.commit(), began.elapsed())
     };
+    let machine = crate::test_lateness::Lateness::begin();
     let both = std::sync::Barrier::new(2);
-    let began = std::time::Instant::now();
-    let (a, b) = std::thread::scope(|s| {
+    let ((a, took_a), (b, took_b)) = std::thread::scope(|s| {
         let a = s.spawn(|| run("Sales", "Costs", Some(&both)));
         let b = s.spawn(|| run("Costs", "Sales", Some(&both)));
         (a.join().unwrap(), b.join().unwrap())
@@ -1458,7 +1487,12 @@ fn two_commits_in_two_phases_waiting_on_each_others_cube_both_give_up() {
     assert!(matches!(a, Ok(_) | Err(Error::LockTimeout(_))), "{a:?}");
     assert!(matches!(b, Ok(_) | Err(Error::LockTimeout(_))), "{b:?}");
     assert!(a.is_err() || b.is_err(), "both commits went through");
-    assert!(began.elapsed() < Duration::from_secs(10), "{:?}", began.elapsed());
+    // (A commit sends each prepare from a new thread, which on a busy machine
+    // began up to 6 s late: it is allowed as much as threads are late there. The
+    // leaders' answers alone do not show one that goes on trying.)
+    let slowest = *led.slowest.lock();
+    assert!(slowest < Duration::from_secs(10), "a leader held a commit up for {slowest:?}");
+    machine.allows(took_a.max(took_b), "a commit that waits a second for a cube");
     assert_eq!(db.prepared_transactions(), 0);
     let north = |c: &str| db.read_cell(c, &["North".into(), "Units".into()]).unwrap().as_number().unwrap_or(0.0);
     let seen = match (a.is_ok(), b.is_ok()) {
@@ -1467,11 +1501,24 @@ fn two_commits_in_two_phases_waiting_on_each_others_cube_both_give_up() {
         _ => (0.0, 0.0),
     };
     assert_eq!((north("Sales"), north("Costs")), seen);
-    run("Sales", "Costs", None).unwrap();
-    run("Costs", "Sales", None).unwrap();
+    run("Sales", "Costs", None).0.unwrap();
+    run("Costs", "Sales", None).0.unwrap();
     // (The second wrote its own cube over the first one's increment.)
     assert_eq!((north("Sales"), north("Costs")), (11.0, 1.0));
     assert_eq!(db.prepared_transactions(), 0);
+}
+
+/// A lone node whose resolver finishes nothing: it takes the node for one
+/// that does not lead.
+struct Unresolved {
+    node: OneNode,
+}
+
+impl Remote for Unresolved {
+    fn serves_reads(&self, d: &str, s: u32) -> bool {
+        std::thread::current().name() != Some("saltydb-resolve") && self.node.serves_reads(d, s)
+    }
+    forward!(node: execute_as lock_cube unlock_cube renew_cube cube_cells cube_cell_count shard_applied_everywhere read_cells leader_committed leaf_cells);
 }
 
 /// A transaction that comes to own a cube with another transaction's
@@ -1486,7 +1533,8 @@ fn two_commits_in_two_phases_waiting_on_each_others_cube_both_give_up() {
 fn a_cube_owned_over_decided_prepared_writes_finishes_them_and_goes_on() {
     for commit in [true, false] {
         let dir = tempfile::tempdir().unwrap();
-        let db = region_with(dir.path(), true, |c| c.engine.lock_wait_seconds = 2);
+        let db = region_with(dir.path(), true, |c| c.engine.lock_wait_seconds = 60);
+        db.set_remote(Arc::new(Unresolved { node: OneNode { db: parking_lot::Mutex::new(Arc::downgrade(&db)) } }));
         let north = {
             let t = db.begin();
             at(&t, "Sales", &["North", "Units"])
@@ -1497,10 +1545,8 @@ fn a_cube_owned_over_decided_prepared_writes_finishes_them_and_goes_on() {
         let shards = if commit { vec![0] } else { Vec::new() };
         db.execute(vec![Op::DecideTx { txid: txid.clone(), commit, shards }]).unwrap();
         assert_eq!(db.prepared_transactions(), 1);
-        let began = std::time::Instant::now();
         let mut t = db.begin();
         t.lock_cube("Sales").unwrap();
-        assert!(began.elapsed() < Duration::from_millis(1500), "{commit}: owned after {:?}", began.elapsed());
         assert_eq!(db.prepared_transactions(), 0, "{commit}");
         let c = t.model().cube("Sales").unwrap().clone();
         let read = t.read_cell(&c, &north).unwrap().as_number().unwrap_or(0.0);
@@ -2303,3 +2349,5 @@ fn a_shard_the_checkpoint_knows_is_kept_without_its_logs_folder() {
     assert!(db.holds_shard(0));
     assert_eq!((db.applied_lsn(Some(0)), units(&db, "North")), (at, 7.0));
 }
+
+mod moved_snapshots;

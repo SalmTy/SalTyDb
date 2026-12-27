@@ -65,6 +65,10 @@ impl From<Appended> for AppendResult<TypeConfig> {
     }
 }
 
+/// How long a node's answer to a consensus message is waited for, in election
+/// timeouts (1 second by default; to a vote: see `elections::vote_for`).
+const ANSWER_FOR: u32 = 4;
+
 /// A transfer's number: no other transfer of this node, nor one of
 /// another, has it.
 fn transfer_id(me: NodeId) -> u64 {
@@ -74,10 +78,13 @@ fn transfer_id(me: NodeId) -> u64 {
 }
 
 impl Net {
-    /// Sends a consensus message and waits for its reply as long as the
-    /// sender itself does (a thread must not stay parked on a node that
-    /// has stopped answering); `take` takes the reply (`None`: one it does
-    /// not expect). The node is unreachable where it does not answer so.
+    /// Sends a consensus message and waits for its reply for some election
+    /// timeouts (a thread must not stay parked on a node that has stopped
+    /// answering, and a node that is late has its connection kept: given up
+    /// after the 100 ms of a heartbeat, each cost the two nodes a new
+    /// connection and a thread, which made them later); `take` takes the
+    /// reply (`None`: one it does not expect). The node is unreachable where
+    /// it does not answer so.
     async fn ask<T>(
         &self,
         msg: Msg,
@@ -85,13 +92,71 @@ impl Net {
         take: impl FnOnce(Msg) -> Option<T>,
     ) -> std::result::Result<T, Unreachable<TypeConfig>> {
         let cluster = self.cluster.upgrade().ok_or_else(|| unreachable("cluster stopped"))?;
-        let (target, limit) = (self.target, option.hard_ttl().max(Duration::from_millis(200)));
-        let reply = tokio::task::spawn_blocking(move || cluster.call(target, &msg, true, Wait::For(limit)))
-            .await
-            .map_err(unreachable)?
-            .map_err(unreachable)?;
+        let timeout = Duration::from_millis(cluster.config.election_timeout_ms);
+        let patience = match msg {
+            Msg::Vote { .. } | Msg::PreVote { .. } => {
+                let saved = cluster.logs.lock().get(&(self.db.clone(), self.group)).map(|log| log.vote_saved_in());
+                elections::vote_for(timeout, saved.unwrap_or_default())
+            }
+            _ => timeout * ANSWER_FOR,
+        };
+        let (target, limit) = (self.target, option.hard_ttl().max(patience));
+        let vote = match &msg {
+            Msg::Vote { req, .. } | Msg::PreVote { req, .. } => Some(format!(
+                "{} for term {} of {}",
+                msg.kind(),
+                req.vote.leader_id.term,
+                group_name(&self.db, self.group)
+            )),
+            _ => None,
+        };
+        let asked = Instant::now();
+        let reply = tokio::task::spawn_blocking(move || {
+            let began = asked.elapsed();
+            let reply = cluster.call(target, &msg, true, Wait::For(limit));
+            if let Some(vote) = vote {
+                cluster.story.tell(|| {
+                    let how = reply.as_ref().map_or_else(
+                        |e| e.to_string(),
+                        |r| match r {
+                            Msg::VoteOk(r) if r.vote_granted => "granted".into(),
+                            r => format!("{r:?}"),
+                        },
+                    );
+                    format!(
+                        "{vote} asked of {target}: its thread began after {began:?}, answered after {:?}: {how}",
+                        asked.elapsed()
+                    )
+                });
+            }
+            reply
+        })
+        .await
+        .map_err(unreachable)?
+        .map_err(unreachable)?;
         let kind = reply.kind();
         take(reply).ok_or_else(|| unreachable(format!("unexpected reply {kind}")))
+    }
+
+    /// Asks the node for its vote, once it has answered the one asked of it
+    /// for this group before (see `elections`).
+    async fn ask_vote(&self, msg: Msg, option: &RPCOption) -> std::result::Result<VoteResponse<TypeConfig>, RpcErr> {
+        let cluster = self.cluster.upgrade().ok_or_else(|| unreachable("cluster stopped"))?;
+        let of = (self.db.clone(), self.group, self.target);
+        let campaign = cluster.campaigns.lock().get(&(self.db.clone(), self.group)).cloned();
+        let request = match &msg {
+            Msg::Vote { req, .. } => Some(req.clone()),
+            _ => None,
+        };
+        let asked = cluster.votes.one(of, self.ask(msg, option, vote_ok));
+        drop(cluster);
+        let answered = asked.await.unwrap_or_else(|| Err(unreachable("a later election asks for the vote")));
+        if let (Some(campaign), Some(request), Ok(answer)) = (campaign, request, &answered) {
+            if elections::is_ahead(&request, answer) {
+                campaign.ahead.notify_one();
+            }
+        }
+        answered.map_err(RPCError::Unreachable)
     }
 }
 
@@ -125,8 +190,7 @@ impl RaftNetworkV2<TypeConfig> for Net {
         rpc: VoteRequest<TypeConfig>,
         option: RPCOption,
     ) -> std::result::Result<VoteResponse<TypeConfig>, RpcErr> {
-        let msg = Msg::Vote { db: self.db.clone(), group: self.group, req: rpc };
-        self.ask(msg, &option, vote_ok).await.map_err(RPCError::Unreachable)
+        self.ask_vote(Msg::Vote { db: self.db.clone(), group: self.group, req: rpc }, &option).await
     }
 
     /// Whether the node would vote for this one, asked without raising
@@ -136,8 +200,7 @@ impl RaftNetworkV2<TypeConfig> for Net {
         rpc: VoteRequest<TypeConfig>,
         option: RPCOption,
     ) -> std::result::Result<VoteResponse<TypeConfig>, RpcErr> {
-        let msg = Msg::PreVote { db: self.db.clone(), group: self.group, req: rpc };
-        self.ask(msg, &option, vote_ok).await.map_err(RPCError::Unreachable)
+        self.ask_vote(Msg::PreVote { db: self.db.clone(), group: self.group, req: rpc }, &option).await
     }
 
     /// A leader hands the group over: a leader that a change of members

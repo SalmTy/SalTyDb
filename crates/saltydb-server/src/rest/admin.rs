@@ -260,7 +260,7 @@ pub(super) fn cluster_action(db: &mut dyn Backend, name: &str, call: &Call<'_>) 
         let apply = body.get("Apply").and_then(Value::as_bool).unwrap_or(false);
         // (Planned from where the cubes are, not from where they were.)
         if let Some(cluster) = &svc.cluster {
-            cluster.catch_up_catalog(&database);
+            cluster.catch_up_catalog(&database)?;
         }
         let moves = database.rebalance(apply)?;
         let value: Vec<Value> =

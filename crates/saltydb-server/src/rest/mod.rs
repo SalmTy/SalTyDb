@@ -1358,7 +1358,11 @@ fn collection_context_path(parent: &Option<Node>, name: &str) -> String {
 /// (or names as new what it still holds) is answered again where its
 /// catalog was behind: a cube made through another node a moment before was
 /// not found here until the change came, an edge to an element made so was
-/// refused, and so was a view of a name freed so as taken.
+/// refused, and so was a view of a name freed so as taken. Where the catalog
+/// is still behind the others' after that wait, the refusal is no answer: the
+/// request is answered 503, nothing of it done, to be sent again. (It was
+/// told that a view was there which another node had deleted, while the
+/// catalog's group was without a leader for longer than the wait.)
 pub fn dispatch(db: &mut dyn Backend, svc: &Services, req: &Request) -> Reply {
     // (A node alone has nothing to be behind; a transaction goes on with
     // the model it began with. A request not found has changed nothing.)
@@ -1376,7 +1380,17 @@ pub fn dispatch(db: &mut dyn Backend, svc: &Services, req: &Request) -> Reply {
     }
     match behind {
         Some((cluster, own, from)) if not_found(&reply, req) => {
-            cluster.catch_up_catalog(&own);
+            if let Err(e) = cluster.catch_up_catalog(&own) {
+                let why = match e {
+                    Error::Cluster { message, .. } => message,
+                    e => e.to_string(),
+                };
+                return Reply::error(
+                    503,
+                    "503",
+                    format!("This node's model is behind the other nodes' ({why}): what the request names may be there, or gone, by now. Nothing was done; send it again."),
+                );
+            }
             if own.visible_catalog() == from {
                 return reply;
             }

@@ -8,6 +8,7 @@ use super::image_tests::{bare_header, end_of, frames_of, image_of, load, small_i
 use super::*;
 use crate::store::CellStore;
 use crate::test_alloc::peak_of;
+use crate::test_panics::Quiet;
 
 /// Encodes, decodes and encodes again: the cells encoded, the same bytes.
 fn round(cube: u32, arity: usize, coords: &[ElementId], values: &[f64]) -> Vec<u8> {
@@ -284,8 +285,7 @@ fn numbers_frames_that_say_more_than_they_can_hold_are_refused_without_room_made
 fn every_frame_cut_or_damaged_under_a_right_checksum_is_refused_or_read() {
     let (image, caps) = small_image();
     let frames = frames_of(&image);
-    let hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(|_| {}));
+    let quiet = Quiet::begin();
     let mut panics = Vec::new();
     let mut tried = 0usize;
     let mut kinds = std::collections::BTreeSet::new();
@@ -323,7 +323,7 @@ fn every_frame_cut_or_damaged_under_a_right_checksum_is_refused_or_read() {
             }
         }
     }
-    std::panic::set_hook(hook);
+    drop(quiet);
     assert!(panics.is_empty(), "{} of {tried}: {:#?}", panics.len(), &panics[..panics.len().min(20)]);
     for k in [HEADER, CATALOG, LAYOUT, RUN, COUNT, NUMBERS, CELLS, END] {
         assert!(kinds.contains(&k), "kind {k} in {kinds:?}");

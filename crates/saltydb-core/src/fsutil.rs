@@ -119,14 +119,20 @@ mod tests {
         let held = File::open(&to).unwrap();
         #[cfg(windows)]
         assert!(std::fs::rename(&from, &to).is_err(), "a held file is renamed over: the test tells nothing");
-        let began = std::time::Instant::now();
+        // (The holder's thread runs before the file is renamed: begun late,
+        // on a busy machine, it held the file for longer than the second a
+        // rename waits.)
+        let (runs, running) = std::sync::mpsc::channel();
         let holder = std::thread::spawn(move || {
+            runs.send(()).unwrap();
             std::thread::sleep(std::time::Duration::from_millis(200));
             drop(held);
         });
+        running.recv().unwrap();
+        let began = std::time::Instant::now();
         rename_over(&from, &to).unwrap();
         #[cfg(windows)]
-        assert!(began.elapsed() >= std::time::Duration::from_millis(150), "{:?}", began.elapsed());
+        assert!(began.elapsed() >= std::time::Duration::from_millis(100), "{:?}", began.elapsed());
         let _ = began;
         holder.join().unwrap();
         assert_eq!(std::fs::read(&to).unwrap(), b"newer");

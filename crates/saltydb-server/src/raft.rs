@@ -27,7 +27,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::ops::{Bound, RangeBounds};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use futures_util::{Stream, TryStreamExt};
@@ -822,6 +822,9 @@ struct LogInner {
     last_log_id: Option<LogId>,
     last_purged: Option<LogId>,
     vote: Option<Vote>,
+    /// How many times a vote was saved, and how long the last and the
+    /// slowest took.
+    vote_saves: (u64, std::time::Duration, std::time::Duration),
     committed: Option<LogId>,
     sync: bool,
     /// The most recent entries, contiguous by index, each with its size in
@@ -856,6 +859,11 @@ pub struct LogStore {
     purging: Arc<Mutex<Purging>>,
     /// `Purging::holding`, read without its lock.
     holding: Arc<AtomicBool>,
+    /// See `vote_saved_in`.
+    vote_saved_in: Arc<AtomicU64>,
+    /// See `save_votes_after`.
+    #[cfg(feature = "test-support")]
+    votes_late: Arc<AtomicU64>,
 }
 
 /// A purge is made durable only up to what the state machine has made
@@ -1038,6 +1046,9 @@ impl LogStore {
             dir: dir.into(),
             purging: Arc::new(Mutex::new(Purging { holding: holding.clone(), ..Purging::default() })),
             holding,
+            vote_saved_in: Arc::default(),
+            #[cfg(feature = "test-support")]
+            votes_late: Arc::default(),
             saving: Arc::new(Mutex::new(())),
             staged: Arc::new(Staged::new(dir.join("staged"))),
             inner: Arc::new(Mutex::new(LogInner {
@@ -1048,6 +1059,7 @@ impl LogStore {
                 last_log_id,
                 last_purged,
                 vote,
+                vote_saves: Default::default(),
                 committed: None,
                 sync: sync_mode != SyncMode::Never,
                 tail: std::collections::VecDeque::new(),
@@ -1369,9 +1381,19 @@ impl RaftLogStorage<TypeConfig> for LogStore {
 
     async fn save_vote(&mut self, vote: &Vote) -> Result<(), std::io::Error> {
         on_disk(|| {
-            let mut inner = self.inner.lock();
+            // (The log's lock not held as it is written: whatever looked at
+            // the log meanwhile kept a thread of the consensus runtime, and
+            // with it the heartbeats of the node's other groups, for as long
+            // as the disk took. Votes are saved one at a time.)
+            let began = std::time::Instant::now();
+            #[cfg(feature = "test-support")]
+            std::thread::sleep(std::time::Duration::from_millis(self.votes_late.load(Ordering::Relaxed)));
             write_kept(&self.dir, VOTE_FILE, vote)?;
+            self.vote_saved_in.store(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+            let mut inner = self.inner.lock();
             inner.vote = Some(*vote);
+            let (n, _, worst) = inner.vote_saves;
+            inner.vote_saves = (n + 1, began.elapsed(), worst.max(began.elapsed()));
             Ok(())
         })
     }
@@ -1444,7 +1466,7 @@ impl RaftLogStorage<TypeConfig> for LogStore {
 /// worker. Two groups syncing at once held both workers, and every group's
 /// heartbeats, timers and votes waited (architecture A5). On a runtime of
 /// one thread (tests) it runs in place.
-fn on_disk<R>(f: impl FnOnce() -> R) -> R {
+pub(crate) fn on_disk<R>(f: impl FnOnce() -> R) -> R {
     match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
         Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(f),
         _ => f(),
@@ -1606,12 +1628,26 @@ fn installed_at(dir: &Path, index: u64) -> std::io::Result<Option<LogId>> {
 }
 
 /// The current snapshot's metadata, image file and directory of parts.
+///
+/// Read again where the image named is not there: another snapshot is being
+/// made the current one, and the image of the one before went between the
+/// two looks. (Told that there was none, though the log was purged up to it,
+/// the consensus of a leader about to send it to a member stopped for good:
+/// the group had a voter less until the server was started again.)
 fn current_snapshot(dir: &Path) -> std::io::Result<Option<(SnapshotMeta, PathBuf, PathBuf)>> {
-    let Some((meta, name, parts)) = read_kept::<(SnapshotMeta, String, String)>(&dir.join(SNAPSHOT_META))? else {
-        return Ok(None);
-    };
-    let path = dir.join(name);
-    Ok(path.exists().then_some((meta, path, dir.join(parts))))
+    for _ in 0..20 {
+        let Some((meta, name, parts)) = read_kept::<(SnapshotMeta, String, String)>(&dir.join(SNAPSHOT_META))? else {
+            return Ok(None);
+        };
+        #[cfg(test)]
+        kept_tests::AS_SNAPSHOT_IS_READ.with(|h| h.borrow_mut().take()).into_iter().for_each(|f| f());
+        let path = dir.join(name);
+        if path.exists() {
+            return Ok(Some((meta, path, dir.join(parts))));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    Ok(None)
 }
 
 impl RaftStateMachine<TypeConfig> for StateMachine {
@@ -1754,9 +1790,16 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
     }
 
     async fn get_current_snapshot(&mut self) -> Result<Option<Snapshot>, std::io::Error> {
-        let Some((meta, path, parts)) = current_snapshot(&self.log.dir)? else { return Ok(None) };
-        let data = SnapshotData::open(&path, &parts)?;
-        Ok(Some(Snapshot { meta, snapshot: data }))
+        // (Again where another was made current as this one was opened.)
+        let mut tries = 0;
+        loop {
+            let Some((meta, path, parts)) = current_snapshot(&self.log.dir)? else { return Ok(None) };
+            match SnapshotData::open(&path, &parts) {
+                Ok(data) => return Ok(Some(Snapshot { meta, snapshot: data })),
+                Err(_) if tries < 3 && !path.exists() => tries += 1,
+                Err(e) => return Err(e),
+            }
+        }
     }
 }
 
@@ -1842,9 +1885,13 @@ pub fn members(ids: &[NodeId]) -> BTreeMap<NodeId, BasicNode> {
     ids.iter().map(|id| (*id, BasicNode::default())).collect()
 }
 
+mod disk;
+
 #[cfg(test)]
 mod staged_tests;
 
+#[cfg(test)]
+mod kept_tests;
 #[cfg(test)]
 mod log_tests;
 
@@ -2196,48 +2243,6 @@ mod tests {
         let why = LogStore::open(dir.path(), SyncMode::Never).err().expect("a log with an entry that is none opened");
         assert!(why.to_string().contains(LOG_FILE) && why.to_string().contains(&format!("offset {at}")), "{why}");
         assert_eq!(std::fs::read(dir.path().join(LOG_FILE)).unwrap(), bytes, "the log is left as it is");
-    }
-
-    /// A snapshot built on this node is not made current over a later one
-    /// (one installed from the leader while it was being built): the later
-    /// one stands with its image, and the built one is gone. One built at
-    /// the same entry or a later one replaces it.
-    #[test]
-    fn a_snapshot_built_behind_the_current_one_is_not_kept() {
-        let dir = tempfile::tempdir().unwrap();
-        let at = |index: u64| SnapshotMeta {
-            last_log_id: Some(LogId::new(leader(2, 1), index)),
-            last_membership: StoredMembership::default(),
-        };
-        let image = |name: &str, text: &str| {
-            let path = dir.path().join(name);
-            std::fs::write(&path, text).unwrap();
-            path
-        };
-        let parts = |name: &str| {
-            let path = dir.path().join(format!("{PARTS_PREFIX}{name}"));
-            std::fs::create_dir_all(&path).unwrap();
-            path
-        };
-        // Installed from the leader, at entry 18.
-        save_snapshot(dir.path(), &at(18), &image("received", "installed"), &parts("a")).unwrap();
-        // A build of entry 5 finishes afterwards.
-        let (built, built_parts) = (image("building", "built behind"), parts("b"));
-        let (meta, path, _) = save_built_snapshot(dir.path(), at(5), &built, &built_parts).unwrap();
-        assert_eq!(meta.last_log_id.map(|l| l.index), Some(18));
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "installed");
-        let (current, current_path, _) = current_snapshot(dir.path()).unwrap().unwrap();
-        assert_eq!((current.last_log_id.map(|l| l.index), current_path), (Some(18), path));
-        assert!(!built.exists() && !built_parts.exists(), "the build left behind is still there");
-        // A build of a later entry replaces it.
-        let (meta, path, _) =
-            save_built_snapshot(dir.path(), at(20), &image("building", "built ahead"), &parts("c")).unwrap();
-        assert_eq!(meta.last_log_id.map(|l| l.index), Some(20));
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "built ahead");
-        assert_eq!(current_snapshot(dir.path()).unwrap().unwrap().0.last_log_id.map(|l| l.index), Some(20));
-        // And so does one of the same entry (the first there is, too).
-        let (meta, _, _) = save_built_snapshot(dir.path(), at(20), &image("building", "again"), &parts("d")).unwrap();
-        assert_eq!(meta.last_log_id.map(|l| l.index), Some(20));
     }
 
     /// A vote or a purged index that is kept and cannot be read stops the

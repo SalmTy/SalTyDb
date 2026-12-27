@@ -119,7 +119,7 @@ impl Net {
                 match listener.accept() {
                     Ok((s, _)) => {
                         let net = net.clone();
-                        std::thread::spawn(move || net.connection(s, to, target));
+                        saltydb_server::testkit::on_a_thread(move || net.connection(s, to, target));
                     }
                     Err(_) => std::thread::sleep(Duration::from_millis(2)),
                 }
@@ -180,7 +180,7 @@ impl Net {
         }
         for (mut src, mut dst) in [(client.try_clone().unwrap(), server.try_clone().unwrap()), (server, client)] {
             let (net, live) = (self.clone(), live.clone());
-            std::thread::spawn(move || {
+            saltydb_server::testkit::on_a_thread(move || {
                 let _live = live;
                 let _ = src.set_read_timeout(Some(Duration::from_millis(20)));
                 let mut buf = vec![0u8; 64 << 10];
@@ -304,11 +304,15 @@ impl Node {
     #[track_caller]
     fn ok_again(&self, method: &str, path: &str, body: Value) -> Value {
         let deadline = Instant::now() + Duration::from_secs(40);
+        // (Whether an answer before said that it is not known whether the
+        // change was made: it was, where it is refused as made already.)
+        let mut unknown = false;
         loop {
             let (s, v) = self.call(method, path, Some(body.clone()));
-            if (200..300).contains(&s) {
+            if (200..300).contains(&s) || (unknown && s == 400 && v.to_string().contains("already exists")) {
                 return v;
             }
+            unknown |= told(s, &v) == Told::Unknown;
             assert!(s == 503 && Instant::now() < deadline, "{method} {path} on {}: {s} {v}", IDS[self.me]);
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -408,6 +412,12 @@ struct Fleet {
 
 impl Drop for Fleet {
     fn drop(&mut self) {
+        // (Of a test that failed: what every node was at.)
+        if std::thread::panicking() {
+            let up = self.up();
+            let nodes = up.iter().map(|n| (IDS[n.me], &*n.registry));
+            eprintln!("{}", saltydb_server::testkit::cluster_report(nodes));
+        }
         self.stop_all();
         self.net.stop.store(true, Ordering::Relaxed);
         eprintln!("{:>6} ms  {}", self.began.elapsed().as_millis(), std::thread::current().name().unwrap_or("?"));
@@ -749,8 +759,14 @@ impl Fleet {
         found.unwrap()
     }
 
+    /// The shard of a cube, of whichever node has the cube already (made
+    /// through another node, it is not on every one at once).
+    #[track_caller]
     fn shard(&self, cube: &str) -> u32 {
-        self.up()[0].db().model().cube(cube).unwrap().shard()
+        let up = self.up();
+        let known = || up.iter().find_map(|n| n.db().model().cube(cube).ok().map(|c| c.shard()));
+        wait_until("a node that has the cube", || known().is_some());
+        known().unwrap()
     }
 
     /// The running nodes that are not `me`.
@@ -1028,18 +1044,21 @@ fn holds(n: &Node, cube: &str) -> bool {
 fn storm(fleet: &Fleet, via: &[usize], cube: &str, from: usize, tail: u64, during: impl FnOnce()) -> Ledger {
     let leaves = fleet.leaves.load(Ordering::Relaxed);
     let stop = AtomicBool::new(false);
+    let made = saltydb_server::testkit::Pace::new();
     let writers: Vec<Arc<Node>> = via.iter().map(|i| fleet.n(*i)).collect();
     std::thread::scope(|sc| {
+        let _ends = saltydb_server::testkit::Stops(&stop);
         let hs: Vec<_> = writers
             .iter()
             .enumerate()
             .map(|(w, n)| {
-                let (stop, count) = (&stop, writers.len());
+                let (stop, made, count) = (&stop, &made, writers.len());
                 sc.spawn(move || {
                     let mut ledger = Ledger::default();
                     let mut slot = from + w;
                     while !stop.load(Ordering::Relaxed) && slot < leaves {
-                        ledger.put(n, cube, slot);
+                        let told = ledger.put(n, cube, slot);
+                        made.add(usize::from(told == Told::Made));
                         slot += count;
                         std::thread::sleep(Duration::from_millis(6));
                     }
@@ -1049,6 +1068,7 @@ fn storm(fleet: &Fleet, via: &[usize], cube: &str, from: usize, tail: u64, durin
             .collect();
         during();
         std::thread::sleep(Duration::from_millis(tail));
+        made.more_than(50, || hs.iter().all(|h| h.is_finished()));
         stop.store(true, Ordering::Relaxed);
         let mut all = Ledger::default();
         for h in hs {
@@ -1066,6 +1086,7 @@ fn bumps(fleet: &Fleet, via: &[usize], cube: &str, region: &str, tail: u64, duri
     let (made, unknown) = (AtomicU64::new(0), AtomicU64::new(0));
     let runners: Vec<Arc<Node>> = via.iter().map(|i| fleet.n(*i)).collect();
     std::thread::scope(|sc| {
+        let _ends = saltydb_server::testkit::Stops(&stop);
         for n in &runners {
             let (stop, made, unknown) = (&stop, &made, &unknown);
             sc.spawn(move || {
@@ -2244,6 +2265,7 @@ fn runs_deleting_and_adding_again_an_element_others_write() {
     let stop = AtomicBool::new(false);
     let (a, b, c) = (fleet.n(0), fleet.n(1), fleet.n(2));
     std::thread::scope(|sc| {
+        let _ends = saltydb_server::testkit::Stops(&stop);
         for (w, n) in [&b, &c].into_iter().enumerate() {
             let stop = &stop;
             sc.spawn(move || {
@@ -2284,6 +2306,7 @@ fn runs_writing_numbers_to_an_element_retyped_as_text_meanwhile() {
     let (a, b) = (fleet.n(0), fleet.n(1));
     let mut text = false;
     std::thread::scope(|sc| {
+        let _ends = saltydb_server::testkit::Stops(&stop);
         let stop = &stop;
         let h = sc.spawn(move || {
             let mut runs = 0;
@@ -2357,6 +2380,7 @@ fn runs_destroying_and_making_again_a_cube_others_write() {
     let stop = AtomicBool::new(false);
     let (a, b, c) = (fleet.n(0), fleet.n(1), fleet.n(2));
     std::thread::scope(|sc| {
+        let _ends = saltydb_server::testkit::Stops(&stop);
         for (w, n) in [&b, &c].into_iter().enumerate() {
             let stop = &stop;
             sc.spawn(move || {
@@ -2821,6 +2845,7 @@ fn an_element_deleted_while_read_through_every_node() {
     let deleted = AtomicBool::new(false);
     let nodes = fleet.up();
     let wrong: Vec<String> = std::thread::scope(|sc| {
+        let _ends = saltydb_server::testkit::Stops(&stop);
         let hs: Vec<_> = nodes
             .iter()
             .map(|n| {
@@ -3102,7 +3127,14 @@ impl Made {
                 _ => {}
             }
             if *tc == Told::Made {
-                let v = n.cell(cube, &e, "Sales");
+                // (Asked again where no answer comes: that says nothing of
+                // the cell.)
+                let deadline = Instant::now() + Duration::from_secs(40);
+                let mut v = n.cell(cube, &e, "Sales");
+                while v.is_none() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(100));
+                    v = n.cell(cube, &e, "Sales");
+                }
                 assert!(
                     v.as_ref().is_some_and(|v| same(v, &json!(i + 1))),
                     "{e}'s cell was answered made and reads {v:?}"
@@ -3116,18 +3148,22 @@ impl Made {
 /// `during` runs and `tail` ms after: what each was told.
 fn elements_while(fleet: &Fleet, via: &[usize], prefix: &str, cube: &str, tail: u64, during: impl FnOnce()) -> Made {
     let stop = AtomicBool::new(false);
+    let so_far = saltydb_server::testkit::Pace::new();
     let nodes: Vec<Arc<Node>> = via.iter().map(|i| fleet.n(*i)).collect();
     std::thread::scope(|sc| {
+        let _ends = saltydb_server::testkit::Stops(&stop);
         let hs: Vec<_> = nodes
             .iter()
             .enumerate()
             .map(|(w, n)| {
-                let (stop, count) = (&stop, nodes.len());
+                let (stop, so_far, count) = (&stop, &so_far, nodes.len());
                 sc.spawn(move || {
                     let mut made = Made::default();
                     let mut i = w;
                     while !stop.load(Ordering::Relaxed) && i < 400 {
                         made.one(n, prefix, cube, i);
+                        let whole = made.told.last().is_some_and(|t| t.1 == Told::Made && t.2 == Told::Made);
+                        so_far.add(usize::from(whole));
                         i += count;
                         std::thread::sleep(Duration::from_millis(5));
                     }
@@ -3137,6 +3173,7 @@ fn elements_while(fleet: &Fleet, via: &[usize], prefix: &str, cube: &str, tail: 
             .collect();
         during();
         std::thread::sleep(Duration::from_millis(tail));
+        so_far.more_than(5, || hs.iter().all(|h| h.is_finished()));
         stop.store(true, Ordering::Relaxed);
         let mut all = Made::default();
         for h in hs {
@@ -3186,13 +3223,14 @@ fn the_shard_leader_killed_while_elements_are_added_and_written() {
 }
 
 /// Runs of `Insert` (`INSERT_AND_WRITE`) through `via` while `during`
-/// runs and `tail` ms after, and on until six completed (20 s at most: on
-/// a loaded machine few did in the time).
+/// runs and `tail` ms after, and on until six completed (on a loaded
+/// machine few did in the time), where a majority is left to complete them.
 fn inserts_while(fleet: &Fleet, via: &[usize], tail: u64, during: impl FnOnce()) -> Vec<(usize, Told, Value)> {
     let stop = AtomicBool::new(false);
-    let made = AtomicUsize::new(0);
+    let made = saltydb_server::testkit::Pace::new();
     let nodes: Vec<Arc<Node>> = via.iter().map(|i| fleet.n(*i)).collect();
     std::thread::scope(|sc| {
+        let _ends = saltydb_server::testkit::Stops(&stop);
         let hs: Vec<_> = nodes
             .iter()
             .map(|n| {
@@ -3203,7 +3241,7 @@ fn inserts_while(fleet: &Fleet, via: &[usize], tail: u64, during: impl FnOnce())
                     while !stop.load(Ordering::Relaxed) && i < 500 {
                         let id = n.me * 1000 + i;
                         let (t, b) = n.run_with("Insert", &[("pI", json!(id))]);
-                        made.fetch_add(usize::from(t == Told::Made), Ordering::Relaxed);
+                        made.add(usize::from(t == Told::Made));
                         out.push((id, t, b));
                         i += 1;
                         std::thread::sleep(Duration::from_millis(5));
@@ -3214,9 +3252,8 @@ fn inserts_while(fleet: &Fleet, via: &[usize], tail: u64, during: impl FnOnce())
             .collect();
         during();
         std::thread::sleep(Duration::from_millis(tail));
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while made.load(Ordering::Relaxed) < 6 && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
+        if fleet.up().len() > 1 {
+            made.more_than(5, || hs.iter().all(|h| h.is_finished()));
         }
         stop.store(true, Ordering::Relaxed);
         hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
@@ -3285,6 +3322,7 @@ fn the_node_running_model_changing_runs_killed_in_the_middle() {
     let made = AtomicUsize::new(0);
     let mut told = Vec::new();
     std::thread::scope(|sc| {
+        let _ends = saltydb_server::testkit::Stops(&stop);
         let (node, stop, made) = (&node, &stop, &made);
         let h = sc.spawn(move || {
             let mut out = Vec::new();
@@ -3340,11 +3378,13 @@ fn element_and_cell_batches_while_a_shards_leader_is_cut_off() {
     let victim = fleet.leader(Some(shard));
     let nodes: Vec<Arc<Node>> = fleet.others(victim).iter().map(|i| fleet.n(*i)).collect();
     let stop = AtomicBool::new(false);
+    let made = saltydb_server::testkit::Pace::new();
     let told: Vec<(String, bool)> = std::thread::scope(|sc| {
+        let _ends = saltydb_server::testkit::Stops(&stop);
         let hs: Vec<_> = nodes
             .iter()
             .map(|n| {
-                let stop = &stop;
+                let (stop, made) = (&stop, &made);
                 sc.spawn(move || {
                     let mut out = Vec::new();
                     let mut i = 0;
@@ -3372,6 +3412,7 @@ fn element_and_cell_batches_while_a_shards_leader_is_cut_off() {
                             && b["responses"].as_array().is_some_and(|r| {
                                 r.len() == 3 && r.iter().all(|r| r["status"].as_u64().is_some_and(|s| s < 300))
                             });
+                        made.add(usize::from(ok));
                         out.push((e, ok));
                         i += 1;
                         std::thread::sleep(Duration::from_millis(5));
@@ -3386,6 +3427,7 @@ fn element_and_cell_batches_while_a_shards_leader_is_cut_off() {
         std::thread::sleep(Duration::from_millis(300));
         fleet.rejoin(victim);
         std::thread::sleep(Duration::from_millis(500));
+        made.more_than(5, || hs.iter().all(|h| h.is_finished()));
         stop.store(true, Ordering::Relaxed);
         hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
     });
@@ -3408,6 +3450,14 @@ fn element_and_cell_batches_while_a_shards_leader_is_cut_off() {
 }
 
 // --- links cut or stalled between the catalog's leader and a shard's -------
+
+/// Waits while `waits` says so, for `most` at most.
+fn wait_while(most: Duration, waits: impl Fn() -> bool) {
+    let until = Instant::now() + most;
+    while waits() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
 
 /// Elements made through the catalog's leader and written at once through
 /// the leader of K1's shard (a cube of a shard it leads), while the link
@@ -3450,6 +3500,12 @@ fn across_a_faulty_link(fault: impl FnOnce(&Fleet, usize, usize)) {
         });
         std::thread::sleep(Duration::from_millis(200));
         fault(&fleet, cat, lead);
+        // (Mended once the elements are asked for, or after 35 s: where the
+        // shard's leader comes to lead the catalog too, the other node does
+        // not hear of what it asks for, and each of the 60 takes 30 s to be
+        // answered. The test took up to 24 minutes.)
+        wait_while(Duration::from_secs(35), || !h.is_finished());
+        fleet.mend_all();
         let made = h.join().unwrap();
         fleet.mend_all();
         made
@@ -4623,6 +4679,12 @@ fn every_node_killed_at_once_under_runs_that_change_the_model() {
     insert_fleet(&fleet);
     let told = inserts_while(&fleet, &[0, 1, 2], 0, || {
         std::thread::sleep(Duration::from_millis(1500));
+        // (Some of the runs done, on a busy machine too: of six elements
+        // there, three may be of runs not answered yet.)
+        let n = fleet.n(0);
+        let ids = || (0..3).flat_map(|me| (1..20).map(move |i| me * 1000 + i));
+        wait_until("some runs", || ids().filter(|id| n.has_element("Region", &format!("P{id}"))).count() >= 6);
+        drop(n);
         fleet.crash_all();
     });
     for i in [1, 2, 0] {
@@ -4886,6 +4948,7 @@ fn a_cube_deleted_while_written_through_the_other_nodes() {
     let stop = AtomicBool::new(false);
     let (a, b, c) = (fleet.n(0), fleet.n(1), fleet.n(2));
     std::thread::scope(|sc| {
+        let _ends = saltydb_server::testkit::Stops(&stop);
         for (w, n) in [&b, &c].into_iter().enumerate() {
             let stop = &stop;
             sc.spawn(move || {
@@ -5179,6 +5242,45 @@ fn a_hierarchy_destroyed_and_made_again_with_other_members() {
     fleet.agree(&["K0"]);
 }
 
+/// A request refused for what a node's catalog holds, where that stays
+/// behind the others' for longer than the node waits for it, is answered 503:
+/// the node knows by then that what it holds is of the past. (It answered
+/// 409, a view of that name being there, which had been deleted: seen in the
+/// test below where the catalog's leader changed meanwhile.) Sent again once
+/// the catalog has come, it is done.
+#[test]
+fn a_request_through_a_node_that_stays_behind_is_answered_503() {
+    let fleet = Fleet::new(3, 3);
+    fleet.model(3, 1, 4);
+    let cat = fleet.leader(None);
+    let (lag, third) = (fleet.others(cat)[0], fleet.others(cat)[1]);
+    let (a, l) = (fleet.n(cat), fleet.n(lag));
+    let view =
+        json!({ "@odata.type": concat!(type_namespace!(), ".MDXView"), "Name": "Look", "MDX": q("K0", "R0", "Sales") });
+    soon(&a, "POST", "/Cubes('K0')/Views", view.clone());
+    fleet.settle();
+    // (No other leader comes to bring it up to date.)
+    let hold = |held| {
+        [lag, third].iter().for_each(|n| {
+            fleet.n(*n).registry.cluster().unwrap().hold("SalTyDB", None, held).unwrap();
+        })
+    };
+    hold(true);
+    fleet.net.stall[cat][lag].store(true, Ordering::SeqCst);
+    soon_delete(&a, "/Cubes('K0')/Views('Look')");
+    let (s, v) = l.call("POST", "/Cubes('K0')/Views", Some(view.clone()));
+    let (made, w) = l.call("GET", "/Cubes('K0')/Views('Look')", None);
+    fleet.net.stall[cat][lag].store(false, Ordering::SeqCst);
+    hold(false);
+    assert_eq!(s, 503, "{v}");
+    let said = v["error"]["message"].as_str().unwrap();
+    assert!(said.contains("Nothing was done") && said.contains("this node's catalog did not reach"), "{said}");
+    assert_eq!(made, 200, "the node held the deletion already: {w}");
+    fleet.settle();
+    soon(&l, "POST", "/Cubes('K0')/Views", view);
+    fleet.agree(&["K0"]);
+}
+
 /// Regression: a request naming what a node's catalog does not hold yet
 /// (an element made a moment before through the leader of the catalog), or
 /// naming as new what it still holds (a view, a process deleted so), while
@@ -5211,7 +5313,15 @@ fn a_request_through_a_node_held_behind_is_answered_once_its_catalog_caught_up()
                 std::thread::sleep(Duration::from_millis(150));
                 fleet.net.stall[cat][lag].store(false, Ordering::SeqCst);
             });
-            l.call(method, path, Some(body))
+            // (503: its catalog came no further in the time it waits, as
+            // where the catalog's leader changes meanwhile; nothing was done.)
+            let until = Instant::now() + Duration::from_secs(30);
+            loop {
+                let (s, v) = l.call(method, path, Some(body.clone()));
+                if s != 503 || Instant::now() > until {
+                    break (s, v);
+                }
+            }
         });
         assert!((200..300).contains(&s), "{method} {path} through {} held behind: {s} {v}", IDS[lag]);
         fleet.settle();

@@ -767,6 +767,7 @@ fn traffic<R>(
 ) -> (R, Traffic) {
     let t = Traffic::default();
     let r = std::thread::scope(|sc| {
+        let _ends = saltydb_server::testkit::Stops(&t.stop);
         for (i, node) in nodes.iter().enumerate() {
             let t = &t;
             sc.spawn(move || {
@@ -978,6 +979,7 @@ fn an_element_deleted_and_made_again_under_writers_comes_back_empty() {
     let stop = AtomicBool::new(false);
     let (_, tr) = traffic(&n, &["K0", "K1", "K2"], Lenient::No, 200, || {
         std::thread::scope(|sc| {
+            let _ends = saltydb_server::testkit::Stops(&stop);
             let _halt = Halt(&stop);
             for (i, node) in n.iter().enumerate().skip(1) {
                 let stop = &stop;
@@ -1037,6 +1039,7 @@ fn a_leaf_made_a_total_while_written_through_other_nodes() {
     }
     let stop = AtomicBool::new(false);
     std::thread::scope(|sc| {
+        let _ends = saltydb_server::testkit::Stops(&stop);
         let _halt = Halt(&stop);
         for (i, node) in n.iter().enumerate().skip(1) {
             let stop = &stop;
@@ -1082,6 +1085,7 @@ fn a_measure_made_text_and_back_while_numbers_are_written_to_it() {
     let types = |units: &str| json!({ "Elements": [{ "Name": "Sales" }, { "Name": "Units", "Type": units }, { "Name": "Note", "Type": "String" }] });
     let stop = AtomicBool::new(false);
     std::thread::scope(|sc| {
+        let _ends = saltydb_server::testkit::Stops(&stop);
         let _halt = Halt(&stop);
         for (i, node) in n.iter().enumerate().skip(1) {
             let stop = &stop;
@@ -1173,6 +1177,7 @@ fn an_element_deleted_and_made_again_while_runs_write_it_in_two_shards() {
     caught_up(&n);
     let stop = AtomicBool::new(false);
     std::thread::scope(|sc| {
+        let _ends = saltydb_server::testkit::Stops(&stop);
         let _halt = Halt(&stop);
         for (i, node) in n.iter().enumerate().skip(1) {
             let stop = &stop;
@@ -1226,6 +1231,7 @@ fn a_leaf_made_a_total_while_runs_write_it_and_another_shard() {
     let (done, unknown) = (Mutex::new(Vec::new()), Mutex::new(Vec::new()));
     let stop = AtomicBool::new(false);
     std::thread::scope(|sc| {
+        let _ends = saltydb_server::testkit::Stops(&stop);
         let _halt = Halt(&stop);
         let (done, unknown) = (&done, &unknown);
         let node = n[1];
@@ -1315,6 +1321,7 @@ fn a_total_read_with_its_children_while_elements_join_it() {
     let stop = AtomicBool::new(false);
     let bad = Mutex::new(Vec::new());
     std::thread::scope(|sc| {
+        let _ends = saltydb_server::testkit::Stops(&stop);
         let _halt = Halt(&stop);
         for node in &n {
             let (stop, bad) = (&stop, &bad);
@@ -1367,6 +1374,7 @@ fn edge_weights_changed_while_the_total_is_read_with_its_leaves() {
     let stop = AtomicBool::new(false);
     let bad = Mutex::new(Vec::new());
     std::thread::scope(|sc| {
+        let _ends = saltydb_server::testkit::Stops(&stop);
         let _halt = Halt(&stop);
         for node in &n {
             let (stop, bad, q) = (&stop, &bad, &q);
@@ -1425,6 +1433,7 @@ fn leaves_moved_between_two_totals_through_two_nodes_at_once() {
     let stop = AtomicBool::new(false);
     let bad = Mutex::new(Vec::new());
     std::thread::scope(|sc| {
+        let _ends = saltydb_server::testkit::Stops(&stop);
         let _halt = Halt(&stop);
         for node in &n {
             let (stop, bad, q) = (&stop, &bad, &q);
@@ -1556,6 +1565,7 @@ fn an_alternate_hierarchy_made_and_deleted_while_queried_through_it() {
     let stop = AtomicBool::new(false);
     let bad = Mutex::new(Vec::new());
     std::thread::scope(|sc| {
+        let _ends = saltydb_server::testkit::Stops(&stop);
         let _halt = Halt(&stop);
         for (i, node) in n.iter().enumerate() {
             let (stop, bad) = (&stop, &bad);
@@ -1726,6 +1736,7 @@ fn an_alias_moved_between_elements_while_read_by_it_on_every_node() {
     let stop = AtomicBool::new(false);
     let bad = Mutex::new(Vec::new());
     std::thread::scope(|sc| {
+        let _ends = saltydb_server::testkit::Stops(&stop);
         let _halt = Halt(&stop);
         for (i, node) in n.iter().enumerate() {
             let (stop, bad, q) = (&stop, &bad, &q);
@@ -1828,6 +1839,7 @@ fn an_attribute_a_rule_reads_deleted_and_made_again_while_read() {
     let stop = AtomicBool::new(false);
     let bad = Mutex::new(Vec::new());
     std::thread::scope(|sc| {
+        let _ends = saltydb_server::testkit::Stops(&stop);
         let _halt = Halt(&stop);
         for (i, node) in n.iter().enumerate() {
             let (stop, bad) = (&stop, &bad);
@@ -1882,6 +1894,7 @@ fn a_rule_branching_on_text_attributes_while_they_change() {
     let stop = AtomicBool::new(false);
     let bad = Mutex::new(Vec::new());
     std::thread::scope(|sc| {
+        let _ends = saltydb_server::testkit::Stops(&stop);
         let _halt = Halt(&stop);
         for node in &n {
             let (stop, bad, q) = (&stop, &bad, &q);
@@ -1942,6 +1955,7 @@ fn an_attribute_set_by_runs_while_its_element_is_deleted_and_another_made() {
     caught_up(&n);
     let stop = AtomicBool::new(false);
     std::thread::scope(|sc| {
+        let _ends = saltydb_server::testkit::Stops(&stop);
         let _halt = Halt(&stop);
         let stop = &stop;
         for (i, node) in n.iter().enumerate().skip(1) {
@@ -2239,6 +2253,7 @@ fn a_cube_made_again_never_shows_its_old_cells_once_seen_new() {
     let bad = Mutex::new(Vec::new());
     let gen = AtomicUsize::new(0);
     std::thread::scope(|sc| {
+        let _ends = saltydb_server::testkit::Stops(&stop);
         let _halt = Halt(&stop);
         for (i, node) in n.iter().enumerate() {
             let (stop, bad, gen) = (&stop, &bad, &gen);
@@ -2421,6 +2436,7 @@ fn two_cubes_moved_at_once_while_a_rule_reads_one_from_the_other() {
     let stop = AtomicBool::new(false);
     let bad = Mutex::new(Vec::new());
     std::thread::scope(|sc| {
+        let _ends = saltydb_server::testkit::Stops(&stop);
         let _halt = Halt(&stop);
         for (i, node) in n.iter().enumerate() {
             let (stop, bad) = (&stop, &bad);
@@ -2518,6 +2534,7 @@ fn rules_set_through_every_node_at_once_never_mix_in_one_cellset() {
     let stop = AtomicBool::new(false);
     let bad = Mutex::new(Vec::new());
     std::thread::scope(|sc| {
+        let _ends = saltydb_server::testkit::Stops(&stop);
         let _halt = Halt(&stop);
         for node in &n {
             let (stop, bad, q) = (&stop, &bad, &q);
@@ -2572,6 +2589,7 @@ fn a_rule_reading_another_shard_while_its_source_is_deleted_and_made_again() {
     let stop = AtomicBool::new(false);
     let bad = Mutex::new(Vec::new());
     std::thread::scope(|sc| {
+        let _ends = saltydb_server::testkit::Stops(&stop);
         let _halt = Halt(&stop);
         for (i, node) in n.iter().enumerate() {
             let (stop, bad) = (&stop, &bad);
@@ -2622,6 +2640,7 @@ fn a_rule_over_element_functions_while_its_element_moves_between_totals() {
     let stop = AtomicBool::new(false);
     let bad = Mutex::new(Vec::new());
     std::thread::scope(|sc| {
+        let _ends = saltydb_server::testkit::Stops(&stop);
         let _halt = Halt(&stop);
         for node in &n {
             let (stop, bad) = (&stop, &bad);
@@ -2763,6 +2782,7 @@ fn rules_removed_and_set_while_their_cells_are_written() {
     let last = Mutex::new(None::<f64>);
     let stop = AtomicBool::new(false);
     std::thread::scope(|sc| {
+        let _ends = saltydb_server::testkit::Stops(&stop);
         let _halt = Halt(&stop);
         let (last, stop) = (&last, &stop);
         let node = n[1];
@@ -2806,6 +2826,7 @@ fn a_rule_naming_an_element_that_is_deleted_and_made_again() {
     let stop = AtomicBool::new(false);
     let bad = Mutex::new(Vec::new());
     std::thread::scope(|sc| {
+        let _ends = saltydb_server::testkit::Stops(&stop);
         let _halt = Halt(&stop);
         for (i, node) in n.iter().enumerate() {
             let (stop, bad) = (&stop, &bad);
@@ -3218,6 +3239,7 @@ fn a_subset_made_again_is_never_answered_as_before_once_seen_new() {
     let stop = AtomicBool::new(false);
     let bad = Mutex::new(Vec::new());
     std::thread::scope(|sc| {
+        let _ends = saltydb_server::testkit::Stops(&stop);
         let _halt = Halt(&stop);
         for (i, node) in n.iter().enumerate() {
             let (stop, bad) = (&stop, &bad);
@@ -3269,6 +3291,7 @@ fn a_view_made_again_while_run_on_every_node() {
     let stop = AtomicBool::new(false);
     let bad = Mutex::new(Vec::new());
     std::thread::scope(|sc| {
+        let _ends = saltydb_server::testkit::Stops(&stop);
         let _halt = Halt(&stop);
         for (i, node) in n.iter().enumerate() {
             let (stop, bad) = (&stop, &bad);
@@ -3406,6 +3429,7 @@ fn a_process_changed_while_it_runs_on_other_nodes() {
     caught_up(&n);
     let stop = AtomicBool::new(false);
     std::thread::scope(|sc| {
+        let _ends = saltydb_server::testkit::Stops(&stop);
         let _halt = Halt(&stop);
         let stop = &stop;
         for (i, node) in n.iter().enumerate().skip(1) {
@@ -3454,6 +3478,7 @@ fn increments_in_three_shards_while_measures_are_added_and_deleted() {
     let unknown = Mutex::new([0usize; 3]);
     let stop = AtomicBool::new(false);
     std::thread::scope(|sc| {
+        let _ends = saltydb_server::testkit::Stops(&stop);
         let _halt = Halt(&stop);
         for (i, node) in n.iter().enumerate() {
             let (made, unknown, stop) = (&made, &unknown, &stop);
@@ -3628,6 +3653,7 @@ fn a_cube_right_taken_away_through_one_node_is_refused_on_every_node() {
     let bad = Mutex::new(Vec::new());
     let mut through = 0;
     std::thread::scope(|sc| {
+        let _ends = saltydb_server::testkit::Stops(&stop);
         let _halt = Halt(&stop);
         for (i, node) in n.iter().enumerate() {
             let (revoked, stop, bad, reads, ann) = (&revoked, &stop, &bad, &reads, &ann);

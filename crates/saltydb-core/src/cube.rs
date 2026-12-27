@@ -315,6 +315,30 @@ pub struct Snapshot {
 static APPLYING: AtomicU64 = AtomicU64::new(0);
 static APPLIED: AtomicU64 = AtomicU64::new(0);
 
+/// The stored numbers and texts of the elements `dead` of position `pos`.
+#[allow(clippy::type_complexity)]
+fn cells_of(
+    store: &CellStore,
+    pos: usize,
+    dead: &[ElementId],
+) -> (Vec<(Box<[ElementId]>, f64)>, Vec<(Box<[ElementId]>, String)>) {
+    let mut region: Vec<Option<Vec<ElementId>>> = vec![None; store.arity()];
+    let mut ids = dead.to_vec();
+    ids.sort_unstable();
+    ids.dedup();
+    let of_dead: rustc_hash::FxHashSet<ElementId> = ids.iter().copied().collect();
+    region[pos] = Some(ids);
+    let mut numbers: Vec<(Box<[ElementId]>, f64)> = Vec::new();
+    store.for_each_number_in(&region, |k, v| numbers.push((k.into(), v)));
+    let mut texts: Vec<(Box<[ElementId]>, String)> = Vec::new();
+    store.for_each_text(|k, v| {
+        if of_dead.contains(&k[pos]) {
+            texts.push((k.into(), v.to_string()));
+        }
+    });
+    (numbers, texts)
+}
+
 /// Held while a write applies its cells: one across every cube of a write
 /// of several (a snapshot taken meanwhile could see some of them written
 /// and not the others).
@@ -1691,6 +1715,22 @@ impl Cube {
         self.store.read().store.key_bits().map(<[u8]>::to_vec).unwrap_or_default()
     }
 
+    /// Clears, in a copy of a cube's store, the cells of the elements `dead`
+    /// of position `pos`, as [`Self::purge`] does in the cube.
+    pub(crate) fn purge_copy(store: &mut CellStore, pos: usize, dead: &[ElementId]) {
+        let (numbers, texts) = cells_of(store, pos, dead);
+        if numbers.is_empty() && texts.is_empty() {
+            return;
+        }
+        for (k, _) in &texts {
+            store.set_text(k, "");
+        }
+        store.mark_written();
+        for (k, _) in &numbers {
+            store.set_number(k, 0.0);
+        }
+    }
+
     pub(crate) fn purge(&self, pos: usize, dead: &[ElementId]) {
         let mut cells = self.store.write();
         let version = self.next_version();
@@ -1727,20 +1767,7 @@ impl Cube {
         // is left as it is, and one that has some is not rewritten for
         // them. (Every deleted element used to cost every cube over its
         // dimension three passes over all its cells and a rewrite.)
-        let mut region: Vec<Option<Vec<ElementId>>> = vec![None; store.arity()];
-        let mut ids = dead.to_vec();
-        ids.sort_unstable();
-        ids.dedup();
-        let of_dead: rustc_hash::FxHashSet<ElementId> = ids.iter().copied().collect();
-        region[pos] = Some(ids);
-        let mut numbers: Vec<(Box<[ElementId]>, f64)> = Vec::new();
-        store.for_each_number_in(&region, |k, v| numbers.push((k.into(), v)));
-        let mut texts: Vec<(Box<[ElementId]>, String)> = Vec::new();
-        store.for_each_text(|k, v| {
-            if of_dead.contains(&k[pos]) {
-                texts.push((k.into(), v.to_string()));
-            }
-        });
+        let (numbers, texts) = cells_of(store, pos, dead);
         if numbers.is_empty() && texts.is_empty() {
             return;
         }
@@ -2205,6 +2232,11 @@ impl Cube {
         let Some(job) = c.store.relayout_job(tables) else { return false };
         let built = job.run();
         c.store.complete_relayout(job, built)
+    }
+
+    /// Whether the two are one set of cells under two names (see `adopting`).
+    pub(crate) fn shares_cells_with(&self, other: &Cube) -> bool {
+        Arc::ptr_eq(&self.store, &other.store)
     }
 
     /// Replaces every cell (snapshot readers then see the new cells).
