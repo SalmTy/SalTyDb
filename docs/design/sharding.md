@@ -545,8 +545,15 @@ node left on another release stays out of the cluster until it runs the same one
   databases (`Number`), and one that does not answer for its number whether it runs without it.
   Nothing is recorded then, and the answer names the node, the database and what to do: remove that
   node first, which is never refused for its sake. Of three nodes one of which lacks a database, no
-  other can be removed; a fourth can be added. A node that does not answer at all counts as one that
-  is down and comes back.
+  other can be removed; a fourth can be added.
+  A node that does not answer at all may be down for a while, or have lost what it had and not start
+  any more: nobody can tell. So a change that would take a group's majority of members that answer
+  from it is refused too (`503`), with nothing recorded; the silent node is asked again for 4 s
+  first. It is itself removed at any time. Before a leader changes its group's voters it waits for
+  most of the new ones to have answered it within the last second, for as long as a write waits
+  (15 s), and refuses the change otherwise: a node may have gone silent since, or the change be one
+  the catalog has from before. The group goes on with the members it has, and the request, sent
+  again, finishes it.
   A membership says which cluster it is and
   the next number to give (`cluster`, `next`), and every change raises that counter. The catalog
   takes a membership of its own cluster with a higher counter only, and no number goes from one

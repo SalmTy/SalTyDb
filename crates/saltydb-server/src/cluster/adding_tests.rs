@@ -1030,3 +1030,66 @@ fn a_node_that_does_not_name_the_one_asked_is_said_to() {
     wait_cell(&[&d], "K0", 7.0);
     running.into_iter().chain([d]).for_each(stopped);
 }
+
+/// Where one node does not answer, no other of three is removed: the groups
+/// would go on with two members of which one is silent, and one whose server
+/// does not start any more, as a group's folder is gone from it, answers never
+/// again. Nothing is recorded, every group takes writes still, and the silent
+/// node itself is removed. (Counted as one that comes back, it had the change
+/// recorded and put into the shards' logs, where nobody could commit it.)
+#[test]
+fn no_node_is_removed_while_another_one_does_not_answer() {
+    let (nodes, mut running) = founded(&["a", "b", "c"], &["a", "b", "c"]);
+    stopped(running.remove(0));
+    std::fs::remove_dir_all(nodes.folder("a", "P").join("raft").join("shard-0")).unwrap();
+    let broken = Arc::new(Registry::open(&nodes.listing("a", &["a", "b", "c"], "a", &["P"])).unwrap());
+    let e = broken.start_cluster().expect_err("started without a group's folder").to_string();
+    assert!(e.contains("the state of P/shard 0 is gone"), "{e}");
+    stopped(broken);
+    let all: Vec<&Node> = running.iter().collect();
+    wait_led(&all);
+    let before = next(all[0]);
+    for (through, other) in [(0, "c"), (1, "b"), (0, "b")] {
+        let e = cluster(all[through]).remove_node(other).expect_err("one node of two that answers");
+        assert!(is_transport(&e), "{e:?}");
+        let e = e.to_string();
+        assert!(e.contains("node a does not answer, and P/catalog could not go on"), "{e}");
+    }
+    assert_eq!((next(all[0]), next(all[1])), (before, before), "something was recorded");
+    (0..3).for_each(|k| write(all[1], "P", &format!("K{k}"), 8.0));
+    remove(all[0], "a");
+    assert_eq!(cluster(all[0]).membership().nodes.len(), 2);
+    (0..3).for_each(|k| write(all[1], "P", &format!("K{k}"), 9.0));
+    running.into_iter().for_each(stopped);
+}
+
+/// A removal the catalog has, asked for again once another node is down: the
+/// shards keep the members they have, and take writes, until that node is
+/// back, and the removal is finished then.
+#[test]
+fn a_shard_is_not_changed_to_members_most_of_which_are_silent() {
+    let (nodes, mut running) = founded(&["a", "b", "c"], &["a", "b", "c"]);
+    let through = cluster(&running[1]).clone();
+    let left = without_node(&again(|| through.recorded()), number(&running[2]));
+    let p = running[1].get("P").unwrap().clone();
+    assert!(again(|| through.propose_nodes(&p, &left)));
+    drop(p);
+    let has = |n: &Node| cluster(n).membership().nodes.len() == 2;
+    wait_long("the removal on every node", || running.iter().all(has), || said(&running.iter().collect::<Vec<_>>()));
+    stopped(running.remove(0));
+    wait_led(&running.iter().collect::<Vec<_>>());
+    let e = through.remove_node("c").expect_err("two members, one of them down").to_string();
+    assert!(e.contains("it would have no majority, as node a does not answer for it"), "{e}");
+    (0..3).for_each(|k| write(&running[0], "P", &format!("K{k}"), 8.0));
+    let a = nodes.start("a", &["a", "b", "c"]);
+    again(|| match through.remove_node("c") {
+        Err(Error::NotFound { .. }) => Ok(()),
+        other => other,
+    });
+    for s in 0..3 {
+        assert_eq!(through.members_told(1, "P", Some(s)).unwrap().map(|(_, v)| v), Some(vec![1, 2]));
+    }
+    wait_cell(&[&a, &running[0]], "K2", 8.0);
+    drop(through);
+    running.into_iter().chain([a]).for_each(stopped);
+}

@@ -322,3 +322,35 @@ fn a_change_is_kept_by_a_node_without_the_database_only_where_a_group_needs_it()
         assert_eq!(kept_by(&[1, 2], &five, &without_node(&five, id)), None, "without {id}");
     }
 }
+
+/// Which changes of the nodes are kept from being made by nodes that do not
+/// answer: those after which a group that has a majority without them has none.
+/// None that takes such a node out, and none for a group that is not changed,
+/// or stands still already.
+#[test]
+fn a_change_is_kept_by_a_silent_node_only_where_a_group_loses_its_majority() {
+    use super::members::{stopped_by, without_node};
+    let of = |nodes: u64, shards: &[&[u64]]| ClusterMembership {
+        cluster: 1,
+        next: nodes + 1,
+        nodes: (1..=nodes).map(|id| MemberNode { id, name: format!("n{id}"), address: String::new() }).collect(),
+        shards: shards.iter().map(|s| s.to_vec()).collect(),
+    };
+    let three = of(3, &[&[1, 2, 3]]);
+    assert_eq!(stopped_by(&[], &three, &without_node(&three, 3)), None);
+    assert_eq!(stopped_by(&[1], &three, &without_node(&three, 3)), Some((1, None)));
+    assert_eq!(stopped_by(&[1], &three, &without_node(&three, 1)), None);
+    assert_eq!(stopped_by(&[1, 2], &three, &three), None, "nothing is changed");
+    // (The silent node takes a copy over beside two that answer.)
+    let four = of(4, &[&[2, 3, 4]]);
+    assert_eq!(stopped_by(&[1], &four, &without_node(&four, 4)), None);
+    // Two copies: the shard goes from two that answer to one of two.
+    let four = of(4, &[&[1, 2], &[3, 4]]);
+    assert_eq!(stopped_by(&[1], &four, &without_node(&four, 4)), Some((1, Some(1))));
+    // One that has no majority as it is keeps nothing.
+    let four = of(4, &[&[1, 4]]);
+    assert_eq!(stopped_by(&[1], &four, &without_node(&four, 4)), None);
+    let five = of(5, &[]);
+    assert_eq!(stopped_by(&[1, 2], &five, &without_node(&five, 3)), Some((1, None)));
+    assert_eq!(stopped_by(&[1, 2], &five, &without_node(&five, 2)), None);
+}

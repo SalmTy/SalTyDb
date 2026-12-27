@@ -307,7 +307,8 @@ cluster any more, whatever its list says, the `CatalogNode` neither: remove it
 (`saltydb.AddNode`). A majority of the nodes must be up for that. Do so before any other node is
 removed: while a node runs without one of its data folders, or without a database the others have, a
 change of the nodes that would leave that database without a majority is refused (`503`), and the
-answer names the node and the database.
+answer names the node and the database. The same goes while a node does not answer: of three nodes one
+of which is down, or does not start any more, only that one can be removed.
 
 **A node moves to another address** with all its data folders: stop it, move it, give the new
 address in every node's `Nodes` list, restart the nodes one after another, and ask any node to add

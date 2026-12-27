@@ -6,6 +6,11 @@ use super::*;
 /// `Cluster::learn_of`).
 const NODES_ASK: Duration = Duration::from_secs(1);
 
+/// How long a node that does not answer is asked again before a change of the
+/// nodes is refused for it: one that was started a moment ago is taken to be
+/// down for a second.
+const ANSWER_WAIT: Duration = Duration::from_secs(4);
+
 /// The last number a node can have: a transaction's id has room for no
 /// higher one.
 const LAST_NUMBER: NodeId = 65_535;
@@ -76,7 +81,8 @@ pub(super) fn raised(m: &ClusterMembership) -> ClusterMembership {
 /// majority of the group's members would lack the database, or such a node is
 /// to take the group over and never catches up. (None where one of them is
 /// removed: every group has at least as many members with the database after
-/// as before, and nothing but that mends it.)
+/// as before, and nothing but that mends those that have a majority without
+/// it.)
 pub(super) fn kept_by(lacking: &[NodeId], m: &ClusterMembership, new: &ClusterMembership) -> Option<(NodeId, Group)> {
     if lacking.iter().any(|id| m.node(*id).is_some() && new.node(*id).is_none()) {
         return None;
@@ -92,10 +98,29 @@ pub(super) fn kept_by(lacking: &[NodeId], m: &ClusterMembership, new: &ClusterMe
     })
 }
 
+/// Of nodes that do not answer, one for which a group that has a majority of
+/// its members now would have none once the nodes change from `m` to `new`,
+/// and that group. (None where one of them is removed, as in `kept_by`, nor
+/// for a group that stands still already.)
+pub(super) fn stopped_by(away: &[NodeId], m: &ClusterMembership, new: &ClusterMembership) -> Option<(NodeId, Group)> {
+    if away.iter().any(|id| m.node(*id).is_some() && new.node(*id).is_none()) {
+        return None;
+    }
+    let all = |m: &ClusterMembership| m.nodes.iter().map(|n| n.id).collect::<Vec<_>>();
+    let short = |on: &[NodeId]| on.iter().filter(|id| !away.contains(id)).count() * 2 <= on.len();
+    let shards = m.shards.iter().zip(&new.shards).enumerate();
+    let groups = shards.map(|(s, (was, on))| (Some(s as u32), was.clone(), on.clone()));
+    std::iter::once((None, all(m), all(new))).chain(groups).find_map(|(group, was, on)| {
+        let first = on.iter().find(|id| away.contains(id))?;
+        (short(&on) && !short(&was)).then_some((*first, group))
+    })
+}
+
 /// What another member of the cluster says as it is asked for its databases
 /// (see `Cluster::ask_members`).
 pub(super) enum Says {
-    /// Nothing: it may be down, and have all of them.
+    /// Nothing: it may be down, and have all of them, or not start any more
+    /// (see `stopped_by`).
     Nothing,
     Has(NumberTold),
     /// It runs, and does not let this node in.
@@ -361,7 +386,7 @@ impl Cluster {
 
     /// The members of a group as the member on node `n` last applied them
     /// (see `Msg::GroupMembers`).
-    fn members_told(&self, n: NodeId, db: &str, group: Group) -> Result<Option<(LogId, Vec<NodeId>)>> {
+    pub(super) fn members_told(&self, n: NodeId, db: &str, group: Group) -> Result<Option<(LogId, Vec<NodeId>)>> {
         if n == self.me() {
             return Ok(self.committed_members(db, group));
         }
@@ -433,9 +458,44 @@ impl Cluster {
     /// `kept_by`): that node answers for its number no more. A group goes on
     /// to its new members as the change is in its leader's log, before anyone
     /// has it: it committed nothing any more, though all its data was there,
-    /// and no other change of the nodes could be made in it. (One that is only
-    /// down comes back, and keeps nothing from being changed.)
+    /// and no other change of the nodes could be made in it.
+    ///
+    /// Nor is a group left without a majority that answers: whether a node is
+    /// down for a while, or lost what it had and does not start any more, is
+    /// not known from here, and the second never makes that majority whole.
+    /// (That node itself is removed, whichever it is.)
     fn refuse_without_majority(&self, says: &MembersSay, m: &ClusterMembership, new: &ClusterMembership) -> Result<()> {
+        self.refuse_for_one_that_lacks(says, m, new)?;
+        let away = |says: &MembersSay| -> Vec<NodeId> {
+            says.iter().filter(|(_, says)| matches!(says, Says::Nothing)).map(|(n, _)| n.id).collect()
+        };
+        let (mut silent, until) = (away(says), Instant::now() + ANSWER_WAIT);
+        while let Some((id, group)) = stopped_by(&silent, m, new) {
+            if Instant::now() >= until || self.stop.load(Ordering::Acquire) {
+                let name = m.node(id).map_or("", |n| &n.name);
+                let db = self.databases()?.first().map(|db| db.name().to_string()).unwrap_or_default();
+                return Err(io_err(format!(
+                    "the cluster's nodes are not changed: node {name} does not answer, and {} could not go on with the members it would get. Start that node first. If it does not start any more, or has lost a data folder, remove it first (RemoveNode)",
+                    group_name(&db, group)
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(200));
+            let says = self.ask_members(m);
+            self.refuse_in_part(m, &says)?;
+            self.refuse_for_one_that_lacks(&says, m, new)?;
+            silent = away(&says);
+        }
+        Ok(())
+    }
+
+    /// See `refuse_without_majority`: for the nodes that say they lack a
+    /// database.
+    fn refuse_for_one_that_lacks(
+        &self,
+        says: &MembersSay,
+        m: &ClusterMembership,
+        new: &ClusterMembership,
+    ) -> Result<()> {
         for db in self.databases()? {
             let lacking: Vec<_> =
                 says.iter().filter_map(|(n, says)| Some((n.id, says.lacks(n, m.cluster, db.name())?))).collect();
@@ -884,6 +944,26 @@ impl Cluster {
         }
         // The learners' joint configuration may still be committing: wait it out.
         let deadline = Instant::now() + WRITE_TIMEOUT;
+        // (A group goes by its new members once the change is in its leader's
+        // log: where most of them do not answer it could never be taken back,
+        // nor another made.)
+        while let Some(silent) = self.most_silent(&raft, &wanted) {
+            if self.leading(database, group).is_err() {
+                return Ok(Msg::NotLeader { leader: None });
+            }
+            if Instant::now() >= deadline {
+                let names: Vec<String> = silent
+                    .iter()
+                    .map(|id| self.node_name(*id).map_or_else(|| format!("number {id}"), |n| format!("node {n}")))
+                    .collect();
+                return Err(io_err(format!(
+                    "the members of {} are not changed: it would have no majority, as {} does not answer for it",
+                    group_name(database, group),
+                    names.join(", ")
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
         loop {
             let learners: BTreeSet<NodeId> = {
                 let m = raft.metrics();
@@ -936,6 +1016,20 @@ impl Cluster {
                 }
             };
         }
+    }
+
+    /// Those of the members a group is to have that have not answered its
+    /// leader, this node, for a moment, where they are half of them or more.
+    fn most_silent(&self, raft: &Raft, wanted: &BTreeSet<NodeId>) -> Option<Vec<NodeId>> {
+        use openraft::Instant as _;
+        let m = raft.metrics();
+        let m = m.borrow_watched();
+        let answers = |id: &NodeId| {
+            let at = m.heartbeat.as_ref().and_then(|h| h.get(id).copied().flatten());
+            *id == self.me() || at.is_some_and(|at| at.elapsed() < CONTACT_FRESH)
+        };
+        let silent: Vec<NodeId> = wanted.iter().filter(|id| !answers(id)).copied().collect();
+        (silent.len() * 2 >= wanted.len()).then_some(silent)
     }
 
     /// Whether this node's member of a group has applied a change of members
