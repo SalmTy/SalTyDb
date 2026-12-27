@@ -172,6 +172,10 @@ fn none_leads_round(
                 els.push(match r.at.get(p)? {
                     At::Own(q) if mine.contains(q) => vec![coords[*q]],
                     At::One(e) => vec![*e],
+                    At::Met(e) => {
+                        let beneath = leaves_of(&there.dims[p], *e).into_iter();
+                        std::iter::once(*e).chain(beneath.filter(|_| all[*i].1.qualifier != Qualifier::Leaf)).collect()
+                    }
                     At::Of(e, ps) if known(ps) => {
                         lookup(&there.dims[p], &from.value(model, e, &coords)?.as_text()).into_iter().collect()
                     }

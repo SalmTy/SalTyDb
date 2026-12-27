@@ -123,6 +123,10 @@ enum At<'e> {
     /// The reading cell's own at this position, of the same dimension.
     Own(usize),
     One(ElementId),
+    /// An element of a dimension of several hierarchies, met with the
+    /// reading cell's own (a consolidation of another of them): itself, or
+    /// leaves beneath it.
+    Met(ElementId),
     /// Worked out from the reading cell's elements at some positions.
     Of(&'e CExpr, Vec<usize>),
     /// A child of the reading cell's own element.
@@ -190,7 +194,8 @@ fn references_of<'e>(
             .collect()
     };
     let mut refer = |cube: Option<usize>, at: Option<Vec<At<'e>>>, figure: bool, under: &[(&'e CExpr, bool)]| {
-        let certain = at.as_ref().is_some_and(|at| at.iter().all(|a| matches!(a, At::Own(_) | At::One(_))));
+        let certain =
+            at.as_ref().is_some_and(|at| at.iter().all(|a| matches!(a, At::Own(_) | At::One(_) | At::Met(_))));
         if at.is_some() || figure {
             let at = at.unwrap_or_default();
             out.push(Ref { node: address(e), cube, at, figure, certain, under: under.to_vec() });
@@ -200,7 +205,9 @@ fn references_of<'e>(
         CExpr::Cell(subst, _) => {
             let mut at: Vec<At<'e>> = (0..here[own].dims.len()).map(At::Own).collect();
             for (p, id) in subst {
-                at[*p] = At::One(*id);
+                let d = &here[own].dims[*p];
+                let several = d.hierarchies().count() > 1 && !d.element_type(*id).is_leaf();
+                at[*p] = if several { At::Met(*id) } else { At::One(*id) };
             }
             refer(Some(own), Some(at), false, under);
         }
@@ -302,6 +309,9 @@ fn elements_of(
         .map(|(at, d)| match at {
             At::Own(p) => mine(*p),
             At::One(e) => Els::Some([*e].into_iter().collect()),
+            // (A leaf's own cells meet nothing.)
+            At::Met(e) if leaf => Els::Some([*e].into_iter().collect()),
+            At::Met(e) => Els::Some(std::iter::once(*e).chain(leaves_of(d, *e)).collect()),
             At::Of(e, positions) if positions.len() == 1 => {
                 let p = positions[0];
                 let ids: Vec<ElementId> = match mine(p) {
