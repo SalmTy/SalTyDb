@@ -398,6 +398,8 @@ not say who it is. Make the address unreachable from the nodes while the request
   meet, and `Apart` in `ClusterStatus` shows it. Keep one, stop the other, empty its data folders
   and add it again.
 
+### Settings of `Cluster`
+
 | Field | Default | Description |
 | --- | --- | --- |
 | `NodeId` | required | This node's id (must appear in `Nodes`). |
