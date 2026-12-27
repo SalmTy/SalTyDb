@@ -335,6 +335,118 @@ fn a_session_ends_with_the_token_it_was_opened_by() {
 }
 
 #[test]
+fn a_session_ends_with_the_token_that_has_expired() {
+    let s = started();
+    let lasts = std::time::Duration::from_secs(8);
+    let days = lasts.as_secs_f64() / 86_400.0;
+    let (token, _) = made(&s.by("u1", "POST", MAKE, json!({ "Name": "short", "ExpiresInDays": days })));
+    let ends = std::time::Instant::now() + lasts;
+    let cookie = cookie_of(bearer(&s, &token, "GET", "ActiveUser", Value::Null).ok());
+    s.with(&cookie, "GET", "ActiveUser", Value::Null).ok();
+    let password = s.session("u1", "pw");
+    // (It was made a moment before, and ends that long after.)
+    std::thread::sleep(ends.saturating_duration_since(std::time::Instant::now()) + std::time::Duration::from_secs(1));
+    for _ in 0..2 {
+        assert_eq!(s.with(&cookie, "GET", "ActiveUser", Value::Null).status, 401);
+    }
+    assert!(!signs_in(&s, &token));
+    s.with(&password, "GET", "ActiveUser", Value::Null).ok();
+}
+
+/// A session `who` opens with their password, acting as `user`.
+#[track_caller]
+fn acting_as(s: &Server, who: &str, user: &str) -> String {
+    let cookie = cookie_of(s.acting(who, user, "GET", "ActiveUser", Value::Null).ok());
+    let r = s.with(&cookie, "GET", "ActiveUser", Value::Null);
+    assert_eq!(r.ok().body["Name"], user);
+    cookie
+}
+
+#[test]
+fn a_session_acting_as_a_user_ends_with_the_rights_of_who_acts() {
+    let s = started();
+    s.user("u2", &["G1"]);
+    s.group("G2");
+    let groups = |of: &[&str]| -> Value {
+        let binds: Vec<String> = of.iter().map(|g| format!("Groups('{g}')")).collect();
+        json!({ "Groups@odata.bind": binds })
+    };
+    let make = |who: &str, group: &str| s.user(who, &[group]);
+    let again = json!({ "Name": "sub", "Password": "pw", "Groups@odata.bind": ["Groups('DataAdmin')"] });
+    let ends: [(&str, &str, Vec<(&str, &str, Value)>); 7] = [
+        ("disabled", "ADMIN", vec![("PATCH", "Users('sub')", json!({ "Enabled": false }))]),
+        (
+            "disabled and enabled",
+            "ADMIN",
+            vec![
+                ("PATCH", "Users('sub')", json!({ "Enabled": false })),
+                ("PATCH", "Users('sub')", json!({ "Enabled": true })),
+            ],
+        ),
+        ("demoted", "ADMIN", vec![("PATCH", "Users('sub')", groups(&["G1", "SecurityAdmin"]))]),
+        ("demoted, a data administrator", "DataAdmin", vec![("PATCH", "Users('sub')", groups(&["G1"]))]),
+        ("deleted", "ADMIN", vec![("DELETE", "Users('sub')", Value::Null)]),
+        (
+            "deleted and made again",
+            "DataAdmin",
+            vec![("DELETE", "Users('sub')", Value::Null), ("POST", "Users", again)],
+        ),
+        ("given another password", "ADMIN", vec![("PATCH", "Users('sub')", json!({ "Password": "new" }))]),
+    ];
+    for (what, group, changes) in ends {
+        make("sub", group);
+        let (cookie, other) = (acting_as(&s, "sub", "u1"), acting_as(&s, ADMIN, "u1"));
+        for (method, path, body) in changes {
+            s.admin(method, path, body);
+        }
+        for _ in 0..2 {
+            assert_eq!(s.with(&cookie, "GET", "ActiveUser", Value::Null).status, 401, "{what}");
+        }
+        assert_eq!(s.with(&cookie, "POST", "Sandboxes", json!({ "Name": "mine" })).status, 401, "{what}");
+        // The user's own sessions, and another administrator's as them, go on.
+        s.with(&other, "GET", "ActiveUser", Value::Null).ok();
+        s.get("u1", "ActiveUser").ok();
+        if s.get(ADMIN, "Users('sub')").status == 200 {
+            s.admin("DELETE", "Users('sub')", Value::Null);
+        }
+    }
+    // An administrator who stays one goes on, whatever else changes.
+    make("sub", "ADMIN");
+    let cookie = acting_as(&s, "sub", "u2");
+    s.admin("PATCH", "Users('sub')", groups(&["DataAdmin", "G2"]));
+    s.admin("PATCH", "Users('sub')", json!({ "FriendlyName": "Sub" }));
+    s.with(&cookie, "GET", "ActiveUser", Value::Null).ok();
+    // But not as a user who has become one nobody, or not they, may act as.
+    s.admin("PATCH", "Users('u2')", groups(&["SecurityAdmin"]));
+    assert_eq!(s.with(&cookie, "GET", "ActiveUser", Value::Null).status, 401);
+    let cookie = acting_as(&s, ADMIN, "u2");
+    s.admin("PATCH", "Users('u2')", groups(&["ADMIN"]));
+    assert_eq!(s.with(&cookie, "GET", "Users", Value::Null).status, 401);
+}
+
+#[test]
+fn a_request_let_in_before_who_acts_is_disabled_changes_no_users_after() {
+    let s = started();
+    s.user("sub", &["ADMIN"]);
+    let token = ("POST", MAKE, json!({ "Name": "after" }));
+    // (Between two requests of the batch, by a process that the user acted
+    // as may run.)
+    s.admin(
+        "POST",
+        "Processes",
+        json!({ "Name": "Off", "PrologProcedure": "CellPutN(1, '}ClientProperties', 'sub', 'IsDisabled');",
+            "HasSecurityAccess": true }),
+    );
+    s.rights("}ProcessSecurity", "G1", "Off:READ");
+    let off = act("Processes('Off')", "ExecuteWithReturn");
+    let r = signed_out_first(&s, "sub", "u1", &[("POST", &off, json!({})), token.clone()]);
+    assert_eq!(r[0].1["ProcessExecuteStatusCode"], "CompletedSuccessfully", "{r:?}");
+    assert_eq!((enabled(&s, "sub"), r[1].0), (json!(false), 401), "{r:?}");
+    s.admin("PATCH", "Users('sub')", json!({ "Enabled": true }));
+    assert_eq!(signed_out_first(&s, "sub", "u1", &[token])[0].0, 201);
+}
+
+#[test]
 fn a_request_let_in_before_its_token_is_revoked_makes_no_way_in_after() {
     let s = started();
     let (token, _) = made(&s.by(ADMIN, "POST", MAKE, json!({ "Name": "found" })));

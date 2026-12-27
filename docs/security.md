@@ -238,9 +238,16 @@ apply as for the user, and writes are the user's. The server's events log record
 | The user does not exist | `400` "The user specified in the impersonation request does not exist." |
 | The user is an administrator, or disabled; or a security administrator and the caller only a data administrator | `403` "You have insufficient rights to impersonate the user specified!" |
 | The header is empty | Ignored |
-| A request with the session cookie only | The session's user (the header is read when credentials are sent) |
+| A request with the session cookie only | The session's user (the header is read when credentials are sent), while who acts still may (below) |
 
 Who may act as whom, and the answers (plain text), are as the reference server's.
+
+A session opened so ends with the right to open it: its next request is answered `401` once the
+administrator who acts is disabled (enabled again meanwhile or not), deleted, no longer in `ADMIN`
+or `DataAdmin`, or has another password (where they signed in with one), and once the user is one
+they may not act as. A request already admitted goes on, but changes no user, group, right,
+password or token from then on (`401`). On a cluster, one disabled and enabled again on another node
+between two requests of the session is let on, as with their own sessions.
 
 Three things are not done with the user's rights but with those of who acts, since they outlast
 the acting: setting the user's password, making an application token for them, and writing the

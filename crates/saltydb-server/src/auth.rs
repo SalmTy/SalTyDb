@@ -53,8 +53,12 @@ impl Means {
 
     /// Whether what a request of `user` signed in with is still there: an
     /// application token neither revoked nor past its end since, of a user
-    /// who may sign in.
+    /// who may sign in; and an administrator who acts as the user, who may
+    /// still (see `Acting::holds`).
     pub fn holds(&self, model: &saltydb_core::Model, user: &str) -> bool {
+        if self.acting.as_ref().is_some_and(|a| !a.holds(model, user)) {
+            return false;
+        }
         let Some(hash) = &self.token else { return true };
         let owner = self.acting.as_ref().map_or(user, |a| &a.by);
         model
@@ -76,16 +80,50 @@ impl Means {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Acting {
     pub by: String,
-    /// Whether a provider's token makes them one who manages security
-    /// (`None`: as the database has them at the time).
-    manages: Option<bool>,
+    /// The groups a provider's token gives them (see `Principal::given`).
+    given: Vec<String>,
+    /// Their password as it was when they gave it (see `password_print`;
+    /// `None`: they signed in with an application token, which outlives a
+    /// change of the password).
+    password: Option<u64>,
 }
 
 impl Acting {
+    /// Who acts, with the groups the database has them in now.
+    fn principal(&self, model: &saltydb_core::Model) -> Option<Principal> {
+        let p = Principal::for_user(model, &self.by)?;
+        if self.given.is_empty() {
+            return Some(p);
+        }
+        let groups = [p.groups, self.given.clone()].concat();
+        let admin = p.admin || groups.iter().any(|g| g.eq_ignore_ascii_case(ADMIN));
+        Some(Principal::new(p.user, groups, admin))
+    }
+
     /// Whether who acts manages security themselves.
     pub fn manages_security(&self, model: &saltydb_core::Model) -> bool {
-        self.manages.unwrap_or_else(|| Principal::for_user(model, &self.by).is_some_and(|p| p.can_manage_security()))
+        self.principal(model).is_some_and(|p| p.can_manage_security())
     }
+
+    /// Whether they may still act as `user`: they are neither deleted nor
+    /// disabled, have the password they gave, and are still an
+    /// administrator who may act as the user, as the user is now (one made
+    /// an administrator since is nobody's to act as).
+    fn holds(&self, model: &saltydb_core::Model, user: &str) -> bool {
+        model.user(&self.by).is_some_and(|u| u.enabled)
+            && self.password.is_none_or(|known| known == password_print(model, &self.by))
+            && self
+                .principal(model)
+                .zip(Principal::for_user(model, user))
+                .is_some_and(|(by, user)| may_act_as(&by, &user))
+    }
+}
+
+/// Whether `by` may act as `user`: administrators and data administrators
+/// may, never as an administrator, and a data administrator not as a
+/// security administrator (rights it does not have).
+fn may_act_as(by: &Principal, user: &Principal) -> bool {
+    by.can_change_model() && !user.admin && (by.admin || !user.in_group(SECURITY_ADMIN))
 }
 
 impl Identity {
@@ -602,11 +640,16 @@ impl Sessions {
     }
 
     /// Lets the sessions of a user on this server in no more, the user
-    /// disabled here or enabled again: each closes at its next request with
-    /// its cookie alone. (Listed until then, and the user active.)
+    /// disabled here or enabled again, nor those the user opened acting as
+    /// another: each closes at its next request with its cookie alone.
+    /// (Listed until then, and the user active.)
     pub fn end_when_used(&self, user: &str) {
         let mut open = self.open.lock();
-        let of_user = open.map.iter().filter(|(_, (i, _))| i.user.eq_ignore_ascii_case(user));
+        let acts = |sid: &u64| {
+            let by = open.means.get(sid).and_then(|m| m.acting.as_ref());
+            by.is_some_and(|a| a.by.eq_ignore_ascii_case(user))
+        };
+        let of_user = open.map.iter().filter(|(sid, (i, _))| i.user.eq_ignore_ascii_case(user) || acts(sid));
         let sids: Vec<u64> = of_user.map(|(sid, _)| *sid).collect();
         open.password_at.extend(sids.into_iter().map(|sid| (sid, NOBODYS)));
     }
@@ -800,9 +843,7 @@ fn note_sign_in(db: &Database, user: &saltydb_core::security::UserInfo) {
 
 /// The user an administrator acts as (the impersonation header: see
 /// `compat::IMPERSONATE_HEADER`), or why not, as the reference server
-/// decides: administrators and data administrators may, never as an
-/// administrator, and a data administrator not as a security administrator
-/// (rights it does not have).
+/// decides (see `may_act_as`).
 fn impersonate(db: &Arc<Database>, caller: &Identity, headers: &HeaderMap) -> Result<Option<Identity>, Reply> {
     let Some(target) = headers.get(crate::compat::IMPERSONATE_HEADER).and_then(|v| v.to_str().ok()).map(str::trim)
     else {
@@ -826,7 +867,7 @@ fn impersonate(db: &Arc<Database>, caller: &Identity, headers: &HeaderMap) -> Re
     let Some(p) = Principal::for_user(&model, &user.name) else {
         return Err(text(400, "Error: Bad Request\nThe user specified in the impersonation request does not exist.\n"));
     };
-    if p.admin || !user.enabled || (p.in_group(SECURITY_ADMIN) && !caller.admin) {
+    if !user.enabled || !may_act_as(&caller, &p) {
         return Err(text(403, "Error: Forbidden\nYou have insufficient rights to impersonate the user specified!\n"));
     }
     tracing::info!(database = db.name(), administrator = caller.user, user = user.name, "acting as another user");
@@ -1160,7 +1201,8 @@ pub fn authenticate(
         let open = |id: String| {
             let (means, identity) = (sessions.means_of(&id)?, sessions.current(&id, db)?);
             // (A session ends with the application token it was opened by:
-            // who had found one went on after it was revoked.)
+            // who had found one went on after it was revoked; and with the
+            // rights of the administrator who acts as its user.)
             if !means.holds(&db.model(), &identity.user) {
                 sessions.close(&id);
                 return None;
@@ -1207,9 +1249,8 @@ pub fn authenticate(
         Some(caller) => match impersonate(db, &caller, headers) {
             Ok(Some(user)) => {
                 if user.user != caller.user {
-                    let provided = stateless && !value.starts_with(API_TOKEN_PREFIX);
-                    let manages = provided.then(|| caller.principal().can_manage_security());
-                    means.acting = Some(Acting { by: caller.user, manages });
+                    let password = means.token.is_none().then(|| password_print(&db.model(), &caller.user));
+                    means.acting = Some(Acting { by: caller.user, given: caller.given, password });
                 }
                 Some(user)
             }
