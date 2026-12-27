@@ -1087,8 +1087,14 @@ fn a_shard_is_not_changed_to_members_most_of_which_are_silent() {
     drop(p);
     let has = |n: &Node| cluster(n).membership().nodes.len() == 2;
     wait_long("the removal on every node", || running.iter().all(has), || said(&running.iter().collect::<Vec<_>>()));
+    // (Node b is to lead every shard: it has to hear from node c, which the
+    // catalog has no more and its group counts still, how far that is.)
+    let hold = |c: &Node, held| (0..3).for_each(|s| cluster(c).hold("P", Some(s), held).unwrap());
+    hold(&running[2], true);
     stopped(running.remove(0));
     wait_led(&running.iter().collect::<Vec<_>>());
+    hold(&running[1], false);
+    assert!((0..3).all(|s| through.leading("P", Some(s)).is_ok()), "{}", said(&[&running[0], &running[1]]));
     let e = through.remove_node("c").expect_err("two members, one of them down").to_string();
     assert!(e.contains("it would have no majority, as node a does not answer for it"), "{e}");
     (0..3).for_each(|k| write(&running[0], "P", &format!("K{k}"), 8.0));

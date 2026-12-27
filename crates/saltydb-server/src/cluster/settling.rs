@@ -97,9 +97,17 @@ impl Cluster {
     }
 
     /// What the other nodes tell a new leader of a shard. (One that could
-    /// not be reached a moment ago is not asked.)
+    /// not be reached a moment ago is not asked.) Those the catalog's group
+    /// counts are asked too, where the catalog has removed them already: a
+    /// majority of these is what tells how far the catalog is. (Of three nodes
+    /// one of which was being removed, with another one down, the third heard
+    /// of no majority, and the shards it came to lead took no write until
+    /// the removal was finished, for which the node that was down is needed.)
     fn ask_owners(&self, database: &str, shard: u32) -> Vec<Told> {
-        let others: Vec<NodeId> = self.members(None).into_iter().filter(|n| *n != self.me()).collect();
+        let counted = self.raft(database, None).map(|raft| raft.metrics().borrow_watched().membership_config.clone());
+        let counted = counted.iter().flat_map(|m| m.membership().voter_ids());
+        let nodes: BTreeSet<NodeId> = self.members(None).into_iter().chain(counted).collect();
+        let others: Vec<NodeId> = nodes.into_iter().filter(|n| *n != self.me()).collect();
         let msg = Msg::ShardOwners { db: database.into(), shard };
         let ask = |node: NodeId| {
             if self.is_down(node) {
