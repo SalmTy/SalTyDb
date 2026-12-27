@@ -284,6 +284,20 @@ fn model_of(secured: bool) -> Cluster {
     cl
 }
 
+/// Two cubes of east on two shards, led by two nodes: `cube` is moved where
+/// it landed on the shard of `beside`.
+fn set_apart(cl: &Cluster, cube: &str, beside: &str) {
+    let shard = |n: &Node, cube: &str| n.registry.get(E).unwrap().model().cube(cube).map(|c| c.shard()).ok();
+    if shard(cl.n(0), cube) == shard(cl.n(0), beside) {
+        let to = 1 - shard(cl.n(0), beside).unwrap();
+        cl.n(0).ok(E, "POST", &format!("Cubes('{cube}')/saltydb.MoveToShard"), json!({ "Shard": to }));
+        retry("the move in every catalog", || {
+            cl.nodes.iter().all(|n| shard(n, cube) == Some(to)).then_some(()).ok_or_else(|| "moving".into())
+        });
+        cl.settle();
+    }
+}
+
 fn put(n: &Node, db: &str, cube: &str, r: &str, query: &str, value: Value) {
     n.ok(
         db,
@@ -815,8 +829,8 @@ fn cell_security_that_reads_another_node_asks_it_once_for_a_grid() {
     let shown = n.values(E, "", mdx).iter().filter(|v| !v.is_null()).count();
     // (Ten days are written, four of them closed, and the total with them.)
     assert_eq!(shown, 6);
-    let trips = trips() - before;
-    assert!((1..=6).contains(&trips), "{trips} round trips for a grid of 301 cells");
+    let made = trips() - before;
+    assert!((1..=6).contains(&made), "{made} round trips for a grid of 301 cells");
 }
 
 /// Rights that read a cube the other node leads where a cell without a
@@ -903,6 +917,83 @@ fn rights_that_rest_on_a_circular_cell_of_another_node_are_none_at_every_node() 
                     let (s, v) = n.call(E, "POST", &format!("Cubes('{cube}')/{SCHEMA_ALIAS}.Update"), body);
                     assert_eq!(s, status, "{at}: {r}: {v}");
                 }
+            }
+        }
+    }
+}
+
+/// Rights whose rule reads a cell where members of two hierarchies meet, in
+/// a cube that reads one the other node leads there: a cell round in a
+/// circle beneath the total closes them at every node. The formulas of a
+/// query over such a cell, alone or in a function over a set, give nothing,
+/// and those beside it everybody's value; and the user's rights are those
+/// of the groups they are in at each query, a right of another group's
+/// among them.
+#[test]
+fn formulas_over_rights_that_rest_on_members_that_meet_at_every_node() {
+    let cl = model_of(true);
+    let a = cl.n(0);
+    let post = |path: &str, body: Value| a.ok(E, "POST", path, body);
+    let hierarchy = |name: &str, totals: &[(&str, &[&str])]| {
+        let above = totals.iter().map(|(t, _)| json!({ "Name": t, "Type": "Consolidated" }));
+        let leaves = ["p1", "p2", "p3", "p4"].map(|l| json!({ "Name": l }));
+        let edge = |t: &str, c: &str| json!({ "ParentName": t, "ComponentName": c });
+        let edges: Vec<Value> = totals.iter().flat_map(|(t, kids)| kids.iter().map(|k| edge(t, k))).collect();
+        json!({ "Name": name, "Elements": above.chain(leaves).collect::<Vec<_>>(), "Edges": edges })
+    };
+    let own = hierarchy("P", &[("X", &["p1", "p2"]), ("Y", &["p3", "p4"])]);
+    let alt = hierarchy("Alt", &[("Both", &["p1", "p2", "p3", "p4"])]);
+    post("Dimensions", json!({ "Name": "P", "Hierarchies": [own, alt] }));
+    post("Dimensions", dimension("K", &["loop", "hide", "pass", "sum"]));
+    for cube in ["Far", "Near"] {
+        post("Cubes", json!({ "Name": cube, "Dimensions@odata.bind": ["Dimensions('P')", "Dimensions('K')"] }));
+    }
+    cl.settle();
+    set_apart(&cl, "Far", "Near");
+    let circle = "['p1', 'loop'] = N: ['loop'] + 1; ['hide'] = N: IF(['loop'] > 0, 9, 5);";
+    a.ok(E, "PATCH", "Cubes('Far')", json!({ "Rules": circle }));
+    let met = "['pass'] = C: DB('Far', !P, 'hide'); ['sum'] = C: ['P':'Alt':'Both', 'pass'];";
+    a.ok(E, "PATCH", "Cubes('Near')", json!({ "Rules": met }));
+    post("Groups", json!({ "Name": "G" }));
+    post("Groups", json!({ "Name": "H" }));
+    post("Users", json!({ "Name": "u", "Password": "pw", "Groups@odata.bind": ["Groups('G')"] }));
+    for cube in ["C0", "C1"] {
+        let sec = format!("}}CellSecurity_{cube}");
+        post("Cubes", json!({ "Name": sec, "Dimensions@odata.bind": ["Dimensions('R')", "Dimensions('}Groups')"] }));
+        let right = |x: &str| {
+            format!("S: IF(!}}Groups @= 'G', IF(DB('Near', '{x}', 'sum') > 100, 'NONE', 'WRITE'), IF(!}}Groups @= 'H', 'READ', ''));")
+        };
+        let text = format!("['r1'] = {} ['r3'] = {}", right("X"), right("Y"));
+        a.ok(E, "PATCH", &format!("Cubes('%7D{}')", &sec[1..]), json!({ "Rules": text }));
+    }
+    cl.settle();
+    let set = |i: usize, user: &str, pw: &str| *cl.n(i).as_user.lock().unwrap() = Some((user.into(), pw.into()));
+    // The other node's cells are asked for as the total they meet at.
+    let mdx = |cube: &str| {
+        format!(
+            "WITH MEMBER [M].[M].[twice] AS [M].[M].[v] * 2 \
+             MEMBER [M].[M].[both] AS Sum({{[R].[R].[r1], [R].[R].[r3]}}, [M].[M].[v]) \
+             MEMBER [M].[M].[one] AS Sum({{[R].[R].[r3]}}, [M].[M].[v]) \
+             SELECT {{[M].[M].[v], [M].[M].[twice], [M].[M].[both], [M].[M].[one]}} ON 0, \
+             {{[R].[R].[r1], [R].[R].[r3], [R].[R].[Tot]}} ON 1 FROM [{cube}]"
+        )
+    };
+    for (groups, closed) in [(&["G"][..], true), (&["G", "H"], false), (&["G"], true), (&["H"], false)] {
+        set(0, "admin", ADMIN_PASSWORD);
+        let bind: Vec<String> = groups.iter().map(|g| format!("Groups('{g}')")).collect();
+        a.ok(E, "PATCH", "Users('u')", json!({ "Groups@odata.bind": bind }));
+        cl.settle();
+        set(0, "u", "pw");
+        set(1, "u", "pw");
+        for (cube, plus) in [("C0", 0), ("C1", 10)] {
+            let (one, three) = (1 + plus, 3 + plus);
+            let total = 6 + 3 * plus;
+            let shown = |v: i64| if closed { Value::Null } else { json!(v) };
+            let mut want = vec![shown(one), shown(2 * one), shown(one + three), json!(three)];
+            want.extend([json!(three), json!(2 * three), shown(one + three), json!(three)]);
+            want.extend([json!(total), json!(2 * total), shown(one + three), json!(three)]);
+            for i in [0, 1, 0, 1] {
+                assert_eq!(cl.n(i).values(E, "", &mdx(cube)), want, "{groups:?}: {cube} at node {}", IDS[i]);
             }
         }
     }

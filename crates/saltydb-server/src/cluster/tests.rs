@@ -1905,6 +1905,7 @@ fn an_answer_holds_no_more_cells_than_were_asked_for() {
         cube: "C".into(),
         coords: vec![0, 1],
         totals: vec![Some(saltydb_core::rules::Total::met(&[2, 3], &[(0, 1.0), (1, -2.0)]).parts()), None],
+        telling: false,
         catalog: 0,
     };
     assert_eq!(total.most_cells(), 1);
@@ -1930,4 +1931,45 @@ fn an_answer_holds_no_more_cells_than_were_asked_for() {
     // A request that asks for no count of cells is answered as before,
     // also after one that was refused (the bound is the request's own).
     assert!(matches!(ask(&Msg::Ok), Ok(Msg::CellsAt { cells, .. }) if cells.len() == 4));
+}
+
+/// What wire version 4 added is told apart on the wire: each message by a
+/// name of its own with the fields it is told with, read back as itself and
+/// as no other. (Two changes made side by side each raised the version to
+/// 4: a message or a field of one name with two meanings would be read as
+/// the wrong one.) A change here is a change of the wire: it raises
+/// `WIRE_VERSION`, once 4 is released.
+#[test]
+fn the_messages_of_wire_version_4_are_told_apart() {
+    let (db, cube) = (|| "P".to_string(), || "C".to_string());
+    let coords = || Places::of(&[vec![0 as ElementId, 1]]).unwrap();
+    let totals = || vec![Some(saltydb_core::rules::Total::met(&[2, 3], &[(0, 1.0), (1, -2.0)]).parts()), None];
+    let total =
+        |telling| Msg::ReadTotal { db: db(), cube: cube(), coords: vec![0, 1], totals: totals(), telling, catalog: 7 };
+    let cells = || vec![CellValue::Number(1.5)];
+    let messages = [
+        (
+            Msg::ReadCells { db: db(), cube: cube(), coords: coords(), sandbox: None, catalog: 7 },
+            "db cube coords sandbox catalog",
+        ),
+        (Msg::ReadCellsTelling { db: db(), cube: cube(), coords: coords(), catalog: 7 }, "db cube coords catalog"),
+        (total(false), "db cube coords totals telling catalog"),
+        (total(true), "db cube coords totals telling catalog"),
+        (Msg::CellsAt { cells: cells(), positions: vec![(1, 2)] }, "cells positions"),
+        (Msg::CellsToldAt { cells: cells(), undefined: vec![0], positions: vec![(1, 2)] }, "cells undefined positions"),
+    ];
+    let names = ["ReadCells", "ReadCellsTelling", "ReadTotal", "ReadTotal", "CellsAt", "CellsToldAt"];
+    for ((msg, fields), name) in messages.iter().zip(names) {
+        let mut buf = Vec::new();
+        ciborium::into_writer(msg, &mut buf).unwrap();
+        let ciborium::Value::Map(told) = ciborium::from_reader(&buf[..]).unwrap() else { panic!("{name}") };
+        let [(ciborium::Value::Text(tag), ciborium::Value::Map(of))] = &told[..] else { panic!("{name}: {told:?}") };
+        assert_eq!(tag, name);
+        let of: Vec<&str> = of.iter().map(|(k, _)| k.as_text().unwrap()).collect();
+        assert_eq!(of, fields.split(' ').collect::<Vec<_>>(), "{name}");
+        let read: Msg = ciborium::from_reader(&buf[..]).unwrap();
+        assert_eq!(format!("{read:?}"), format!("{msg:?}"));
+        assert_eq!(read.kind(), name);
+    }
+    assert_eq!(WIRE_VERSION, 4);
 }

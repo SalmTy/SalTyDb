@@ -697,7 +697,7 @@ pub(super) fn answer(cluster: &Cluster, msg: Msg) -> Result<Msg> {
             })?;
             Msg::CellsAt { cells, positions: db.positions_read(&pin) }
         }
-        Msg::ReadTotal { db, cube, coords, totals, catalog } => {
+        Msg::ReadTotal { db, cube, coords, totals, telling, catalog } => {
             let db = cluster.database(&db)?;
             db.await_catalog(catalog)?;
             let pin = saltydb_core::ReadPin::default();
@@ -721,6 +721,12 @@ pub(super) fn answer(cluster: &Cluster, msg: Msg) -> Result<Msg> {
                     .ok_or_else(|| Error::invalid("a total whose weights are not its members'"))
             };
             let totals = totals.into_iter().map(|t| t.map(total).transpose()).collect::<Result<Vec<_>>>()?;
+            if telling {
+                let read = || saltydb_core::rules::read_total_telling(&model, c, &coords, &totals);
+                let (cell, none) = pin.run(|| db.routed(read))?;
+                let undefined = if none { vec![0] } else { Vec::new() };
+                return Ok(Msg::CellsToldAt { cells: vec![cell], undefined, positions: db.positions_read(&pin) });
+            }
             let cell = pin.run(|| db.routed(|| saltydb_core::rules::read_total(&model, c, &coords, &totals)))?;
             Msg::CellsAt { cells: vec![cell], positions: db.positions_read(&pin) }
         }

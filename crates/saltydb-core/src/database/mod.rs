@@ -175,6 +175,19 @@ pub trait Remote: Send + Sync {
         let _ = (database, shard, coords, totals);
         Err(Error::invalid(format!("a total of '{cube}' is read on the node that leads the cube's shard")))
     }
+    /// As `read_total`, for a right: whether the cell rests on one that has
+    /// no value too (see [`crate::rules::read_total_telling`]).
+    fn read_total_telling(
+        &self,
+        database: &str,
+        shard: u32,
+        cube: &str,
+        coords: &[ElementId],
+        totals: &crate::rules::Totals,
+    ) -> Result<(CellValue, bool)> {
+        let _ = (database, shard, coords, totals);
+        Err(Error::invalid(format!("a total of '{cube}' is read on the node that leads the cube's shard")))
+    }
     /// Whether this node serves reads of a shard (it leads the shard group).
     fn serves_reads(&self, database: &str, shard: u32) -> bool;
     /// Whether this node leads a shard group as far as it knows, at once
@@ -1249,10 +1262,15 @@ impl Database {
         if self.serves_reads(cube) {
             return crate::rules::read_total(model, cube, coords, totals);
         }
+        self.remote_total(cube, |remote| remote.read_total(self.name(), cube.shard(), cube.name(), coords, totals))
+    }
+
+    /// Reads a total from the node that serves the cube's reads.
+    fn remote_total<V>(&self, cube: &Cube, read: impl FnOnce(&dyn Remote) -> Result<V>) -> Result<V> {
         let remote = self.remote.read().clone().expect("a node that does not serve a cube's reads has others");
         self.refuse_if_unfinished(cube.shard())?;
         self.remote_reads.fetch_add(1, Ordering::Relaxed);
-        remote.read_total(self.name(), cube.shard(), cube.name(), coords, totals)
+        read(&*remote)
     }
 
     /// Reads cells of a cube this node does not serve as a sandbox shows

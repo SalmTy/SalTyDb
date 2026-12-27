@@ -31,6 +31,21 @@ impl crate::rules::CellRouter for Database {
         self.total_at(model, cube, coords, totals)
     }
 
+    fn read_total_telling(
+        &self,
+        model: &Model,
+        cube: &Cube,
+        coords: &[ElementId],
+        totals: &crate::rules::Totals,
+    ) -> Result<(CellValue, bool)> {
+        if self.serves_reads(cube) {
+            return crate::rules::read_total_telling(model, cube, coords, totals);
+        }
+        self.remote_total(cube, |remote| {
+            remote.read_total_telling(self.name(), cube.shard(), cube.name(), coords, totals)
+        })
+    }
+
     fn shared(&self) -> Option<Arc<dyn crate::rules::CellRouter + Send + Sync>> {
         Database::shared(self).map(|db| db as Arc<dyn crate::rules::CellRouter + Send + Sync>)
     }

@@ -14,6 +14,16 @@ pub trait CellRouter: Sync {
     }
     /// A cell at totals made for a query (see `read_total`).
     fn read_total(&self, model: &Model, cube: &Cube, coords: &[ElementId], totals: &Totals) -> Result<CellValue>;
+    /// As `read_total`, for a right (see [`read_total_telling`]).
+    fn read_total_telling(
+        &self,
+        model: &Model,
+        cube: &Cube,
+        coords: &[ElementId],
+        totals: &Totals,
+    ) -> Result<(CellValue, bool)> {
+        read_total_telling(model, cube, coords, totals)
+    }
     /// As `read_many`, for a right: with each cell, whether it rests on a
     /// cell that has no value (see [`read_telling`]).
     fn read_telling(
@@ -116,6 +126,27 @@ fn ask(
     Ok(r.read_telling(model, cube, coords)?.into_iter().map(|(v, undefined)| (v, told(undefined))).collect())
 }
 
+/// Reads a cell for a right, and tells whether it rests on one that has no
+/// value.
+fn telling(read: impl FnOnce() -> Result<CellValue>) -> Result<(CellValue, bool)> {
+    let before = UNDEFINED.with(Cell::get);
+    let v = for_a_right(read)?;
+    let none = matches!(v, CellValue::Number(n) if !n.is_finite());
+    Ok((v, none || UNDEFINED.with(Cell::get) != before))
+}
+
+/// A cell at totals made for a query (see `read_total`), for a right
+/// another node works out: as [`read_telling`] tells of a cell.
+pub fn read_total_telling(
+    model: &Model,
+    cube: &Cube,
+    coords: &[ElementId],
+    totals: &Totals,
+) -> Result<(CellValue, bool)> {
+    let _evaluation = evaluation();
+    telling(|| read_total(model, cube, coords, totals))
+}
+
 /// Reads cells for a right another node works out: each cell's value, and
 /// whether it rests on a cell that has no value (a circular one, an error
 /// cell), itself or beneath a total, which the value may not show.
@@ -125,12 +156,7 @@ pub fn read_telling(model: &Model, cube: &Cube, coords: &[&[ElementId]]) -> Resu
     if coords.len() >= PREFETCH_MIN_CELLS {
         model.read_many(cube, coords)?;
     }
-    let one = |k: &&[ElementId]| {
-        let before = UNDEFINED.with(Cell::get);
-        let v = for_a_right(|| model.read_cell(cube, k))?;
-        let none = matches!(v, CellValue::Number(n) if !n.is_finite());
-        Ok((v, none || UNDEFINED.with(Cell::get) != before))
-    };
+    let one = |k: &&[ElementId]| telling(|| model.read_cell(cube, k));
     let all = || coords.iter().map(one).collect::<Result<Vec<_>>>();
     let compiled = model.compiled_rules(cube);
     match compiled.as_deref().and_then(|c| c.as_ref().ok()) {
@@ -319,10 +345,23 @@ pub(super) fn routed_total(
     coords: &[ElementId],
     totals: &Totals,
 ) -> Result<CellValue> {
-    if !r.local(cube) && COLLECTING.with(|c| c.borrow().is_some()) {
+    if r.local(cube) {
+        return r.read_total(model, cube, coords, totals);
+    }
+    if COLLECTING.with(|c| c.borrow().is_some()) {
         return Ok(CellValue::Number(0.0));
     }
-    r.read_total(model, cube, coords, totals)
+    // (What it rests on is told or not known, as in `routed_read`.)
+    if !FOR_A_RIGHT.with(Cell::get) {
+        let v = r.read_total(model, cube, coords, totals)?;
+        may_take(Rests::Unknown);
+        return Ok(v);
+    }
+    let (v, undefined) = r.read_total_telling(model, cube, coords, totals)?;
+    if undefined {
+        note_undefined();
+    }
+    Ok(v)
 }
 
 /// How often the rules of one cube read cells of another that is led by

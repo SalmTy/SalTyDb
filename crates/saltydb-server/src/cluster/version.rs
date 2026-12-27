@@ -24,7 +24,8 @@ use super::*;
 ///   position a cell before).
 /// * 4: cells read for a right, each told whether it rests on a cell that
 ///   has no value (`ReadCellsTelling`, answered `CellsToldAt`), and a cell
-///   at totals made for a query (`ReadTotal`).
+///   at totals made for a query (`ReadTotal`, answered `CellsAt`, or
+///   `CellsToldAt` where it is read for a right).
 pub(super) const WIRE_VERSION: u32 = 4;
 
 /// What a connection between nodes begins with, before the version. (Read
