@@ -857,3 +857,82 @@ fn a_cell_there_is_hidden_as_that_databases_element_security_has_it() {
     s.put("b", "}ElementSecurity_R", &[("R", "r2"), ("}Groups", "Gb")], json!("READ"));
     assert_eq!(values(), [Value::Null, json!(2)]);
 }
+
+/// What a value written through a cellset there needs is asked of the rights
+/// the user has there, none of those they have here: the right on the cube
+/// and on the total a value is spread from, the capability to spread, and
+/// the elements a picklist offers. `u` is in other groups here, `boss` is an
+/// administrator here alone.
+#[test]
+fn a_spread_through_the_cellset_goes_by_the_rights_there() {
+    let s = Server::start(&["b", "a"], true);
+    let user = |db: &str, name: &str, group: &str| {
+        let groups = [format!("Groups('{group}')")];
+        s.ok(db, "POST", "Users", json!({ "Name": name, "Password": "p", "Groups@odata.bind": groups }));
+    };
+    for (db, group) in [("b", "Gb"), ("a", "Ga")] {
+        s.ok(db, "POST", "Groups", json!({ "Name": group }));
+        user(db, "u", group);
+    }
+    user("a", "boss", "ADMIN");
+    user("b", "boss", "Gb");
+    s.dim("b", "R", "Total:C r1 r2", "Total>r1 Total>r2");
+    s.dim("b", "M", "v p:S", "");
+    s.cube("b", "C", &["R", "M"]);
+    s.picklist("b", "M", "p", "dimension:R");
+    s.cube("b", "}CubeSecurity", &["}Cubes", "}Groups"]);
+    s.put("b", "}CubeSecurity", &[("}Cubes", "C"), ("}Groups", "Gb")], json!("WRITE"));
+    let fill = |v: i32| ["r1", "r2"].iter().for_each(|r| s.put("b", "C", &[("R", r), ("M", "v")], json!(v)));
+    let total = || s.values("b", "SELECT {[M].[M].[v]} ON 0, {[R].[R].[Total]} ON 1 FROM [C]")[0].clone();
+    let write = |who: &str, action: bool, ordinal: u64, value: Value| {
+        let query = json!({ "MDX": "SELECT {[M].[M].[v], [M].[M].[p]} ON 0, {[R].[R].Members} ON 1 FROM [b].[C]" });
+        let (status, v) = s.by("a", who, "p", "POST", "ExecuteMDX?$select=ID", query);
+        assert_eq!(status, 201, "{who}: {v}");
+        let id = v["ID"].as_str().unwrap();
+        let updates = json!([{ "Ordinal": ordinal, "Value": value }]);
+        match action {
+            true => {
+                let path = format!("Cellsets('{id}')/{SCHEMA_ALIAS}.UpdateCells");
+                s.by("a", who, "p", "POST", &path, json!({ "Updates": updates }))
+            }
+            false => s.by("a", who, "p", "PATCH", &format!("Cellsets('{id}')/Cells"), updates),
+        }
+    };
+    let every = [("u", true), ("u", false), ("boss", true), ("boss", false)];
+    for (who, action) in every {
+        fill(1);
+        let (status, v) = write(who, action, 0, json!("P60"));
+        assert_eq!((status, total()), (204, json!(60)), "{who} {action}: {v}");
+    }
+    // The capability is asked of Gb there.
+    let capability = |to: &str, value: &str| {
+        let at = [("}Features", "Allow Spreading"), ("}Permissions", "EXECUTE"), ("}Groups", to)];
+        s.put(if to == "Ga" { "a" } else { "b" }, "}Capabilities", &at, json!(value));
+    };
+    capability("Ga", "DENY");
+    fill(1);
+    assert_eq!(write("u", true, 0, json!("P60")).0, 204);
+    capability("Gb", "DENY");
+    for (who, action) in every {
+        let (status, v) = write(who, action, 0, json!("P70"));
+        assert_eq!((status, total()), (403, json!(60)), "{who} {action}: {v}");
+    }
+    capability("Gb", "GRANT");
+    // The total is read-only to Gb there, its leaves are not.
+    s.cube("b", "}CellSecurity_C", &["R", "M", "}Groups"]);
+    s.put("b", "}CellSecurity_C", &[("R", "Total"), ("M", "v"), ("}Groups", "Gb")], json!("READ"));
+    for (who, action) in every {
+        let (status, v) = write(who, action, 0, json!("P70"));
+        assert_eq!((status, total()), (400, json!(60)), "{who} {action}: {v}");
+    }
+    // An element hidden from Gb there is none of the picklist's.
+    s.cube("b", "}ElementSecurity_R", &["R", "}Groups"]);
+    for r in ["Total", "r1"] {
+        s.put("b", "}ElementSecurity_R", &[("R", r), ("}Groups", "Gb")], json!("WRITE"));
+    }
+    for (who, action) in every {
+        assert_eq!(write(who, action, 3, json!("r1")).0, 204, "{who} {action}");
+        let (status, v) = write(who, action, 3, json!("r2"));
+        assert_eq!(status, 400, "{who} {action}: {v}");
+    }
+}

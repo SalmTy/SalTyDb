@@ -322,3 +322,128 @@ fn a_picklist_of_a_dimension_offers_the_users_elements() {
     put_s(&db, "}ElementSecurity_Z", &["z2", "G1"], "READ");
     assert_eq!(offered().0, "z2");
 }
+
+/// The users are hidden from an ordinary one in a model without element
+/// security too, which a query knows of once it comes to them: the first
+/// of a set over them are the first the user sees, by whichever function,
+/// as the cell by cell evaluation has them and as in a model where some
+/// elements are hidden from the start.
+#[test]
+fn the_first_of_a_set_of_users_are_those_the_user_sees() {
+    let db = sample();
+    let user =
+        |n: usize| Op::CreateUser { name: format!("w{n:02}"), friendly_name: None, password_hash: None, enabled: true };
+    db.execute((0..30).map(user).collect()).unwrap();
+    db.execute(vec![
+        Op::AddElement {
+            dimension: "}Clients".into(),
+            hierarchy: String::new(),
+            name: "All".into(),
+            element_type: ElementType::Consolidated,
+        },
+        Op::AddEdge {
+            dimension: "}Clients".into(),
+            hierarchy: String::new(),
+            parent: "All".into(),
+            child: "w07".into(),
+            weight: 1.0,
+        },
+        Op::AddEdge {
+            dimension: "}Clients".into(),
+            hierarchy: String::new(),
+            parent: "All".into(),
+            child: "w20".into(),
+            weight: 1.0,
+        },
+        Op::CreateSubset {
+            dimension: "}Clients".into(),
+            hierarchy: String::new(),
+            name: "Some".into(),
+            expression: None,
+            elements: (0..30).map(|n| format!("w{n:02}")).collect(),
+        },
+    ])
+    .unwrap();
+    let named = "{[}Clients].[}Clients].[w03], [}Clients].[}Clients].[w07], [}Clients].[}Clients].[w20], [}Clients].[}Clients].[w20]}";
+    let all = "[}Clients].[}Clients].Members";
+    let by = "[C].([A].[A].[a3], [M].[M].[v])";
+    let sets = [
+        all.to_string(),
+        named.to_string(),
+        format!("{named} + {named}"),
+        format!("{named} - {{[}}Clients].[}}Clients].[w03]}}"),
+        format!("{all} - {{[}}Clients].[}}Clients].[w03]}}"),
+        format!("UNION({named}, {all})"),
+        format!("UNION({named}, {named}, ALL)"),
+        format!("DISTINCT({named})"),
+        format!("EXCEPT({all}, {{[}}Clients].[}}Clients].[w03]}})"),
+        format!("INTERSECT({named}, {all})"),
+        format!("FILTER({all}, {by} > 0)"),
+        format!("FILTER({named}, [}}Clients].[}}Clients].CurrentMember.Name <> \"w03\")"),
+        format!("ORDER({all}, {by}, BDESC)"),
+        format!("ORDER({named}, [}}Clients].[}}Clients].CurrentMember.Name, DESC)"),
+        format!("TOPCOUNT({all}, 5)"),
+        format!("TOPCOUNT({all}, 5, {by})"),
+        format!("BOTTOMCOUNT({named}, 3)"),
+        format!("HEAD({all}, 25)"),
+        format!("TAIL({all}, 25)"),
+        format!("SUBSET({all}, 3, 25)"),
+        format!("GENERATE({{[A].[A].[a1], [A].[A].[a2]}}, {all}, ALL)"),
+        format!("GENERATE({all}, {{[}}Clients].[}}Clients].CurrentMember}})"),
+        "DESCENDANTS([}Clients].[}Clients].[All])".to_string(),
+        format!("DESCENDANTS({all})"),
+        "[}Clients].[}Clients].[All].Children".to_string(),
+        "[}Clients].[}Clients].[w03].Siblings".to_string(),
+        "{[}Clients].[}Clients].[w00] : [}Clients].[}Clients].[w29]}".to_string(),
+        "DRILLDOWNMEMBER({[}Clients].[}Clients].[All]}, {[}Clients].[}Clients].[All]})".to_string(),
+        "DRILLDOWNLEVEL({[}Clients].[}Clients].[All]})".to_string(),
+        format!("HIERARCHIZE({named})"),
+        format!("NONEMPTY({all}, {{[M].[M].[v]}})"),
+        "[}Clients].[}Clients].[Some]".to_string(),
+        "STRTOSET(\"{[}Clients].[}Clients].Members}\")".to_string(),
+    ];
+    let plain = MdxOptions::default();
+    let whole = MdxOptions { cell_by_cell: true, ..MdxOptions::default() };
+    // (Of the axis, of a formula that counts and one that names the first.)
+    let queries: Vec<String> = sets
+        .iter()
+        .flat_map(|set| {
+            [
+                format!("SELECT {{HEAD({set}, 1)}} ON 0 FROM [C]"),
+                format!("SELECT {{HEAD({set}, 2)}} ON 0 FROM [C]"),
+                format!("SELECT {{SUBSET({set}, 1, 2)}} ON 0 FROM [C]"),
+                format!("SELECT {{HEAD(CROSSJOIN([Z].[Z].Members, {{{set}}}), 2)}} ON 0 FROM [C]"),
+                format!("SELECT {{HEAD(CROSSJOIN({{{set}}}, [Z].[Z].Members), 2)}} ON 0 FROM [C]"),
+                format!("WITH MEMBER [M].[M].[n] AS IIF(COUNT({set}) > 0, 1, 2) SELECT {{[M].[M].[n]}} ON 0 FROM [C]"),
+                format!("WITH MEMBER [M].[M].[n] AS {{{set}}}.Item(0).Item(0).Name SELECT {{[M].[M].[n]}} ON 0 FROM [C]"),
+                format!("WITH SET [S] AS {set} MEMBER [M].[M].[n] AS COUNT(HEAD([S], 2)) SELECT {{[M].[M].[n]}} ON 0 FROM [C]"),
+            ]
+        })
+        .collect();
+    let ask = |opts: MdxOptions| -> Vec<Shown> {
+        let model = db.model();
+        queries.iter().map(|q| read(&model, "w20", q, opts).0).collect()
+    };
+    let (got, cells) = (ask(plain), ask(whole));
+    // (Element security of a dimension none of them hides anything in.)
+    cube(&db, "}ElementSecurity_Z", &["Z", "}Groups"]);
+    db.execute(vec![
+        Op::CreateGroup { name: "GZ".into() },
+        Op::SetUserGroups { user: "w20".into(), groups: vec!["GZ".into()] },
+    ])
+    .unwrap();
+    for z in ["z1", "z2"] {
+        put_s(&db, "}ElementSecurity_Z", &[z, "GZ"], "READ");
+    }
+    let known = ask(plain);
+    let mut seen = 0;
+    for (((q, got), cells), known) in queries.iter().zip(&got).zip(&cells).zip(&known) {
+        assert_eq!(got, cells, "cell by cell: {q}");
+        assert_eq!(got, known, "secured from the start: {q}");
+        let text = format!("{got:?}");
+        let another = (0..30).filter(|n| *n != 20).any(|n| text.contains(&format!("w{n:02}")));
+        assert!(!another && !text.contains("All"), "{text}: {q}");
+        seen += usize::from(text.contains("w20"));
+    }
+    assert!(seen > queries.len() / 2, "w20 is shown by {seen} of {}", queries.len());
+}
