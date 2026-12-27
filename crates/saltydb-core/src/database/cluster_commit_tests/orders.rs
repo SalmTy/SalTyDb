@@ -225,3 +225,28 @@ fn a_cube_cleared_by_a_run_ends_alike_in_every_order() {
     });
     assert!(last.contains("Sales on 0: [1, 0]=Number(7.0); Costs on 1: [2, 0]=Number(8.0)"), "{last}");
 }
+
+/// A write of several cells, one at a leaf another writer makes a
+/// consolidation right after it, or under a lock set right after it: a node
+/// that has the change before the write takes the others' cells all the same.
+#[test]
+fn a_write_before_a_change_of_its_elements_ends_alike_in_every_order() {
+    let two = |db: &Database, v: f64| {
+        let (mut a, b) = (cell(db, "Sales", "North", v), cell(db, "Sales", "South", v));
+        if let (Op::WriteCells { cells, .. }, Op::WriteCells { cells: more, .. }) = (&mut a, b) {
+            cells.extend(more);
+        }
+        a
+    };
+    let last = alike(|db| {
+        db.execute(vec![two(db, 1.0)]).unwrap();
+        db.execute(vec![edge("Region", "North", "East")]).unwrap();
+        db.execute(vec![cell(db, "Costs", "South", 2.0)]).unwrap();
+        db.execute(vec![Op::SetLock {
+            target: crate::ops::LockTarget::Cube("Costs".into()),
+            owner: Some("ann".into()),
+        }])
+        .unwrap();
+    });
+    assert!(last.contains("Sales on 0: [1, 0]=Number(1.0); Costs on 1: [1, 0]=Number(2.0)"), "{last}");
+}

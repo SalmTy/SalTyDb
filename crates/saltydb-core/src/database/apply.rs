@@ -323,7 +323,13 @@ impl Database {
             if let Some(c) = to {
                 // (Taken by the leader: see `validate_writes_as`.)
                 let (of, writes) = validate_writes_as(model, c.name(), &live, op.adds())?;
-                kept.push(op.with_cells(c.name().to_string(), live));
+                // (Logged without the cells left out there: replayed, the
+                // record would be refused for them, and the node not open.)
+                let logged = match writes.len() == live.len() {
+                    true => live,
+                    false => writes.iter().map(|(k, v)| CellWrite { coords: k.to_vec(), value: v.clone() }).collect(),
+                };
+                kept.push(op.with_cells(c.name().to_string(), logged));
                 batches.push(cell_effect(of, writes, op.adds()));
             }
         }

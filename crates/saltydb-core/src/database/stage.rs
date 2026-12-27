@@ -1969,7 +1969,10 @@ fn validate_cells(
     let cells = given.all();
     let cube = model.cube(cube_name)?.clone();
     let dims = model.cube_dims(&cube)?;
-    if model.has_locks() && !accepted {
+    // (Asked as the cells were taken, not again as a log is replayed: a node of
+    // a cluster may have applied the lock before a shard's entry from before
+    // it, and did not open any more.)
+    if model.has_locks() && !accepted && !model.replaying {
         check_cell_locks(model, &cube, &dims, cells)?;
     }
     // (Found once for the cells: the cube's rules were looked up by name

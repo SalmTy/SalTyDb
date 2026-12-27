@@ -517,7 +517,9 @@ node left on another release stays out of the cluster until it runs the same one
 * A clear of a data cube (`Op::ClearCube`) is an entry of its cube's shard, not of the catalog,
   though it names no cell: only the shard's log says which writes came before it. (As an entry of
   the catalog it was applied by a node that lagged behind on the shard before the writes it was to
-  clear.)
+  clear.) What a node leaves out of an entry as it applies it, for a change of the catalog it has
+  already, it leaves out of its own log too, and a lock is asked where the write is taken, not as a
+  log is replayed: the node's logs open again.
 * Leaders prepare transactions (placement of new cubes, validation) before proposing them.
   A shard's leader checks a write of its cubes against their rules on the data the rules
   read: where those rules read a cube that another node leads (through `DB`, directly or
