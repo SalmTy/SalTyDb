@@ -640,22 +640,101 @@ impl Cluster {
     /// group's members are to be. (Changed once, last where a node left: a
     /// node whose adding had failed halfway had no catalog, refused its
     /// shards, and no other node could be removed.) Whether any had others.
+    ///
+    /// A group that cannot be changed keeps none of the others from it, in
+    /// this database or another: one that has lost its majority for good (one
+    /// of two copies) would else keep every later change from the groups after
+    /// it, and a node added from the databases after it. The answer names
+    /// those that were not changed.
     fn change_groups(&self, m: &ClusterMembership) -> Result<bool> {
         let mut changed = false;
+        let mut failed: Vec<(String, Error)> = Vec::new();
         for db in self.databases()? {
-            changed |= self.change_group(db.name(), None, m.nodes.clone(), true)?;
-            for (s, on) in m.shards.iter().enumerate() {
-                let on = on.iter().filter_map(|id| m.node(*id).cloned()).collect();
-                changed |= self.change_group(db.name(), Some(s as u32), on, false)?;
+            // (A node added has no place for the shards before it has the
+            // catalog.)
+            match self.change_group(db.name(), None, m.nodes.clone(), true) {
+                Ok(c) => changed |= c,
+                Err(e) => {
+                    failed.push((group_name(db.name(), None), e));
+                    continue;
+                }
+            }
+            let mut standing = Vec::new();
+            for (s, done) in self.change_shards(db.name(), m, !failed.is_empty()) {
+                match done {
+                    Ok(c) => changed |= c,
+                    Err(e) => {
+                        failed.push((group_name(db.name(), Some(s)), e));
+                        standing.push(s);
+                    }
+                }
             }
             let leaving: Vec<NodeId> = self.raft(db.name(), None).map_or(Vec::new(), |raft| {
                 let now = raft.metrics().borrow_watched().membership_config.clone();
                 now.membership().voter_ids().filter(|v| m.node(*v).is_none()).collect()
             });
-            leaving.iter().for_each(|n| self.told_to_leave(&db, *n));
-            changed |= self.change_group(db.name(), None, m.nodes.clone(), false)?;
+            let staying = self.needed_still(db.name(), &standing, &leaving);
+            leaving.iter().filter(|n| !staying.iter().any(|s| s.id == **n)).for_each(|n| self.told_to_leave(&db, *n));
+            let members = m.nodes.iter().chain(&staying).cloned().collect();
+            match self.change_group(db.name(), None, members, false) {
+                Ok(c) => changed |= c,
+                Err(e) => failed.push((group_name(db.name(), None), e)),
+            }
         }
-        Ok(changed)
+        if failed.is_empty() {
+            return Ok(changed);
+        }
+        let which: Vec<String> = failed.iter().map(|(group, e)| format!("{group} ({e})")).collect();
+        Err(io_err(format!(
+            "the change of the cluster's nodes is recorded, and every group has its new members but these: {}. Send the request again once most of the members each of them had answer: a group of which so many copies are lost (one of two) is not changed any more",
+            which.join("; ")
+        )))
+    }
+
+    /// Brings the groups of a database's shards to their members, one after
+    /// another; those after one that failed, or all where one did before
+    /// (`at_once`), at the same time, as each may wait out its time.
+    fn change_shards(&self, db: &str, m: &ClusterMembership, at_once: bool) -> Vec<(u32, Result<bool>)> {
+        let change = |s: usize| {
+            let on = m.shards[s].iter().filter_map(|id| m.node(*id).cloned()).collect();
+            (s as u32, self.change_group(db, Some(s as u32), on, false))
+        };
+        let (change, mut done) = (&change, Vec::new());
+        while done.len() < m.shards.len()
+            && !at_once
+            && done.last().is_none_or(|(_, d): &(u32, Result<bool>)| d.is_ok())
+        {
+            done.push(change(done.len()));
+        }
+        let rest: Vec<_> = std::thread::scope(|scope| {
+            let asked: Vec<_> = (done.len()..m.shards.len()).map(|s| (s, scope.spawn(move || change(s)))).collect();
+            let lost = |s: usize| (s as u32, Err(io_err("the thread that changed it ended")));
+            asked.into_iter().map(|(s, a)| a.join().unwrap_or_else(|_| lost(s))).collect()
+        });
+        done.extend(rest);
+        done
+    }
+
+    /// Of the nodes that leave, those one of these shards could not be
+    /// changed without: they stay in the catalog's group until it can, as the
+    /// one that leads the shard has to know the catalog. Not one that was
+    /// added again since: the number it had answers no more.
+    fn needed_still(&self, db: &str, shards: &[u32], leaving: &[NodeId]) -> Vec<MemberNode> {
+        if shards.is_empty() || leaving.is_empty() {
+            return Vec::new();
+        }
+        let mut leaving: Vec<MemberNode> = self.leaving().into_iter().filter(|n| leaving.contains(&n.id)).collect();
+        let voters = |s: &u32| -> Vec<Option<Vec<NodeId>>> {
+            let told = |n: NodeId| self.members_told(n, db, Some(*s)).ok().flatten().map(|(_, voters)| voters);
+            self.members(None).into_iter().map(told).collect()
+        };
+        let told: Vec<_> = shards.iter().map(voters).collect();
+        // (Nobody has a member of the shard's: the node that leaves may.)
+        let needs = |told: &Vec<Option<Vec<NodeId>>>, id| {
+            told.iter().all(Option::is_none) || told.iter().flatten().any(|v| v.contains(&id))
+        };
+        leaving.retain(|n| told.iter().any(|told| needs(told, n.id)));
+        leaving
     }
 
     /// Waits, before a node is left out of the catalog's group, for its
@@ -871,7 +950,13 @@ impl Cluster {
             None => recorded.nodes.iter().map(|n| n.id).collect(),
             Some(s) => recorded.shards.get(s as usize).into_iter().flatten().copied().collect(),
         };
-        if placed != wanted {
+        // (Those on their way out may stay in the catalog's group for a while:
+        // see `needed_still`.)
+        let stay = |id: &NodeId| {
+            group.is_none()
+                && raft.metrics().borrow_watched().membership_config.membership().voter_ids().any(|v| v == *id)
+        };
+        if !placed.is_subset(&wanted) || !wanted.difference(&placed).all(stay) {
             return Err(io_err(format!(
                 "the catalog has other members for {} by now: the cluster's nodes were changed again meanwhile",
                 group_name(database, group)

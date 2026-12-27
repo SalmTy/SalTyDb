@@ -304,11 +304,19 @@ A joining node is started with empty data directories and the existing nodes and
 `Nodes`, then added from any running node. **A node that lost its data folders** is not one of the
 cluster any more, whatever its list says, the `CatalogNode` neither: remove it
 (`saltydb.RemoveNode`), start it with all its data folders empty, and add it again
-(`saltydb.AddNode`). A majority of the nodes must be up for that. Do so before any other node is
-removed: while a node runs without one of its data folders, or without a database the others have, a
-change of the nodes that would leave that database without a majority is refused (`503`), and the
-answer names the node and the database. The same goes while a node does not answer: of three nodes one
-of which is down, or does not start any more, only that one can be removed.
+(`saltydb.AddNode`). A majority of the nodes must be up for that, and of the nodes that hold each
+shard: **with two copies of a shard (`Replicas` 2, or a cluster of two nodes) a lost one cannot be
+made again this way**. That shard takes no writes and serves no reads any more, `RemoveNode` and
+`AddNode` answer `503` and name it, and only the shards of which a majority of the copies is left get
+their new members; in a cluster of two nodes no node can be removed at all. What brings such a
+shard back is the whole cluster restored from copies of its folders
+([storage](storage-and-recovery.md#recovery)).
+
+Remove a node that lost its folders before any other one: while a node runs without one of its data
+folders, or without a database the others have, a change of the nodes that would leave that database
+without a majority is refused (`503`), and the answer names the node and the database. The same goes
+while a node does not answer: of three nodes one of which is down, or does not start any more, only
+that one can be removed.
 
 **A node moves to another address** with all its data folders: stop it, move it, give the new
 address in every node's `Nodes` list, restart the nodes one after another, and ask any node to add
@@ -327,7 +335,7 @@ runs.
 | `Tls` | none (required when a node is on another machine) | TLS between the nodes, both sides showing a certificate: `CertificateFile` (this node's, which names its `NodeId`), `KeyFile`, `CaFile` (the certificate of the authority that signed every node's); relative paths are the configuration file's folder's. A node that connects checks that the certificate it is shown names the node it meant to reach; a node that is reached checks that the certificate names the node the other says it is, so a certificate taken from one node lets nobody be another. A certificate that does not name its node stops the start. Every node of a cluster has `Tls` or none does. A cluster with an address other machines reach (a node's `Address`, or `Listen`, that is not `127.0.0.1`, `::1` or `localhost`) does not start without `Tls` unless `AllowUnencrypted` is set, and a node at such an address is not added to it (`saltydb.AddNode`) nor spoken to (a member the catalog saved at such an address, added while it was allowed, is refused at each connection); a cluster of one machine starts without either. `saltydb --issue-node-certificate <id> [--ca <folder>] [--out <folder>]` makes the authority (once: `ca.pem`, and `ca.key`, which signs and is to be kept to yourself) and a node's `node.pem`, `node.key` and `ca.pem`. Node ids must then be names a certificate can hold (letters, digits, `-`, `_`, `.`). The certificates do not expire in practice (the authority is your own: replace a node's by issuing another). |
 | `AllowUnencrypted` | `false` | Lets a cluster with nodes on other machines run without `Tls`: what the nodes send each other (cells, the model, forwarded requests) is then neither encrypted nor signed, for a network only the nodes reach. The server logs a warning at every start. Every node of a cluster has it or none does. |
 | `Shards` | number of nodes | Shards per database. Overrides `Databases[].Sharding.Shards`. |
-| `Replicas` | `min(3, nodes)` | Copies of every shard. A group of `r` copies tolerates `(r - 1) / 2` failed nodes: use 3 (or 5) to survive failures. |
+| `Replicas` | `min(3, nodes)` | Copies of every shard. A group of `r` copies tolerates `(r - 1) / 2` failed nodes: use 3 (or 5) to survive failures. With 2 the loss of either copy is the loss of the shard: it cannot be made again from the other. |
 | `FollowerReads` | `true` | A node's replica of a shard serves reads once it has applied the writes that node has seen committed (reads wait up to 500 ms for it, then go to the leader). `false`: every read goes to the shard's leader. |
 | `ElectionTimeoutMs` | `250` | How soon the nodes look for a new leader of a group once its leader has gone silent (at least 150). They wait twice this long, then between one and two times this long more, so that they do not all ask at once: 0.75 to 1 s by default. Leaders send a heartbeat every 100 ms. Raise it where the network or the disks can hold a node up for longer than twice this value, or groups change leaders without need. A leader answers reads only while a majority acknowledged it within 1.2 times this value. |
 | `SnapshotAfterLogMb` | `64` | (At least 1.) A group builds a consensus snapshot once its log has grown by this much since the last one, and by at least what was written for that snapshot; the consensus log up to it is then purged. The catalog's snapshot is an image of the catalog; a shard's is a manifest and other names of its run files, so only the runs written since and the recent cells are written for it. Checked every second. |

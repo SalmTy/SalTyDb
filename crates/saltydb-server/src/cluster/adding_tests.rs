@@ -1093,3 +1093,72 @@ fn a_shard_is_not_changed_to_members_most_of_which_are_silent() {
     drop(through);
     running.into_iter().chain([a]).for_each(stopped);
 }
+
+/// With two copies of a shard, the shards of a node that lost its folders have
+/// no majority any more, and no change of the nodes brings them one. It is
+/// made in every other group, of each database: the shard that has both its
+/// copies goes to the node added again, which serves both databases, and the
+/// catalog counts the lost number no more. The answer names the groups that
+/// stand still. (The first of them kept the change from all after it, so the
+/// node added had no place in the second database, nor had any other.)
+#[test]
+fn a_shard_that_lost_its_majority_keeps_no_other_group_from_being_changed() {
+    let nodes = Nodes::new(&["a", "b", "c"], 2);
+    let list = ["a", "b", "c"];
+    let start = |me: &str| started(&nodes.listing(me, &list, "a", &["P", "Q"]));
+    let (a, b, c) = (start("a"), start("b"), start("c"));
+    let wait = |all: &[&Node]| {
+        for db in ["P", "Q"] {
+            wait_long("a leader of every group", || led(all, db), || said(all));
+        }
+    };
+    wait(&[&a, &b, &c]);
+    assert_eq!(cluster(&b).membership().shards, [vec![1, 2], vec![2, 3], vec![3, 1]]);
+    for db in ["P", "Q"] {
+        model(&b, db, 6);
+    }
+    stopped(a);
+    for db in ["P", "Q"] {
+        std::fs::remove_dir_all(nodes.folder("a", db)).unwrap();
+    }
+    let a = start("a");
+    let at = address(&nodes, "a");
+    let asked = Instant::now();
+    let e = cluster(&b).remove_node("a").expect_err("a shard with one of two copies").to_string();
+    assert!(asked.elapsed() < Duration::from_secs(100), "{:?}", asked.elapsed());
+    for group in ["P/shard 0", "P/shard 2", "Q/shard 0", "Q/shard 2"] {
+        assert!(e.contains(&format!("{group} (")), "{group}: {e}");
+    }
+    assert!(!e.contains("shard 1 (") && !e.contains("catalog ("), "{e}");
+    // (Node a may be only down as far as the others know, and holds a copy of
+    // the shards that stand still.)
+    let voters = |db: &str| {
+        let m = cluster(&b).raft(db, None).unwrap().metrics();
+        let m = m.borrow_watched();
+        m.membership_config.membership().voter_ids().collect::<Vec<_>>()
+    };
+    assert_eq!((voters("P"), voters("Q")), (vec![1, 2, 3], vec![1, 2, 3]));
+
+    let added = |e: &Error| e.to_string().contains("the change of the cluster's nodes is recorded");
+    let e = again(|| match cluster(&b).add_node("a", &at) {
+        Err(e) if added(&e) => Ok(e.to_string()),
+        other => other.map(|()| panic!("every shard was changed")),
+    });
+    assert!(!e.contains("shard 1 (") && !e.contains("catalog ("), "{e}");
+    assert_eq!(number(&a), 5);
+    assert_eq!((voters("P"), voters("Q")), (vec![2, 3, 5], vec![2, 3, 5]));
+    let m = cluster(&b).membership();
+    assert!(m.shards[1].contains(&5), "{m:?}");
+    let shard_1 = |db: &str| {
+        let model = b.get(db).unwrap().model();
+        (0..6).map(|k| format!("K{k}")).find(|k| model.cube(k).unwrap().shard() == 1).unwrap()
+    };
+    for db in ["P", "Q"] {
+        wait_long("the database served", || closed(&a, db).is_none(), || said(&[&a, &b, &c]));
+        let cube = shard_1(db);
+        write(&a, db, &cube, 8.0);
+        let has = || own_cell(&a, db, &cube) == Some(CellValue::Number(8.0));
+        wait_long("the cells of shard 1 on the node added", has, || said(&[&a, &b, &c]));
+    }
+    [a, b, c].into_iter().for_each(stopped);
+}

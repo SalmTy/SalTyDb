@@ -535,7 +535,18 @@ node left on another release stays out of the cluster until it runs the same one
   One that failed halfway is finished by asking for it again, through any node: every catalog is
   brought to the newest membership recorded, one that has yet to get the change before it
   included, and every group to its members. The next change of the nodes does so too. Databases
-  that are not founded yet are left out. A node that lost the folder of one of its databases (the
+  that are not founded yet are left out.
+  A group that cannot be changed keeps no other from it, in its database or in another: the answer
+  (`503`) names those that were not, with the reason. A node that left and that such a shard still
+  counts stays in the group of that database's catalog until the shard can be changed, unless it was
+  added again under another number.
+  **Two copies of a shard** (`Replicas` 2, or a cluster of two nodes) are no protection against the
+  loss of one: a majority of two is both. The shard commits nothing without the lost one, the change
+  of its own members neither, so `RemoveNode` and `AddNode` do not mend it, though the other copy has
+  every entry that was committed; and every later request to change the nodes makes its change in the
+  other groups and ends in `503` for that shard. In a cluster of two nodes that is so of the catalog
+  too, and no node can be removed. There is no way to go on with the one copy that is left.
+  A node that lost the folder of one of its databases (the
   folders of the others say that it had it), or that does not have one another node has, refuses a
   change of the nodes (`503`): that database would go on with the nodes of before.
   So does every other node, where the change would leave one of that database's groups without a
