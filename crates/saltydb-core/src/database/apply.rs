@@ -438,6 +438,7 @@ impl Database {
         if users.len() <= 1 {
             users.clear();
         }
+        self.shards.writes(shard, log.last_lsn(), lsn, cubes.iter());
         // (Tagged with the catalog position at apply time on this node,
         // which is where recovery must replay it.)
         log.append_record(&LogRecord {

@@ -519,7 +519,7 @@ impl Database {
             return Err(not_committed(e));
         }
         let mut decide = catalog;
-        decide.push(Op::DecideTx { txid: txid.clone(), commit: true, shards: prepared.clone() });
+        decide.push(Op::DecideTx { txid: txid.clone(), commit: true, shards: prepared.clone(), uncommitted: false });
         for shard in &prepared {
             self.shards.saw_two_phase(*shard);
         }
@@ -627,8 +627,8 @@ impl Database {
         if named.is_empty() {
             return Ended::Aborted;
         }
-        match remote.execute(self.name(), None, vec![Op::DecideTx { txid: txid.into(), commit: false, shards: named }])
-        {
+        let abort = Op::DecideTx { txid: txid.into(), commit: false, shards: named, uncommitted: !proposed };
+        match remote.execute(self.name(), None, vec![abort]) {
             Ok(_) => {
                 for &shard in prepared {
                     let op = vec![Op::AbortTx { txid: txid.into(), shard }];
@@ -750,6 +750,7 @@ impl Database {
             log.append_record(&LogRecord::new(lsn, timestamp_us, Vec::new(), catalog_lsn))?;
             return Ok(Err(e));
         }
+        self.shards.writes(shard, log.last_lsn(), lsn, effects.iter().map(Effect::cube));
         log.append_record(&LogRecord::new(lsn, timestamp_us, ops.to_vec(), catalog_lsn))?;
         model.generation = current.generation + 1;
         Effect::apply_all(effects, ts, &self.shards);
@@ -814,11 +815,15 @@ impl Database {
             if age < RESOLVE_AFTER_MS || !remote.serves_reads(self.name(), p.shard) {
                 continue;
             }
+            let closes = p.writes.iter().any(|w| w.closes);
             let op = match model.decisions.get(txid) {
                 Some(true) => Op::CommitTx { txid: txid.clone(), shard: p.shard },
                 Some(false) => Op::AbortTx { txid: txid.clone(), shard: p.shard },
                 // (Not aborted: left prepared, for someone to look at.)
-                None if decision_may_be_gone(&model, txid) => {
+                // (What closes a cube is always ended: no write of the cube is
+                // taken until then. Its commit would name this shard, and is
+                // kept until this shard has it no more: there was none.)
+                None if !closes && decision_may_be_gone(&model, txid) => {
                     static TOLD: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new());
                     let mut told = TOLD.lock();
                     if !told.contains(txid) {
@@ -831,7 +836,12 @@ impl Database {
                     match remote.execute(
                         self.name(),
                         None,
-                        vec![Op::DecideTx { txid: txid.clone(), commit: false, shards: vec![p.shard] }],
+                        vec![Op::DecideTx {
+                            txid: txid.clone(),
+                            commit: false,
+                            shards: vec![p.shard],
+                            uncommitted: closes,
+                        }],
                     ) {
                         Ok(_) => Op::AbortTx { txid: txid.clone(), shard: p.shard },
                         // Committed meanwhile: commit on the next round.
@@ -977,8 +987,8 @@ mod tests {
         fn renew_cube(&self, _: &str, _: u32, _: &str, _: u64, _: Duration) -> Result<bool> {
             Ok(true)
         }
-        fn cube_cells(&self, _: &str, _: u32, _: &str, _: usize, _: usize) -> Result<Vec<CellWrite>> {
-            Ok(Vec::new())
+        fn cube_cells(&self, _: &str, _: u32, _: &str, _: u64, _: (usize, usize)) -> Result<Option<Vec<CellWrite>>> {
+            Ok(Some(Vec::new()))
         }
         fn cube_cell_count(&self, _: &str, _: u32, _: &str) -> Result<u64> {
             Ok(0)
@@ -1156,7 +1166,8 @@ mod tests {
         let shard = db.model().cube("X").unwrap().shard();
         let cell = || db.read_cell("X", &["e".into(), "e".into()]).unwrap();
         let txid = new_txid(db.name());
-        db.execute(vec![Op::DecideTx { txid: txid.clone(), commit: false, shards: vec![shard] }]).unwrap();
+        db.execute(vec![Op::DecideTx { txid: txid.clone(), commit: false, shards: vec![shard], uncommitted: false }])
+            .unwrap();
         let abort = Op::AbortTx { txid: txid.clone(), shard };
         db.prepare_tx_op(&txid, false).unwrap();
         let mut next = db.applied_lsn(Some(shard)) + 1;

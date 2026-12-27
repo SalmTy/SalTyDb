@@ -36,8 +36,18 @@ impl Remote for Noted {
     fn transfer_cube(&self, database: &str, shard: u32, cube: &str, from: u64, to: u64, lease: Duration) -> Result<()> {
         self.0.transfer_cube(database, shard, cube, from, to, lease)
     }
-    fn cube_cells(&self, database: &str, shard: u32, cube: &str, start: usize, limit: usize) -> Result<Vec<CellWrite>> {
-        noted(self.0.cube_cells(database, shard, cube, start, limit))
+    fn cube_cells(
+        &self,
+        database: &str,
+        shard: u32,
+        cube: &str,
+        scan: u64,
+        page: (usize, usize),
+    ) -> Result<Option<Vec<CellWrite>>> {
+        noted(self.0.cube_cells(database, shard, cube, scan, page))
+    }
+    fn cube_written(&self, database: &str, shard: u32, cube: &str, at: u64) -> Result<u64> {
+        noted(self.0.cube_written(database, shard, cube, at))
     }
     fn cube_cell_count(&self, database: &str, shard: u32, cube: &str) -> Result<u64> {
         noted(self.0.cube_cell_count(database, shard, cube))

@@ -1195,6 +1195,12 @@ pub enum Op {
         txid: String,
         commit: bool,
         shards: Vec<u32>,
+        /// Of an abort: whoever asks for it knows that no commit of the
+        /// transaction can have been made and let go of since (none was asked
+        /// for, or a shard a commit would name holds it prepared still). It is
+        /// recorded however old the transaction is.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        uncommitted: bool,
     },
     /// Shards that hold these two-phase transactions prepared no more
     /// (committed or aborted there): their decisions are no longer kept for

@@ -167,6 +167,9 @@ pub(super) struct Shards {
     /// this node's catalog to reach the one it was taken with): the shard
     /// LSN and the catalog LSN it was taken at.
     pub(super) installing: Mutex<HashMap<u32, (u64, u64)>>,
+    /// Per shard: where its log last changed each cube, as this node applied
+    /// it (see [`Shards::last_written`]).
+    pub(super) written: Mutex<HashMap<u32, Written>>,
     /// Reads a replica here answered (statistics).
     pub(super) served_by_replica: AtomicU64,
 }
@@ -176,6 +179,18 @@ pub(super) struct Shards {
 pub(super) const FOLLOWER_WAIT: Duration = Duration::from_millis(500);
 /// How long after a two-phase commit a shard's reads stay on the leader.
 pub(super) const TWO_PHASE_LEADER_READS: Duration = Duration::from_secs(2);
+
+/// Where a shard's log last changed each cube.
+#[derive(Default)]
+pub(super) struct Written {
+    /// Up to here it is not known which cubes the log changed (it was applied
+    /// before this node was started, or came as a snapshot).
+    unknown: u64,
+    cubes: HashMap<NameKey, u64>,
+}
+
+/// Cubes [`Written`] keeps apart, a shard (names come and go).
+const WRITTEN_CUBES: usize = 100_000;
 
 /// Runtime information about a shard.
 #[derive(Debug, Clone)]
@@ -236,6 +251,7 @@ impl Shards {
             finishing: Mutex::new(HashMap::new()),
             applying: Mutex::new(HashMap::new()),
             installing: Mutex::new(HashMap::new()),
+            written: Mutex::new(HashMap::new()),
             served_by_replica: AtomicU64::new(0),
         }
     }
@@ -267,6 +283,40 @@ impl Shards {
         applying.insert(shard, before());
         drop(applying);
         Applying(self, shard)
+    }
+
+    /// Entry `lsn` of `shard`, whose log stood at `before`, is about to
+    /// change the cells of `cubes` here.
+    pub(super) fn writes<'a>(&self, shard: u32, before: u64, lsn: u64, cubes: impl Iterator<Item = &'a Arc<Cube>>) {
+        if self.local.read().is_none() {
+            return;
+        }
+        let mut written = self.written.lock();
+        let of = written.entry(shard).or_insert_with(|| Written { unknown: before, cubes: HashMap::new() });
+        for cube in cubes {
+            of.cubes.insert(NameKey::new(cube.name()), lsn);
+        }
+        if of.cubes.len() > WRITTEN_CUBES {
+            *of = Written { unknown: lsn, cubes: HashMap::new() };
+        }
+    }
+
+    /// The cells of `shard` came here otherwise than by its log, which
+    /// stands at `lsn`.
+    pub(super) fn written_unknown(&self, shard: u32, lsn: u64) {
+        if self.local.read().is_some() {
+            self.written.lock().insert(shard, Written { unknown: lsn, cubes: HashMap::new() });
+        }
+    }
+
+    /// No entry of `shard` after the position this gives has changed the
+    /// cells of `cube`, of those applied here (up to `applied`). It may be
+    /// further than the last that did.
+    pub(super) fn last_written(&self, shard: u32, cube: &str, applied: u64) -> u64 {
+        match self.written.lock().get(&shard) {
+            Some(w) => w.cubes.get(&NameKey::new(cube)).copied().unwrap_or(0).max(w.unknown),
+            None => applied,
+        }
     }
 
     /// A write to `shard` committed at `lsn` through this node.

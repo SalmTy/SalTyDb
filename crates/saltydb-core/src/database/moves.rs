@@ -10,6 +10,28 @@ thread_local! {
     /// Run by a move of this thread at the steps of its switch (the tests:
     /// what others do in that moment, a mover that dies there).
     pub(super) static MOVING: std::cell::RefCell<Option<AtStep>> = const { std::cell::RefCell::new(None) };
+    /// Cells a page of a move of this thread (the tests: a move of many pages).
+    pub(super) static PAGE: std::cell::Cell<usize> = const { std::cell::Cell::new(MOVE_PAGE) };
+}
+
+/// How often a move begins the copy of its cube again, the shard's leader
+/// having changed meanwhile, before it gives up.
+const COPIES: u32 = 10;
+
+/// A number for a scan of a cube's cells (see [`Cube::cells_page_of`]) that no
+/// other scan of any node has.
+fn new_scan() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u128(SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
+    h.finish()
+}
+
+fn cells_a_page() -> usize {
+    #[cfg(test)]
+    return PAGE.with(|p| p.get());
+    #[cfg(not(test))]
+    MOVE_PAGE
 }
 
 #[cfg(test)]
@@ -49,16 +71,18 @@ impl Database {
         let lease = self.config.engine.lock_lease();
         let holder = self.next_transaction_id();
         // Own the cube where it is: nothing changes it while it is copied.
-        let lock = |db: &Database| -> Result<()> {
+        // (Gives where the shard's log stood: the cells read from here on have
+        // all that was written up to there. The writes of a transaction in two
+        // phases that are prepared are waited for: see `own_settled`.)
+        let lock = |db: &Database| -> Result<u64> {
             match &remote {
-                Some(r) if !r.serves_reads(db.name(), from) => {
-                    r.lock_cube(db.name(), from, cube, holder, wait, lease).map(|_| ())
-                }
+                Some(r) if !r.serves_reads(db.name(), from) => r.lock_cube(db.name(), from, cube, holder, wait, lease),
                 Some(r) => {
                     r.settle_owners(db.name(), from)?;
-                    c.acquire_owner(holder, wait, Some(lease), None)
+                    db.own_cube(&c, holder, wait, Some(lease))?;
+                    Ok(db.visible_lsn(from))
                 }
-                None => c.acquire_owner(holder, wait, Some(lease), None),
+                None => c.acquire_owner(holder, wait, Some(lease), None).map(|()| 0),
             }
         };
         // Kept from then on: this fails once the cube is not the move's any
@@ -109,7 +133,7 @@ impl Database {
         c: &Arc<Cube>,
         to: u32,
         holder: u64,
-        lock: &MoveStep<'_, ()>,
+        lock: &MoveStep<'_, u64>,
         renew: &MoveStep<'_, bool>,
         remote: &Option<Arc<dyn Remote>>,
         unsure: &std::cell::Cell<bool>,
@@ -155,9 +179,9 @@ impl Database {
     /// cube was made is copied with the rest. From here a thread of its own
     /// keeps it, a third of a lease apart, for as long as the move takes,
     /// whatever holds the move up; and the move stops, with nothing moved,
-    /// once the cube is not kept: its hold lapsed all the same, or the shard
-    /// has another leader, which knows no owner and lets writers in. (That is
-    /// as this node knows: see `move_cube_switched` for what it does not.) (The
+    /// once the cube is not kept. (That is as this node knows, and a leader
+    /// may have let writers in meanwhile and the next one have taken the hold
+    /// up again: what holds is what `move_cube_switched` asks.) (The
     /// hold was renewed every 30 seconds, of a lease of 15, by taking the
     /// cube again, which succeeds without a word after a lapse: a move held
     /// up for longer than the lease copied the cube and switched it over
@@ -167,14 +191,14 @@ impl Database {
         &self,
         c: &Arc<Cube>,
         holder: u64,
-        lock: &MoveStep<'_, ()>,
+        lock: &MoveStep<'_, u64>,
         renew: &MoveStep<'_, bool>,
         remote: &Option<Arc<dyn Remote>>,
         staged: &str,
         unsure: &std::cell::Cell<bool>,
     ) -> Result<()> {
         let lease = self.config.engine.lock_lease();
-        lock(self)?;
+        let owned_at = lock(self)?;
         let hold = MoveHold {
             lease,
             renewed: Mutex::new(std::time::Instant::now()),
@@ -206,19 +230,20 @@ impl Database {
                     }
                 }
             });
-            let result = self.move_cube_held(c, holder, remote, staged, unsure, &hold);
+            let result = self.move_cube_held(c, (holder, owned_at), remote, staged, unsure, &hold);
             hold.done.store(true, Ordering::Release);
             result
         })
     }
 
-    /// The move, under its hold on the cube (see `move_cube_copied`;
+    /// The move, under its hold on the cube, which began where the shard's log
+    /// stood at `owned_at` (see `move_cube_copied`;
     /// `unsure`: the switch was asked for and it is not known whether it
     /// was made).
     fn move_cube_held(
         &self,
         c: &Arc<Cube>,
-        holder: u64,
+        (holder, owned_at): (u64, u64),
         remote: &Option<Arc<dyn Remote>>,
         staged: &str,
         unsure: &std::cell::Cell<bool>,
@@ -226,14 +251,42 @@ impl Database {
     ) -> Result<()> {
         let (cube, from, staged) = (c.name().to_string(), c.shard(), staged.to_string());
         // The cells, page by page, through the target shard's log (`pages`:
-        // its position after the last of them).
+        // its position after the last of them). All of one scan, by one node:
+        // where another has come to lead the shard, the copy begins again,
+        // over what is copied. (Those are cells of the cube as well: it is
+        // not switched over if it has changed since the first scan.)
         let (mut start, mut pages) = (0usize, 0u64);
+        let (mut scan, mut copies) = (new_scan(), 1);
         loop {
+            let of = (start, cells_a_page());
             let page = match remote {
-                Some(r) if !r.serves_reads(self.name(), from) => {
-                    r.cube_cells(self.name(), from, &cube, start, MOVE_PAGE)?
+                Some(r) if !r.serves_reads(self.name(), from) => r.cube_cells(self.name(), from, &cube, scan, of)?,
+                _ => {
+                    let now = self.model().cube(&cube)?.clone();
+                    if now.created_ms() != c.created_ms() {
+                        return Err(Error::invalid(format!("cube '{cube}' was made again while it was being moved")));
+                    }
+                    now.cells_page_of(scan, of.0, of.1)?
                 }
-                _ => c.stored_cells_page(start, MOVE_PAGE)?,
+            };
+            let Some(page) = page else {
+                if copies == COPIES {
+                    return Err(Error::Cluster {
+                        sent: false,
+                        message: format!(
+                            "cube '{cube}' was not moved: the node that leads its shard changed {copies} times \
+                             while its cells were copied; move it again"
+                        ),
+                    });
+                }
+                tracing::info!(
+                    cube,
+                    copied = start,
+                    "another node leads the shard of a cube being moved; its cells are copied again"
+                );
+                (start, scan, copies) = (0, new_scan(), copies + 1);
+                hold.kept(&cube)?;
+                continue;
             };
             if page.is_empty() {
                 break;
@@ -241,6 +294,8 @@ impl Database {
             start += page.len();
             pages = self.execute(vec![Op::WriteCells { cube: staged.clone(), cells: page }])?;
             hold.kept(&cube)?;
+            #[cfg(test)]
+            moving(self, "page");
         }
         hold.kept(&cube)?;
         #[cfg(test)]
@@ -255,7 +310,7 @@ impl Database {
         let switch = Op::MoveCube { cube: cube.clone(), staged: staged.clone(), pages, made_ms };
         match remote {
             None => self.execute(vec![switch]).map(|_| ())?,
-            Some(r) => self.move_cube_switched(r, &cube, (from, c.created_ms()), holder, switch, unsure)?,
+            Some(r) => self.move_cube_switched(r, &cube, (from, c.created_ms()), (holder, owned_at), switch, unsure)?,
         }
         // The staging cube goes: every node that has the switch has the
         // cells, and one that has not applies the switch before this.
@@ -281,12 +336,21 @@ impl Database {
     /// is gone, by the shard's leader, which first has the catalog decide that
     /// the move is not made. The first decision stands, so a switch that comes
     /// later than that is refused whole, and moves nothing.
+    ///
+    /// That the leader takes the close from the move does not say that nobody
+    /// else had the cube since its cells were copied: a leader that lost touch
+    /// with this node lets go of the cube, takes a write, and the next leader
+    /// is told by this node that the move holds it. So the shard's leader is
+    /// asked, once the cube is closed, how far its log had come as it last
+    /// changed the cube: past `owned_at`, the copy may lack a write, and the
+    /// move is given up. Nothing changes the cube there after it is closed, so
+    /// the answer stays true.
     fn move_cube_switched(
         &self,
         remote: &Arc<dyn Remote>,
         cube: &str,
         (from, made_ms): (u32, u64),
-        holder: u64,
+        (holder, owned_at): (u64, u64),
         switch: Op,
         unsure: &std::cell::Cell<bool>,
     ) -> Result<()> {
@@ -299,7 +363,8 @@ impl Database {
         let txid = twophase::new_txid(self.name());
         let close = Op::PrepareTx { txid: txid.clone(), shard: from, writes: vec![NamedCells::closing(cube, made_ms)] };
         let owner = Holder { tx: holder, owns: vec![cube.to_string()] };
-        if let Err(e) = remote.execute_as(self.name(), Some(from), vec![close], &owner) {
+        let closed = remote.execute_as(self.name(), Some(from), vec![close], &owner);
+        if let Err(e) = closed {
             // (Closed all the same, perhaps, where the answer was lost: ended
             // as a transaction's prepare that got none is.)
             if e.of_the_cluster() {
@@ -313,17 +378,36 @@ impl Database {
             };
             return Err(nothing_moved(Error::Cluster { sent: false, message }));
         }
+        let at = closed.map_or(0, |r| r.lsn);
         #[cfg(test)]
         moving(self, "closed");
+        let written = match remote.serves_reads(self.name(), from) {
+            true => Ok(self.cube_written(from, cube, at)),
+            false => remote.cube_written(self.name(), from, cube, at),
+        };
+        let unchanged = written.and_then(|at| match at <= owned_at {
+            true => Ok(()),
+            false => Err(Error::Cluster {
+                sent: false,
+                message: "the cube may have been written since its cells were copied. Move it again".into(),
+            }),
+        });
+        if let Err(e) = unchanged {
+            self.abort_two_phase(remote, &txid, &[from], &[], false);
+            return Err(nothing_moved(e));
+        }
         // Not answered, the switch is asked for again (it changes nothing
         // where it is made already) until the catalog says what became of it.
         // A move that has to give up without knowing leaves its staging cube,
         // which the switch needs if it is made yet; the cube stays closed
         // until the shard's leader has had it decided.
-        let decide = Op::DecideTx { txid: txid.clone(), commit: true, shards: vec![from] };
+        let decide = Op::DecideTx { txid: txid.clone(), commit: true, shards: vec![from], uncommitted: false };
         let began = std::time::Instant::now();
+        // (Whether one of the requests may have been taken.)
+        let mut perhaps_made = false;
         while let Err(e) = self.execute(vec![switch.clone(), decide.clone()]) {
             let unknown = e.of_the_cluster();
+            perhaps_made |= unknown;
             let look_for = if unknown { twophase::DECISION_READ_BACK / 4 } else { Duration::ZERO };
             match self.decision_within(&txid, look_for) {
                 Some(true) => break,
@@ -332,7 +416,7 @@ impl Database {
                     tracing::warn!(cube, error = %e, "a cube's switch to its new shard is not confirmed; asked for again");
                     std::thread::sleep(Duration::from_millis(500));
                 }
-                None => match self.abort_two_phase(remote, &txid, &[from], &[], true) {
+                None => match self.abort_two_phase(remote, &txid, &[from], &[], perhaps_made) {
                     twophase::Ended::Committed => break,
                     twophase::Ended::Aborted => return Err(nothing_moved(e)),
                     twophase::Ended::Unknown => {

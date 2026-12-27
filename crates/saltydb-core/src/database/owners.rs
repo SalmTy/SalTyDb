@@ -382,6 +382,18 @@ impl Database {
         }
     }
 
+    /// The position in the log of `shard` up to which its entries may have
+    /// changed the cells of `cube`: none after it has (see
+    /// [`super::Remote::cube_written`]). Asked of the shard's leader, once
+    /// it has applied the log to `at`.
+    pub fn cube_written(&self, shard: u32, cube: &str, at: u64) -> u64 {
+        let applied = self.visible_lsn(shard);
+        if applied < at {
+            return u64::MAX;
+        }
+        self.shards.last_written(shard, cube, applied)
+    }
+
     /// Gives up the ownership of a cube taken with [`Self::own_cube`].
     pub fn release_cube(&self, cube: &Cube, holder: u64) {
         cube.release_owner(holder);

@@ -522,7 +522,7 @@ pub(crate) fn samples() -> Vec<Op> {
         Op::PrepareTx { txid: s("tx-1"), shard: 2, writes: vec![named] },
         Op::CommitTx { txid: s("tx-1"), shard: 2 },
         Op::AbortTx { txid: s("tx-2"), shard: 0 },
-        Op::DecideTx { txid: s("tx-1"), commit: true, shards: vec![1, 2] },
+        Op::DecideTx { txid: s("tx-1"), commit: true, shards: vec![1, 2], uncommitted: false },
         Op::AckTx { acks: vec![(s("tx-1"), 2)] },
         Op::ReleaseData { cube: s("C"), user: String::new(), address: Vec::new(), all: true },
         Op::ClearCube { cube: s("C") },

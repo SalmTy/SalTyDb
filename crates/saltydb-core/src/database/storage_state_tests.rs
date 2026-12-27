@@ -835,7 +835,8 @@ fn a_two_phase_transaction_after_every_step_with_a_checkpoint_after_any_reads_ba
                     .unwrap();
             }
             TxStep::Decide => {
-                db.execute(vec![Op::DecideTx { txid: txid.clone(), commit, shards: vec![shard] }]).unwrap();
+                db.execute(vec![Op::DecideTx { txid: txid.clone(), commit, shards: vec![shard], uncommitted: false }])
+                    .unwrap();
             }
             TxStep::Finish => {
                 let op = match commit {

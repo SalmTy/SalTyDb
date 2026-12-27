@@ -82,7 +82,9 @@ prepared); of the decisions acknowledged it keeps the latest 100,000. A shard th
 quorum for a long time so still finds the decision on what it holds, and no abort is recorded for
 a transaction whose decision may have been let go (one its prepare got no answer from: left
 prepared and reported). A cube's move to another shard ends as such a transaction, with no cells:
-what its old shard has prepared is that the cube takes no writes there. The answer says which it was: a transaction that is known not to be
+what its old shard has prepared is that the cube takes no writes there. That one is aborted however
+many decisions were let go: a commit of it would have been kept until this shard had ended it. The
+answer says which it was: a transaction that is known not to be
 committed, though a shard or the catalog did not answer, is `Not sent: ... nothing of the
 transaction is committed`; only one whose decision was sent and neither confirmed nor found in the
 catalog, nor followed by an abort the catalog took, is said to be unknown. Readers may see one shard's part of a committed transaction a moment

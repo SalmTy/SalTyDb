@@ -2,7 +2,7 @@
 //! the mover dies: a write is on the cube wherever it is, and no cube stays
 //! closed.
 
-use super::super::moves::MOVING;
+use super::super::moves::{MOVING, PAGE};
 use super::orders::{alike, applied, cell, held, leader, node, Ahead};
 use super::*;
 
@@ -82,6 +82,167 @@ fn a_new_leader_of_the_shard_takes_up_a_moves_hold() {
     assert_eq!((sales(&db), db.owned_at_leader(0).len()), ((1, 1.0, 0.0), 0));
 }
 
+/// A write that a leader of the old shard took after it had let go of the
+/// move's hold (it had lost touch with the mover) is not lost where the next
+/// leader is told by the mover that it holds the cube, and takes the close
+/// from it. (It was: the switch went over to the copy made before the write.)
+#[test]
+fn a_hold_taken_up_again_after_a_write_moves_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = leader(dir.path());
+    write(&db, "North", 1.0);
+    at_step("copied", |db| {
+        hold_lost(db);
+        write(db, "South", 2.0);
+        db.adopt_owners(0, &db.owners_of_shard(0));
+        assert_ne!(db.model().cube("Sales").unwrap().owner(), 0, "the hold taken up");
+    });
+    let e = db.move_cube("Sales", 1).unwrap_err();
+    assert!(matches!(&e, Error::Cluster { sent: false, message } if message.contains("was not moved")), "{e}");
+    assert_eq!((sales(&db), db.prepared_transactions()), ((0, 1.0, 2.0), 0));
+    assert!(staging_gone(&db));
+    db.move_cube("Sales", 1).unwrap();
+    assert_eq!(sales(&db), (1, 1.0, 2.0));
+}
+
+/// A move of many pages whose cube's shard gets another leader after the
+/// first copies every cell: the new leader has its own order of the cells, and
+/// the copy begins again there. (The next page was counted off in the new
+/// leader's order: a cell came twice and another never, and was gone.)
+#[test]
+fn a_new_leader_amid_the_copy_gives_every_cell() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = leader(dir.path());
+    let names: Vec<String> = (0..1200).map(|i| format!("R{i}")).collect();
+    db.execute(names.iter().map(|n| add("Region", n)).collect()).unwrap();
+    let cells = names.iter().map(|n| match cell(&db, "Sales", n, 1.0) {
+        Op::WriteCells { mut cells, .. } => cells.pop().unwrap(),
+        _ => unreachable!(),
+    });
+    db.execute(vec![Op::WriteCells { cube: "Sales".into(), cells: cells.collect() }]).unwrap();
+    let c = db.model().cube("Sales").unwrap().clone();
+    PAGE.with(|p| p.set(700));
+    // (In the order they were hashed in until then, sorted from then on.)
+    at_step("page", move |_| {
+        c.forget_scan();
+        c.freeze_now();
+    });
+    let moved = db.move_cube("Sales", 1);
+    PAGE.with(|p| p.set(MOVE_PAGE));
+    moved.unwrap();
+    let lost: Vec<&String> = names.iter().filter(|n| units(&db, n) != 1.0).collect();
+    assert!(lost.is_empty() && sales(&db).0 == 1, "{} cells are gone", lost.len());
+}
+
+/// A page is given again when it is asked for again (its answer lost), and a
+/// page of a scan begun elsewhere is not given.
+#[test]
+fn pages_are_of_the_scan_they_are_asked_of() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = leader(dir.path());
+    for (region, v) in [("North", 1.0), ("South", 2.0), ("East", 3.0)] {
+        write(&db, region, v);
+    }
+    let c = db.model().cube("Sales").unwrap().clone();
+    let page = |scan: u64, at: usize| c.cells_page_of(scan, at, 2).unwrap();
+    let first = page(7, 0).unwrap();
+    assert_eq!((first.len(), page(7, 0).unwrap() == first), (2, true));
+    let second = page(7, 2).unwrap();
+    assert_eq!((second.len(), page(7, 2).unwrap() == second), (1, true));
+    assert!(page(7, 0).is_some() && !first.contains(&second[0]));
+    assert!(page(8, 2).is_none(), "another scan");
+    page(8, 0).unwrap();
+    assert!(page(7, 2).is_none(), "the scan another took the place of");
+    page(8, 2).unwrap();
+    assert_eq!((page(8, 3).unwrap().len(), page(8, 3).unwrap().len()), (0, 0), "the end, as often as asked");
+}
+
+/// A move through the node that leads the cube's shard waits for the writes of
+/// a transaction in two phases that are prepared there and not committed yet,
+/// as one through another node does: the copy has them. (It was made without
+/// them, and they were gone with the switch.)
+#[test]
+fn a_move_waits_for_prepared_writes_of_its_cube() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = leader(dir.path());
+    write(&db, "North", 1.0);
+    let Op::WriteCells { cells, .. } = cell(&db, "Sales", "South", 2.0) else { unreachable!() };
+    let txid = db.prepare_without_decision("Sales", &cells).unwrap();
+    let (shared, id) = (db.clone(), txid.clone());
+    let commits = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        let decide = Op::DecideTx { txid: id.clone(), commit: true, shards: vec![0], uncommitted: false };
+        shared.execute(vec![decide]).unwrap();
+        let remote = shared.remote.read().clone().unwrap();
+        remote.execute("S", Some(0), vec![Op::CommitTx { txid: id, shard: 0 }]).map(|_| ())
+    });
+    db.move_cube("Sales", 1).unwrap();
+    // (Finished by the move's own node as well: sent twice, it does nothing.)
+    commits.join().unwrap().unwrap();
+    assert_eq!((sales(&db), db.prepared_transactions()), ((1, 1.0, 2.0), 0));
+}
+
+/// So many decisions made that the catalog has let go of some of the last
+/// hour.
+fn decisions_let_go(db: &Database) {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let decided = (0..=super::super::twophase::KEEP_DECISIONS).map(|n| Op::DecideTx {
+        txid: format!("B-{now:x}-{n}"),
+        commit: true,
+        shards: vec![],
+        uncommitted: false,
+    });
+    db.execute(decided.collect()).unwrap();
+    assert!(db.model().decisions_dropped > 0);
+}
+
+/// A move whose switch is refused opens its cube again at once, also where the
+/// catalog has let go of decisions made since it began. (Its abort was refused
+/// as one of a transaction that may have been committed, and so was the shard's
+/// leader's: the cube took no write any more, for good.)
+#[test]
+fn a_refused_switch_opens_the_cube_among_many_decisions() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = leader(dir.path());
+    write(&db, "North", 1.0);
+    decisions_let_go(&db);
+    at_step("closed", |db| {
+        db.execute(vec![Op::DeleteCube { name: format!("{MOVING_PREFIX}Sales") }]).unwrap();
+    });
+    db.move_cube("Sales", 1).unwrap_err();
+    assert_eq!(db.prepared_transactions(), 0);
+    write(&db, "South", 2.0);
+    assert_eq!(sales(&db), (0, 1.0, 2.0));
+}
+
+/// Where a cube was written last is known from this node's start on, and is
+/// not said to be earlier than it may be.
+#[test]
+fn where_a_cube_was_written_last_is_never_said_too_early() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, keeps) = leader(&dir.path().join("leader"));
+    write(&db, "North", 1.0);
+    let at = db.applied_lsn(Some(0));
+    db.execute(vec![cell(&db, "Costs", "North", 1.0)]).unwrap();
+    let of = |db: &Database, cube: &str| db.cube_written(0, cube, 0);
+    write(&db, "South", 1.0);
+    assert!(of(&db, "Sales") > at && db.cube_written(0, "Sales", u64::MAX - 1) == u64::MAX);
+    // (Written by a commit in two phases as well.)
+    let mut t = db.begin();
+    t.execute(vec![cell(&db, "Sales", "South", 1.0)]).unwrap();
+    t.execute(vec![cell(&db, "Costs", "South", 1.0)]).unwrap();
+    t.commit().unwrap();
+    let applied = db.applied_lsn(Some(0));
+    assert_eq!(of(&db, "Sales"), applied);
+    drop(db);
+    let db = node(&dir.path().join("leader"));
+    assert_eq!(of(&db, "Sales"), applied, "not known any more");
+    keeps.goes_on_with(&db);
+    db.set_remote(keeps.clone());
+    db.move_cube("Sales", 1).unwrap();
+    assert_eq!(sales(&db), (1, 1.0, 1.0));
+}
+
 /// Once the cube is closed no write of it is taken on its old shard, though
 /// nobody holds it there any more: one that comes waits, and is written where
 /// the cube goes; one that a leader had let through before it knew is refused
@@ -119,6 +280,14 @@ fn a_write_of_a_closed_cube_is_written_where_it_goes() {
 /// mover's switch, should it come after that, moves nothing.
 #[test]
 fn a_cube_whose_mover_died_takes_writes_again() {
+    // (Also where the catalog has let go of decisions made since then: the
+    // cube stayed closed for good.)
+    [false, true].into_iter().for_each(a_mover_dies);
+}
+
+fn a_mover_dies(among_many_decisions: bool) {
+    let began = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos() - 60_000_000_000;
+    let gone = format!("S-{began:x}-0");
     let dir = tempfile::tempdir().unwrap();
     let (mut db, keeps) = leader(&dir.path().join("leader"));
     write(&db, "North", 1.0);
@@ -134,7 +303,7 @@ fn a_cube_whose_mover_died_takes_writes_again() {
     let made = |cube: &str| db.model().cube(cube).unwrap().created_ms();
     let made_ms = (made("Sales"), made(&staged));
     let close = Op::PrepareTx {
-        txid: "gone".into(),
+        txid: gone.clone(),
         shard: 0,
         writes: vec![crate::ops::NamedCells::closing("Sales", made("Sales"))],
     };
@@ -151,12 +320,15 @@ fn a_cube_whose_mover_died_takes_writes_again() {
     assert!(closed(&db), "closed still, once started again");
     keeps.goes_on_with(&db);
     db.set_remote(keeps.clone());
+    if among_many_decisions {
+        decisions_let_go(&db);
+    }
     db.resolve_prepared();
     assert!(!closed(&db));
     write(&db, "South", 2.0);
     let late = vec![
         Op::MoveCube { cube: "Sales".into(), staged, pages, made_ms: Some(made_ms) },
-        Op::DecideTx { txid: "gone".into(), commit: true, shards: vec![0] },
+        Op::DecideTx { txid: gone, commit: true, shards: vec![0], uncommitted: false },
     ];
     let e = db.execute(late).unwrap_err().to_string();
     assert!(e.contains("already aborted"), "{e}");

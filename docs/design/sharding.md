@@ -96,10 +96,14 @@ cube at the leader of its shard, as a read-modify-write does) and then write to 
 
 1. A staging cube `Moving_~<cube>` is created on the target shard, and the cube's cells are
    copied into it in pages of 100K through the target shard's own log, so every replica of
-   that shard gets them in order.
+   that shard gets them in order. The pages are all of one scan, by the node that leads the cube's
+   shard: every node has an order of the cells of its own. Where another node comes to lead that
+   shard, it does not know the scan, and the copy begins again there.
 2. The cube is closed on its old shard: the shard prepares, as it prepares the writes of a
    transaction over several shards, that no write of the cube is applied from this place in its
-   log on. Its leader takes that only from who owns the cube there still.
+   log on. Its leader takes that only from who owns the cube there still. Then the leader is asked
+   how far the shard's log had come as it last changed the cube: past the place the copy was begun
+   from, the copy may lack a write, and the move is given up.
 3. `MoveCube` goes through the catalog, together with the decision of that transaction, and is the
    move: on every node the cube takes the
    staging cube's shard and cells (one store from here on; no cells on a node that does not
@@ -122,13 +126,20 @@ how the transaction was decided.
 Why step 2: the mover's hold on the cube is known to the leader of the shard, in its memory, and
 to the nodes a new leader asks. A mover that reaches the catalog's leader and not the shard's new
 one did not learn that its hold had run out there, for up to a lease, and switched the cube over
-the writes that leader had acknowledged meanwhile. What is prepared is in the shard's log: every
+the writes that leader had acknowledged meanwhile. Nor does the hold itself say that nobody wrote
+the cube: a leader that lost touch with the mover lets go of the cube and takes writes, and the next
+one, told by the mover that it holds the cube, takes the close from it. So the shard's log is what is
+asked, and once the cube is closed the answer stays true. (A node keeps in memory where the log
+last changed each cube. Where it was started, or given a snapshot, since the copy began, it does not
+know, and the move is given up too: it is answered `503` and can be asked for again.) What is prepared is in the shard's log: every
 leader after it has it, each node applies it at the same place among the writes (one that a leader
 let through before it knew is refused there, and sent again where the cube is), and it is in
 the shard's snapshots, the checkpoints and the logs of every node, as any prepared transaction is.
 And it always ends, as every prepared transaction does: a mover that is gone is outlived by the
 shard's leader, which after 30 s (`docs/storage-and-recovery.md`) has the catalog record that the
-transaction is aborted, then opens the cube. The first decision stands, so the switch of a mover
+transaction is aborted, then opens the cube. (Also where the catalog has let go of decisions made
+since the move began: a commit names the old shard and is kept until that shard has ended the
+transaction, so one that is still prepared there was not committed.) The first decision stands, so the switch of a mover
 that comes back later is refused, the decision with it, and nothing is moved. While the catalog has
 no majority nothing can be decided, and a cube closed just before that stays closed until it has.
 The record names the cube and the staging cube by their creation times as well: a cube deleted or
@@ -143,8 +154,9 @@ is.
 
 The mover's hold is a lease (`LockLeaseSeconds`) kept by a thread of its own every third of
 its length, by a call that fails once the cube is not the mover's (the lease lapsed). A new leader
-of the shard takes the hold up, told of it by the mover's node, or by the leader before it; a move whose cube is not kept stops, and is not
-let close the cube. A leader that takes ownership of a cube waits for the writes it has already taken
+of the shard takes the hold up, told of it by the mover's node, or by the leader before it; a move
+whose cube is not kept stops, and is not let close the cube. The hold keeps writers waiting, so that
+a move seldom has to be given up; that no write is lost does not rest on it. A leader that takes ownership of a cube waits for the writes it has already taken
 for the cube and not applied yet.
 
 A cube's definition records the move that last brought it to its shard: the staging cube (name
@@ -275,8 +287,8 @@ cubes that exceed one machine.
   whose copies have a majority, in a cluster whose catalog has none (three of five nodes down), goes
   on under the leader it has, and takes no write under a new one until the catalog's majority is back.
   A node that moves a cube and is cut off from the new leader of the cube's old shard, but not from
-  the catalog's leader, cannot switch the cube over that leader's writes: see step 2 of a cube's move above on how
-  the cube is closed first.
+  the catalog's leader, cannot switch the cube over that leader's writes: see step 2 of a cube's
+  move above on how the cube is closed first.
   A query through a node whose
   catalog lacks a move still reads the cube as it was on its old shard, as it reads the model of
   before a change it has yet to be told of.

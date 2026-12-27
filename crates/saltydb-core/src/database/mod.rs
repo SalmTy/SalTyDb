@@ -110,9 +110,25 @@ pub trait Remote: Send + Sync {
         let _ = (database, shard, from, to, lease);
         Err(Error::invalid(format!("cube '{cube}' cannot be passed on at the leader of its shard")))
     }
-    /// A page of a cube's stored cells from the leader of its shard (see
-    /// [`Cube::stored_cells_page`]).
-    fn cube_cells(&self, database: &str, shard: u32, cube: &str, start: usize, limit: usize) -> Result<Vec<CellWrite>>;
+    /// The page from `start` on, of `limit` cells, of scan `scan` of a cube's
+    /// stored cells, from the leader of its shard; `None` where the scan was
+    /// begun at another node (see [`Cube::cells_page_of`]).
+    fn cube_cells(
+        &self,
+        database: &str,
+        shard: u32,
+        cube: &str,
+        scan: u64,
+        page: (usize, usize),
+    ) -> Result<Option<Vec<CellWrite>>>;
+    /// The position in the shard's log after which no entry has changed the
+    /// cells of a cube, from the leader of the shard, which has applied the
+    /// log to `at` at least. It may be further than the last that did, where
+    /// that leader does not know it.
+    fn cube_written(&self, database: &str, shard: u32, cube: &str, at: u64) -> Result<u64> {
+        let _ = (database, shard, at);
+        Err(Error::Cluster { sent: false, message: format!("where cube '{cube}' was written last is not known") })
+    }
     /// Stored cells of a cube (numeric and text), from the leader of its shard.
     fn cube_cell_count(&self, database: &str, shard: u32, cube: &str) -> Result<u64>;
     /// Whether every replica of a shard has applied its log up to `index`

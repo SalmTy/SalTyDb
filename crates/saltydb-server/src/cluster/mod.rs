@@ -152,10 +152,13 @@ enum Msg {
         to: u64,
         lease_ms: u64,
     },
-    /// A page of a cube's stored cells (cube moves).
+    /// A page of a cube's stored cells (cube moves), of the scan of that
+    /// number. Answered `Applied(false)` where the scan was begun elsewhere.
     CubeCells {
         db: String,
         cube: String,
+        #[serde(default)]
+        scan: u64,
         start: u64,
         limit: u64,
     },
@@ -163,6 +166,14 @@ enum Msg {
     CubeCount {
         db: String,
         cube: String,
+    },
+    /// Where a shard's log last changed a cube (see `Remote::cube_written`),
+    /// answered with `Count`.
+    CubeWritten {
+        db: String,
+        cube: String,
+        shard: u32,
+        at: u64,
     },
     Count(u64),
     /// Whether every replica of a shard has applied its log to `index`.
@@ -2058,13 +2069,27 @@ impl Remote for Cluster {
         database: &str,
         shard: u32,
         cube: &str,
-        start: usize,
-        limit: usize,
-    ) -> Result<Vec<saltydb_core::CellWrite>> {
-        let msg =
-            || Msg::CubeCells { db: database.into(), cube: cube.into(), start: start as u64, limit: limit as u64 };
+        scan: u64,
+        (start, limit): (usize, usize),
+    ) -> Result<Option<Vec<saltydb_core::CellWrite>>> {
+        let msg = || Msg::CubeCells {
+            db: database.into(),
+            cube: cube.into(),
+            scan,
+            start: start as u64,
+            limit: limit as u64,
+        };
         self.route(database, Some(shard), true, &msg(), msg, |m| match m {
-            Msg::CellPage(cells) => Some(cells),
+            Msg::CellPage(cells) => Some(Some(cells)),
+            Msg::Applied(false) => Some(None),
+            _ => None,
+        })
+    }
+
+    fn cube_written(&self, database: &str, shard: u32, cube: &str, at: u64) -> Result<u64> {
+        let msg = || Msg::CubeWritten { db: database.into(), cube: cube.into(), shard, at };
+        self.route(database, Some(shard), true, &msg(), msg, |m| match m {
+            Msg::Count(n) => Some(n),
             _ => None,
         })
     }
