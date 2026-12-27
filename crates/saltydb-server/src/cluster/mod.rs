@@ -1798,7 +1798,10 @@ impl Cluster {
     }
 
     fn database(&self, name: &str) -> Result<Arc<Database>> {
-        self.serving().and_then(|r| r.get(name).cloned()).ok_or_else(|| Error::not_found("Database", name))
+        // (A node that stops has none any more: said as what it is, and not
+        // to one whose run would go on without what it asked for.)
+        let registry = self.serving().ok_or_else(|| unsent(io_err("the node stops")))?;
+        registry.get(name).cloned().ok_or_else(|| Error::not_found("Database", name))
     }
 
     /// The catalog position this node has reached, sent along with what it
@@ -2263,6 +2266,8 @@ mod measure_nodes;
 mod members_tests;
 #[cfg(test)]
 mod number_tests;
+#[cfg(test)]
+mod runs_tests;
 #[cfg(test)]
 mod settling_tests;
 #[cfg(test)]

@@ -363,6 +363,8 @@ mod apply;
 mod changes;
 mod moves;
 mod owners;
+mod remote_noted;
+mod run_reads;
 pub use owners::{Holder, ShardOwners};
 mod shards;
 mod snapshots;
@@ -485,6 +487,7 @@ impl std::fmt::Debug for Database {
 }
 
 mod twophase;
+pub use run_reads::RunReads;
 
 /// The `SetHierarchyProperties` op taking a dimension's default hierarchy
 /// properties from `}HierarchyProperties` (`hierarchy0`), when it changes
@@ -1183,7 +1186,7 @@ impl Database {
 
     /// Connects this database to the other nodes of its cluster.
     pub fn set_remote(&self, remote: Arc<dyn Remote>) {
-        *self.remote.write() = Some(remote);
+        *self.remote.write() = Some(Arc::new(remote_noted::Noted(remote)));
     }
 
     /// Reads cells of a cube, from another node when this node does not
@@ -1350,12 +1353,12 @@ impl Database {
         if self.shards.unfinished_of(shard).is_empty() {
             return Ok(());
         }
-        Err(Error::Cluster {
+        crate::unreached::noted(Err(Error::Cluster {
             sent: false,
             message: format!(
                 "a transaction this node committed is not yet finished on shard {shard} (its commit there got no answer); try again in a moment"
             ),
-        })
+        }))
     }
 
     /// Whether the reads of a cube are served here by the leader of its
@@ -2061,6 +2064,7 @@ impl Database {
             base_generation: base.generation,
             sandbox_writes,
             model: (*base).clone(),
+            reads_of: run_reads::ReadsOf::new(base.clone()),
             base,
             effects: Vec::new(),
             keep_effects: false,

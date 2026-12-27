@@ -31,6 +31,9 @@ pub struct Transaction<'a> {
     /// again from to learn which element each cell address meant, when the
     /// commit stages them on a model others have changed meanwhile.
     pub(super) base: Arc<Model>,
+    /// What the reads of its run go by (see `RunReads`), shared with the
+    /// transaction that goes on after it.
+    pub(super) reads_of: Arc<run_reads::ReadsOf>,
     /// What the staged operations do to the cells, once the transaction
     /// has staged something other than cell writes (`keep_effects`). A
     /// transaction of cell writes only keeps none: they are worked out
@@ -167,21 +170,14 @@ impl Transaction<'_> {
     /// committed, else from the leader of the cube's shard).
     pub fn read_cell(&self, cube: &Cube, coords: &[ElementId]) -> Result<CellValue> {
         let model = self.model();
+        if let Some(reads) = self.run_reads() {
+            return reads.of_run(&model, model.cube(cube.name())?, coords);
+        }
         // Staged model changes (elements, hierarchies) exist here only.
         if self.staged_model || crate::name::with_key(cube.name(), |k| self.private.contains_key(k)) {
             return model.read_cell(cube, coords);
         }
-        let cube = model.cube(cube.name())?;
-        // Read where it is when its cells are here (a process reading cell
-        // by cell comes through for every cell: no lists of one).
-        if self.db.serves_reads(cube) {
-            return model.read_cell(cube, coords);
-        }
-        Ok(self
-            .db
-            .read_cells(&model, cube, crate::places::Places::one(coords))?
-            .pop()
-            .unwrap_or(CellValue::Number(0.0)))
+        model.read_cell(model.cube(cube.name())?, coords)
     }
 
     /// Takes ownership of a cube before reading it for a later write (a
@@ -265,7 +261,14 @@ impl Transaction<'_> {
                 while self.db.shards.is_local(c.shard()) && self.db.visible_lsn(c.shard()) < lsn {
                     crate::cancel::check()?;
                     if std::time::Instant::now() >= deadline {
-                        return Err(Error::LockTimeout(c.name().to_string()));
+                        return crate::unreached::noted(Err(Error::Cluster {
+                            sent: false,
+                            message: format!(
+                                "this node's copy of shard {} (cube '{}') does not catch up with its leader",
+                                c.shard(),
+                                c.name()
+                            ),
+                        }));
                     }
                     std::thread::sleep(Duration::from_millis(1));
                 }
@@ -729,6 +732,8 @@ impl Transaction<'_> {
         let done = std::mem::replace(self, stand_in).commit();
         let mut next = self.db.begin();
         next.id = id;
+        self.reads_of.goes_on_from(next.base.clone());
+        next.reads_of = self.reads_of.clone();
         next.named = named;
         (next.refuse, next.refused) = (refuse, refused);
         // (A process without security access stays without it after a

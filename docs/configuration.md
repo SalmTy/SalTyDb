@@ -367,6 +367,10 @@ Behavior:
   retried transparently, so clients typically see one slow request. A group without a quorum
   rejects writes after 15 seconds. A shard that gets a new leader while fewer than a majority of
   the cluster's nodes are up takes no writes until a majority is.
+* A `503` whose text begins with `Not sent:` is of a request nothing was done of: it can be sent
+  again. Any other of a write says that a leader took the change and did not confirm it, so that it
+  may have been made. A process run that does not reach a node it needs ends there and is rolled back
+  whole ([processes.md](processes.md#execution-statuses-and-error-logs)).
 * A transaction writing cubes of several shards, or mixing model changes and cell writes
   (process runs, atomic batches), commits with two-phase commit
   ([storage-and-recovery.md](storage-and-recovery.md#two-phase-commit-clusters)).

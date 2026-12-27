@@ -57,7 +57,7 @@ impl<'db> Run<'db, '_> {
             return Err(no_security_access(spec));
         }
         match done {
-            Err(Signal::Minor(msg)) if functions::aborts(spec.op) => Err(Signal::Fatal(msg)),
+            Err(Signal::Minor(msg)) if functions::aborts(spec.op) => Err(Signal::Fatal(self.cut_off().unwrap_or(msg))),
             done => done,
         }
     }
@@ -337,6 +337,7 @@ impl<'db> Run<'db, '_> {
                         if total == 0.0 {
                             return minor("Proportional spread: the cell is empty");
                         }
+                        self.tx.cells_here(&cube).map_err(|e| Signal::Minor(e.to_string()))?;
                         let leaves = saltydb_core::spread::stored_leaves(&model, &cube, &coords)
                             .map_err(|e| Signal::Minor(e.to_string()))?;
                         let mut out = Vec::with_capacity(leaves.len());
@@ -1424,10 +1425,7 @@ impl<'db> Run<'db, '_> {
                 void
             }
             Builtin::ReturnSqlTableHandle => {
-                let model = self.data_model();
-                let (strict, database) = (self.strict_names(), self.tx.database().name());
-                let records = source::open(&model, f.process, &f.vars, &f.program, self.env, strict, database)
-                    .map_err(Signal::Minor)?;
+                let records = self.open_source(f).map_err(Signal::Minor)?;
                 let mut vars: Vec<&crate::process::Variable> = f.process.variables.iter().collect();
                 vars.sort_by_key(|v| v.position);
                 let columns: Vec<String> = vars.iter().map(|v| v.name.clone()).collect();

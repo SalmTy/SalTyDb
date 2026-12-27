@@ -363,6 +363,13 @@ impl Error {
         matches!(self, Error::RuleApplies | Error::StringCellUpdate)
     }
 
+    /// Whether the cluster is what failed: a node that was not reached or did
+    /// not answer, no leader or no majority, a node that is behind or stops.
+    /// (Nothing is wrong with what was asked: asked later, it may be done.)
+    pub fn of_the_cluster(&self) -> bool {
+        matches!(self, Error::Cluster { .. } | Error::Remote(_))
+    }
+
     pub fn not_found(kind: &'static str, name: impl Into<String>) -> Self {
         Error::NotFound { kind, name: name.into() }
     }

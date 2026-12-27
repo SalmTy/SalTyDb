@@ -121,7 +121,26 @@ pub(crate) fn kind(process: &Process, vars: &[Val], program: &Program) -> String
     }
 }
 
-type Records = Box<dyn Iterator<Item = Result<Record, String>>>;
+pub(crate) type Records = Box<dyn Iterator<Item = Result<Record, String>>>;
+
+/// The cube a view of which the data source is, where the view's cells are
+/// read from the cube's own store (a query's are asked for, wherever they
+/// are).
+pub(crate) fn view_cube<'m>(
+    model: &'m Model,
+    process: &Process,
+    vars: &[Val],
+    program: &Program,
+) -> Option<&'m Arc<Cube>> {
+    let kind = kind(process, vars, program).to_ascii_uppercase();
+    if !matches!(kind.as_str(), crate::compat::CUBE_VIEW_SOURCE | "VIEW") {
+        return None;
+    }
+    let cube = model.cube(&var_text(vars, program, "DatasourceNameForServer")).ok()?;
+    let view = model.view(cube, &var_text(vars, program, "DatasourceCubeview")).ok();
+    let asked = view.is_some_and(|v| matches!(v.kind, saltydb_core::view::ViewKind::Mdx { .. }));
+    (!asked).then_some(cube)
+}
 
 /// Opens the data source, using the data source variables as the Prolog
 /// left them.
@@ -133,6 +152,7 @@ pub(crate) fn open(
     env: &Env,
     strict: bool,
     database: &str,
+    reads: Option<&dyn saltydb_core::mdx::CellSource>,
 ) -> Result<Records, String> {
     let kind = kind(process, vars, program).to_ascii_uppercase();
     let name = var_text(vars, program, "DatasourceNameForServer");
@@ -230,7 +250,7 @@ pub(crate) fn open(
             let view = var_text(vars, program, "DatasourceCubeview");
             if let Ok(v) = model.view(&cube, &view) {
                 if let saltydb_core::view::ViewKind::Mdx { mdx, extract } = &v.kind {
-                    return Ok(Box::new(mdx_view_records(model, &cube, mdx, *extract, database)?.map(Ok)));
+                    return Ok(Box::new(mdx_view_records(model, &cube, mdx, *extract, database, reads)?.map(Ok)));
                 }
             }
             // (What it gives and leaves out is the view's own setting.)
@@ -642,9 +662,10 @@ fn mdx_view_records(
     mdx: &str,
     ex: ViewExtract,
     database: &str,
+    reads: Option<&dyn saltydb_core::mdx::CellSource>,
 ) -> Result<impl Iterator<Item = Record>, String> {
     // The query's axes, then the slicer axis when there is one.
-    let (axes, r) = run_view_mdx(model, cube, mdx, database)?;
+    let (axes, r) = run_view_mdx(model, cube, mdx, database, reads)?;
     let slicer: Vec<String> = r.axes[axes..]
         .iter()
         .filter_map(|a| a.tuples.first())
@@ -709,8 +730,9 @@ pub(crate) fn mdx_view_leaves(
     cube: &Cube,
     mdx: &str,
     database: &str,
+    reads: Option<&dyn saltydb_core::mdx::CellSource>,
 ) -> Result<Vec<(Vec<ElementId>, CellValue)>, String> {
-    let (axes, r) = run_view_mdx(model, cube, mdx, database)?;
+    let (axes, r) = run_view_mdx(model, cube, mdx, database, reads)?;
     let dims = model.cube_dims(cube).map_err(|e| e.to_string())?;
     let (query_axes, slicer) = r.axes.split_at(axes);
     let sizes: Vec<usize> = query_axes.iter().map(|a| a.tuples.len().max(1)).collect();
@@ -761,6 +783,7 @@ fn run_view_mdx(
     cube: &Cube,
     mdx: &str,
     database: &str,
+    reads: Option<&dyn saltydb_core::mdx::CellSource>,
 ) -> Result<(usize, saltydb_core::mdx::CellsetResult), String> {
     let q = saltydb_core::mdx::parse_query(mdx).map_err(|e| e.to_string())?;
     let elsewhere = q.cube.database.as_deref().filter(|d| !names_equal(d, database));
@@ -773,7 +796,8 @@ fn run_view_mdx(
         ));
     }
     let opts = saltydb_core::mdx::MdxOptions { strict_names: false, ..Default::default() };
-    let r = saltydb_core::mdx::execute(model, &q, opts, &saltydb_core::mdx::AllowAll).map_err(|e| e.to_string())?;
+    let every = saltydb_core::mdx::AllowAll;
+    let r = saltydb_core::mdx::execute_taken(model, &q, opts, &every, reads, None, None).map_err(|e| e.to_string())?;
     Ok((q.axes.len().min(r.axes.len()), r))
 }
 

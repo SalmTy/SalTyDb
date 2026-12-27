@@ -250,3 +250,36 @@ fn a_write_before_a_change_of_its_elements_ends_alike_in_every_order() {
     });
     assert!(last.contains("Sales on 0: [1, 0]=Number(1.0); Costs on 1: [1, 0]=Number(2.0)"), "{last}");
 }
+
+/// A run that writes a cube another writer deleted while it ran commits the
+/// rest of what it did as one: the cells of the other cubes are prepared at
+/// their shards before the catalog takes the change of the model, and go with
+/// it. (The catalog's part was committed first, by itself, and then the cells
+/// of each shard: where a shard was not reached after that, the run's elements
+/// were there without their cells.)
+#[test]
+fn a_run_beside_the_deletion_of_a_cube_it_wrote_is_committed_as_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, keeps) = leader(dir.path());
+    let mut run = db.begin();
+    run.execute(vec![cell(&db, "Sales", "North", 1.0)]).unwrap();
+    run.execute(vec![cell(&db, "Costs", "North", 2.0)]).unwrap();
+    run.execute(vec![add("Region", "West")]).unwrap();
+    // (By a writer that did not wait for the run, as its hold had lapsed.)
+    let before = keeps.entries().len();
+    db.execute(vec![Op::DeleteCube { name: "Costs".into() }]).unwrap();
+    run.commit().unwrap();
+    assert_eq!((units(&db, "North"), db.model().cube("Costs").is_ok()), (1.0, false));
+    let kinds: Vec<String> = keeps.entries()[before + 1..]
+        .iter()
+        .map(|e| format!("{:?} {}", e.shard, e.ops.iter().map(|o| format!("{o:?}")).collect::<String>()))
+        .collect();
+    assert!(
+        kinds.len() == 3
+            && kinds[0].starts_with("Some(0) PrepareTx")
+            && kinds[1].contains("West")
+            && kinds[1].contains("DecideTx")
+            && kinds[2].starts_with("Some(0) CommitTx"),
+        "{kinds:#?}"
+    );
+}

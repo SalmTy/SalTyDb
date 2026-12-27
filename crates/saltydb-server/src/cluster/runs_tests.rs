@@ -1,0 +1,323 @@
+//! Process runs beside cubes that other nodes hold: what a run reads of them,
+//! and that it ends, whole, where it cannot.
+
+use super::founding_tests::*;
+use super::number_tests::stopped;
+use super::*;
+use saltydb_core::view::{NativeView, SubsetRef, View, ViewAxis, ViewKind, ViewTitle};
+use saltydb_ti::{Chore, ChoreTask, Env, Outcome, Process, Status};
+
+type Node = Arc<Registry>;
+
+/// Three nodes with one copy of each shard: a holds the first, b and c the
+/// others, with cubes K0 to K2 of dimensions D (x, y, z) and M (x), 7 at
+/// each (x, x) and 3 at (y, x). Gives the nodes and the cubes a, b and c hold.
+fn three() -> (Nodes, Vec<Node>, [String; 3]) {
+    let nodes = Nodes::new(&["a", "b", "c"], 1);
+    let running: Vec<Node> = ["a", "b", "c"].iter().map(|me| nodes.start(me, &["a", "b", "c"])).collect();
+    wait_led(&running.iter().collect::<Vec<_>>());
+    model(&running[0], "P", 3);
+    let db = running[0].get("P").unwrap().clone();
+    for name in ["y", "z"] {
+        again(|| match db.execute(vec![element(name)]) {
+            Err(Error::AlreadyExists { .. }) => Ok(0),
+            done => done,
+        });
+    }
+    for k in ["K0", "K1", "K2"] {
+        again(|| db.write_cell(k, &["y".into(), "x".into()], 3.0));
+    }
+    let shards = cluster(&running[0]).membership().shards;
+    let held = |node: &Node| -> String {
+        let me = cluster(node).me();
+        let model = db.model();
+        let at = |k: &str| shards[model.cube(k).unwrap().shard() as usize] == [me];
+        ["K0", "K1", "K2"].into_iter().find(|k| at(k)).expect("a cube each").to_string()
+    };
+    let cubes = [held(&running[0]), held(&running[1]), held(&running[2])];
+    (nodes, running, cubes)
+}
+
+fn element(name: &str) -> Op {
+    Op::AddElement {
+        dimension: "D".into(),
+        hierarchy: String::new(),
+        name: name.into(),
+        element_type: saltydb_core::ElementType::Numeric,
+    }
+}
+
+fn run(node: &Node, process: &Process) -> Result<Outcome> {
+    let db = node.get("P").unwrap();
+    saltydb_ti::execute_definition(db, process, &[], &Env::new(std::env::temp_dir(), "ann"))
+}
+
+fn prolog(code: String) -> Process {
+    Process { prolog: code, ..Process::new("Run") }
+}
+
+/// The lines of a run's error log.
+fn lines(o: &Outcome) -> String {
+    o.log.iter().flat_map(|l| l.lines.clone()).collect::<Vec<_>>().join("\n")
+}
+
+fn cell(node: &Node, cube: &str, of: &str) -> f64 {
+    let db = node.get("P").unwrap();
+    let model = db.model();
+    let c = model.cube(cube).unwrap();
+    let at = model.resolve(c, &[of.into(), "x".into()]).unwrap();
+    let source: &dyn saltydb_core::mdx::CellSource = &**db;
+    again(|| source.read_cell(&model, c, &at)).as_number().unwrap()
+}
+
+/// A view of every element of a cube.
+fn whole_view(cube: &str) -> Op {
+    let title = |d: &str| ViewTitle {
+        axis: ViewAxis {
+            dimension: d.into(),
+            hierarchy: d.into(),
+            subset: SubsetRef::Expression(format!("{{[{d}].Members}}")),
+        },
+        selected: None,
+    };
+    let view = NativeView {
+        columns: Vec::new(),
+        rows: Vec::new(),
+        titles: vec![title("D"), title("M")],
+        suppress_empty_columns: false,
+        suppress_empty_rows: false,
+        format_string: String::new(),
+        extract: Default::default(),
+    };
+    Op::CreateView { cube: cube.into(), view: View { name: "Whole".into(), kind: ViewKind::Native(view) } }
+}
+
+/// A run that reads or writes a cube whose shard's leader is not reached
+/// ends there, aborted, with nothing of it committed and the reason in its
+/// log, whatever function met it: the cells it had written, the elements it
+/// had made. The settings that pass over minor errors do not pass over it.
+///
+/// (Each was a minor error, or none: the run went on without the cells, or
+/// with 0 for the ones it had read, and committed the rest. Seen in
+/// `every_node_killed_at_once_under_runs_that_change_the_model`: an element
+/// and its attributes on every node, its cells on none.)
+#[test]
+fn a_run_that_does_not_reach_a_cube_is_rolled_back_whole() {
+    let (nodes, mut running, [mine, lost, other]) = three();
+    let a = running[0].clone();
+    let db = a.get("P").unwrap().clone();
+    again(|| {
+        db.execute(vec![
+            whole_view(&lost),
+            Op::CreateView {
+                cube: lost.clone(),
+                view: View {
+                    name: "Asked".into(),
+                    kind: ViewKind::mdx(format!("SELECT {{[M].[x]}} ON 0, {{[D].Members}} ON 1 FROM [{lost}]")),
+                },
+            },
+            Op::SetProcess {
+                process: Process { prolog: format!("nN = CellGetN('{lost}', 'x', 'x');"), ..Process::new("Reads") },
+            },
+            Op::CreateCube { name: "Ruled".into(), dimensions: vec!["D".into(), "M".into()] },
+        ])
+    });
+    // (On a shard that stays: its rules read the lost cube.)
+    let onto = db.model().cube(&mine).unwrap().shard();
+    again(|| db.move_cube("Ruled", onto));
+    again(|| {
+        let text = format!("['D':'x'] = N: DB('{lost}', !D, !M);\n['y'] = N: IF(DB('{lost}', 'x', !M) > 0, 1, STET);");
+        db.execute(vec![Op::SetRules { cube: "Ruled".into(), rules: Some(text) }])
+    });
+    let ruled = prolog("IF(CellGetN('Ruled', 'x', 'x') <> 7); ProcessError; ENDIF;".into());
+    let o = run(&a, &ruled).unwrap();
+    assert_eq!(o.status, Status::CompletedSuccessfully, "{}", lines(&o));
+    let gone = running.remove(1);
+    stopped(gone);
+
+    let view = |name: &str| {
+        format!("DatasourceType = 'VIEW'; DatasourceNameForServer = '{lost}'; DatasourceCubeview = '{name}';")
+    };
+    let sourced = |name: &str| Process { data: "nN = 1;".into(), ..prolog(view(name)) };
+    let subset = "DatasourceType = 'SUBSET'; DatasourceNameForServer = 'D'; DatasourceDimensionSubset = 'All'; \
+                  MinorErrorLogMax = 0; OnMinorErrorDoItemSkip = 1;";
+    let cases: Vec<(&str, Process)> = vec![
+        ("CellPutN", prolog(format!("CellPutN(1, '{lost}', 'x', 'x');"))),
+        ("CellGetN", prolog(format!("nN = CellGetN('{lost}', 'x', 'x');"))),
+        ("a condition", prolog(format!("IF(CellGetN('{lost}', 'x', 'x') = 0); nN = 1; ELSE; nN = 2; ENDIF;"))),
+        ("a loop", prolog(format!("WHILE(CellGetN('{lost}', 'x', 'x') = 0); nN = 1; END;"))),
+        ("CellPutProportionalSpread", prolog(format!("CellPutProportionalSpread(5, '{lost}', 'x', 'x');"))),
+        ("CubeClearData", prolog(format!("CubeClearData('{lost}');"))),
+        ("ViewZeroOut", prolog(format!("ViewZeroOut('{lost}', 'Whole');"))),
+        ("ViewZeroOut of a query", prolog(format!("ViewZeroOut('{lost}', 'Asked');"))),
+        ("Synchronized", prolog(format!("Synchronized('{lost}');"))),
+        ("CubeSliceCopy", prolog(format!("nN = CubeSliceCopy('{lost}', '{mine}', '', 'D', 'x', 'z');"))),
+        ("a rule", prolog("nN = CellGetN('Ruled', 'x', 'x');".into())),
+        ("a rule's condition", prolog("CellPutN(4, 'Ruled', 'y', 'x');".into())),
+        ("a called process", prolog("nN = ExecuteProcess('Reads');".into())),
+        ("a view as the data source", sourced("Whole")),
+        ("a query as the data source", sourced("Asked")),
+        (
+            "the Data procedure",
+            Process { data: format!("CellPutN(1, '{lost}', 'x', 'x'); nN = 1;"), ..prolog(subset.into()) },
+        ),
+        (
+            "the Metadata procedure",
+            Process { metadata: format!("nN = CellGetN('{lost}', 'x', 'x'); ItemSkip;"), ..prolog(subset.into()) },
+        ),
+        (
+            "the Epilog",
+            Process { epilog: format!("CellPutN(1, '{lost}', 'x', 'x'); ProcessQuit;"), ..prolog("nN = 0;".into()) },
+        ),
+    ];
+    // (Side by side: each waits for the shard's leader as long as a request does.)
+    let wrong: Vec<String> = std::thread::scope(|s| {
+        let runs: Vec<_> = cases
+            .iter()
+            .enumerate()
+            .map(|(i, (what, p))| {
+                let (a, other) = (&a, &other);
+                s.spawn(move || {
+                    let mut p = p.clone();
+                    p.name = format!("Run{i}");
+                    // (Added to, which waits for nobody: the runs are side by side.)
+                    p.prolog = format!(
+                        "DimensionElementInsertDirect('D', '', 'New{i}', 'N'); CellIncrementN(1, '{other}', 'x', 'x'); nN = 0; {}",
+                        p.prolog
+                    );
+                    p.epilog = format!("{} CellIncrementN(1, '{other}', 'New{i}', 'x');", p.epilog);
+                    match run(a, &p) {
+                        Ok(o) if o.status == Status::Aborted && lines(&o).contains("The run ends here") => None,
+                        Ok(o) => Some(format!("{what}: {:?} {}", o.status, lines(&o))),
+                        Err(e) => Some(format!("{what}: {e}")),
+                    }
+                })
+            })
+            .collect();
+        runs.into_iter().filter_map(|r| r.join().unwrap()).collect()
+    });
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    // An increment waits for nobody and is sent as the run commits: refused
+    // there, it is the answer.
+    let e = run(
+        &a,
+        &prolog(format!("DimensionElementInsertDirect('D', '', 'New', 'N'); CellIncrementN(1, '{lost}', 'x', 'x');")),
+    )
+    .expect_err("not committed");
+    assert!(matches!(e, Error::Cluster { sent: false, .. }), "nothing of it was made: {e}");
+    // A chore's task keeps what it did before an abort of its own, not this one.
+    let chore = |code: String| {
+        again(|| db.execute(vec![Op::SetProcess { process: Process { name: "Task".into(), ..prolog(code.clone()) } }]));
+        let chore = Chore {
+            tasks: vec![ChoreTask { process: "Task".into(), parameters: Vec::new() }],
+            ..Chore::new("Nightly", 0)
+        };
+        let mut done = saltydb_ti::execute_chore(&db, &chore, &Env::new(std::env::temp_dir(), "ann")).unwrap();
+        done.pop().unwrap().outcome.unwrap().status
+    };
+    let made = |name: &str, then: String| format!("DimensionElementInsertDirect('D', '', '{name}', 'N'); {then}");
+    assert_eq!(chore(made("NewT", format!("nN = CellGetN('{lost}', 'x', 'x');"))), Status::Aborted);
+    let e = format!("CellIncrementN(1, '{lost}', 'x', 'x');");
+    assert_eq!(chore(made("NewU", e)), Status::Aborted, "a task whose commit fails is the task's failure");
+    assert_eq!(chore(made("Kept", "ProcessError;".into())), Status::Aborted);
+    // (CubeSliceCopy commits what the run did before it, as it says.)
+    let committed = cases.iter().position(|(what, _)| *what == "CubeSliceCopy").unwrap();
+    for (node, name) in running.iter().zip(["a", "c"]) {
+        let db = node.get("P").unwrap();
+        let there = |e: &str| db.model().dimension("D").unwrap().lookup("D", e).is_ok();
+        wait_long("the chore's element", || there("Kept"), || name.to_string());
+        let left: Vec<usize> = (0..cases.len()).filter(|i| there(&format!("New{i}"))).collect();
+        assert!(
+            left == [committed] && !there("New") && !there("NewT") && !there("NewU"),
+            "on {name}: elements of runs {left:?}"
+        );
+        assert_eq!(cell(node, &other, "x"), 8.0, "on {name}");
+    }
+    // With the node back, the same are done.
+    running.insert(1, nodes.start("b", &["a", "b", "c"]));
+    wait_led(&running.iter().collect::<Vec<_>>());
+    assert_eq!(cell(&a, &lost, "x"), 7.0);
+    let o = run(&a, &prolog(format!("CellPutN(CellGetN('{lost}', 'x', 'x') + 1, '{lost}', 'x', 'x');"))).unwrap();
+    assert_eq!((o.status, cell(&a, &lost, "x")), (Status::CompletedSuccessfully, 8.0), "{}", lines(&o));
+    // (An error of the process's own passes as before.)
+    let o =
+        run(&a, &prolog(format!("CellPutN(1, '{mine}', 'nobody', 'x'); CellPutN(9, '{mine}', 'x', 'x');"))).unwrap();
+    assert_eq!((o.status, cell(&a, &mine, "x")), (Status::HasMinorErrors, 9.0), "{}", lines(&o));
+    drop((a, db));
+    running.into_iter().for_each(stopped);
+}
+
+/// A run on a node that holds no copy of a cube reads the cube's cells with
+/// its own changes among them: cells it has not written of a cube it has,
+/// also once it has changed the model, and through rules that read the cube.
+/// What takes both together, or every cell of the cube, is refused and the
+/// run rolled back. (They were read from the copy that is not there: each was
+/// 0, and the run went on with it.)
+#[test]
+fn a_run_reads_a_cube_of_another_node_with_its_own_changes() {
+    let (_nodes, running, [mine, far, _]) = three();
+    let a = &running[0];
+    let db = a.get("P").unwrap().clone();
+    again(|| {
+        db.execute(vec![
+            whole_view(&far),
+            Op::SetRules { cube: mine.clone(), rules: Some(format!("['z'] = N: DB('{far}', 'x', !M) * 10;")) },
+            Op::CreateView {
+                cube: far.clone(),
+                view: View {
+                    name: "Asked".into(),
+                    kind: ViewKind::mdx(format!("SELECT {{[M].[x]}} ON 0, {{[D].Members}} ON 1 FROM [{far}]")),
+                },
+            },
+        ])
+    });
+    // What a run reads, written where the test sees it.
+    let reads = |before: &str, read: &str| -> std::result::Result<f64, String> {
+        let o = run(a, &prolog(format!("{before} nN = {read}; CellPutN(nN, '{mine}', 'y', 'x');")))
+            .map_err(|e| e.to_string())?;
+        match o.status {
+            Status::CompletedSuccessfully => Ok(cell(a, &mine, "y")),
+            _ => Err(lines(&o)),
+        }
+    };
+    let get = |cube: &str, of: &str| format!("CellGetN('{cube}', '{of}', 'x')");
+    let new = "DimensionElementInsertDirect('D', '', 'n', 'N');";
+    let put = format!("CellPutN(3, '{far}', 'y', 'x');");
+    for (before, read, want) in [
+        ("", get(&far, "x"), 7.0),
+        (&*put, get(&far, "x"), 7.0),
+        (&*format!("CellPutN(4, '{far}', 'y', 'x');"), get(&far, "y"), 4.0),
+        ("DimensionElementInsertDirect('D', '', 'n1', 'N');", get(&far, "x"), 7.0),
+        ("DimensionElementInsertDirect('D', '', 'n2', 'N');", get(&far, "n2"), 0.0),
+        (&*format!("CubeClearData('{far}'); CellPutN(7, '{far}', 'x', 'x');"), get(&far, "y"), 0.0),
+        ("", get(&mine, "z"), 70.0),
+        ("DimensionElementInsertDirect('D', '', 'n3', 'N');", get(&mine, "z"), 70.0),
+    ] {
+        assert_eq!(reads(before, &read), Ok(want), "{before} {read}");
+    }
+    // The records of a query over the cube, one for each element, and its
+    // cells emptied.
+    let (was, elements) = (cell(a, &mine, "x"), db.model().dimension("D").unwrap().default_hierarchy().unwrap().len());
+    let o = run(
+        a,
+        &Process {
+            data: format!("CellIncrementN(1, '{mine}', 'x', 'x');"),
+            ..prolog(format!(
+                "DatasourceType = 'VIEW'; DatasourceNameForServer = '{far}'; DatasourceCubeview = 'Asked';"
+            ))
+        },
+    );
+    assert_eq!((o.unwrap().status, cell(a, &mine, "x")), (Status::CompletedSuccessfully, was + elements as f64));
+    let o = run(a, &prolog(format!("ViewZeroOut('{far}', 'Asked');"))).unwrap();
+    assert_eq!((o.status, cell(a, &far, "x"), cell(a, &far, "y")), (Status::CompletedSuccessfully, 0.0, 0.0));
+    for code in [
+        format!("CellIncrementN(1, '{far}', 'x', 'x'); nN = {};", get(&far, "x")),
+        format!("{new} ViewZeroOut('{far}', 'Whole');"),
+    ] {
+        let o = run(a, &prolog(code)).unwrap();
+        assert!(o.status == Status::Aborted && lines(&o).contains("run it through a node that holds shard"), "{o:?}");
+    }
+    assert!(db.model().dimension("D").unwrap().lookup("D", "n").is_err());
+    drop(db);
+    running.into_iter().for_each(stopped);
+}

@@ -200,7 +200,8 @@ renumbered in the order given and PATCHed tasks are appended; a process used by 
 deleted (code 70).
 
 On a cluster (TM1 has no cluster mode), a run commits atomically across the consensus groups
-it touches, with two-phase commit.
+it touches, with two-phase commit. One that does not reach a node it needs is aborted and rolled
+back: that is no minor error, and a chore's task aborted so keeps nothing.
 
 **Threads and cancellation**: `Threads` lists running requests; `tm1.CancelOperation` makes the
 cancelled request fail with `500` code 174 and rolls a process run back, as in TM1.

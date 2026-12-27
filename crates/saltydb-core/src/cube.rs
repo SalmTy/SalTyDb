@@ -45,6 +45,11 @@ pub struct Cube {
     /// For a transaction's private cube: the cube its writes overlay (its
     /// own cells are only the overlay).
     base: Option<Arc<Cube>>,
+    /// For a private cube: its transaction cleared the cube (nothing of what
+    /// others wrote shows in it), and whether it has added to a cell (what
+    /// the overlay holds then counts what the base held).
+    cleared: bool,
+    adds: std::sync::atomic::AtomicBool,
     /// For a private cube: the end of the versions it has been given (see
     /// [`Cube::next_version`]).
     private_until: AtomicU64,
@@ -699,6 +704,8 @@ impl Cube {
             key: crate::name::NameKey::new(name),
             store: Arc::new(ReadMostly::new(Cells::empty(dimensions.len(), caps), striped)),
             base: None,
+            cleared: false,
+            adds: Default::default(),
             private_until: AtomicU64::new(0),
             dimensions,
             data_version: AtomicU64::new(0),
@@ -1259,6 +1266,9 @@ impl Cube {
     pub(crate) fn apply_private_number(&self, coords: &[ElementId], n: f64, add: bool, now_ms: u64) {
         debug_assert!(self.base.is_some(), "a transaction's copy");
         self.touch(now_ms);
+        if add {
+            self.adds.store(true, Ordering::Relaxed);
+        }
         // What the cell held is listed while totals are read between the
         // writes (they are brought up to date from it), and not looked up
         // otherwise.
@@ -1316,6 +1326,7 @@ impl Cube {
     ) {
         self.touch(now_ms);
         if add && self.base.is_some() {
+            self.adds.store(true, Ordering::Relaxed);
             // A private copy: the increments resolve against what this
             // transaction reads (only it writes the overlay).
             // (A cell incremented twice here takes both: the second is
@@ -2113,7 +2124,35 @@ impl Cube {
     /// transaction cleared it): an overlay over an empty cube, so nothing is
     /// held per cell cleared.
     pub(crate) fn private_cleared(original: &Arc<Cube>) -> Cube {
-        Cube::private_copy(&Arc::new(Cube::like(original, false)))
+        let mut c = Cube::private_copy(&Arc::new(Cube::like(original, false)));
+        c.cleared = true;
+        c
+    }
+
+    /// Whether this is a transaction's copy, which holds its writes over the
+    /// cube's cells.
+    pub(crate) fn is_private(&self) -> bool {
+        self.base.is_some()
+    }
+
+    /// Whether it is one whose transaction cleared the cube: all its cells
+    /// are the transaction's.
+    pub(crate) fn is_cleared(&self) -> bool {
+        self.cleared
+    }
+
+    /// Whether it is one whose transaction added to cells of the cube.
+    pub(crate) fn adds(&self) -> bool {
+        self.adds.load(Ordering::Relaxed)
+    }
+
+    /// What the transaction has written to a cell of its copy.
+    pub(crate) fn written(&self, coords: &[ElementId]) -> Option<CellValue> {
+        let cells = self.store.read();
+        match cells.overlay.number(coords) {
+            Some(n) => Some(CellValue::Number(n)),
+            None => cells.overlay.text(coords).map(|t| CellValue::String(t.to_string())),
+        }
     }
 
     /// A cube with no cells of `of`'s name, dimensions, attribute

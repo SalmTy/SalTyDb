@@ -1163,6 +1163,13 @@ impl<'db> Run<'db, '_> {
     /// the cube cleared at once, as `CubeClearData` does (logged as a cube
     /// clear: no cell of it shows in the transaction log).
     pub(super) fn zero_out(&mut self, cube: &Arc<Cube>, view: &str) -> Flow<()> {
+        // (What it empties is what this node's copy of the cube holds, but
+        // for a query's cells, which are asked for wherever they are.)
+        let asked =
+            self.model().view(cube, view).is_ok_and(|v| matches!(v.kind, saltydb_core::view::ViewKind::Mdx { .. }));
+        if !asked {
+            self.tx.cells_here(cube).map_err(|e| Signal::Minor(e.to_string()))?;
+        }
         let model = self.data_model();
         let cube = &model.cube(cube.name()).map_err(|e| Signal::Minor(e.to_string()))?.clone();
         let query = match model.view(cube, view).map(|v| v.kind.clone()) {
@@ -1191,7 +1198,10 @@ impl<'db> Run<'db, '_> {
         let cells: Box<dyn Iterator<Item = (Vec<ElementId>, CellValue)>> = match query {
             Some(mdx) => {
                 let database = self.tx.database().name();
-                Box::new(source::mdx_view_leaves(&model, cube, &mdx, database).map_err(Signal::Minor)?.into_iter())
+                let reads = self.tx.run_reads();
+                let reads = reads.as_ref().map(|r| r as &dyn saltydb_core::mdx::CellSource);
+                let leaves = source::mdx_view_leaves(&model, cube, &mdx, database, reads);
+                Box::new(leaves.map_err(Signal::Minor)?.into_iter())
             }
             None => Box::new(
                 source::view_cells(&model, cube, view, Some(extract), self.strict_names())
