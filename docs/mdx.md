@@ -418,8 +418,9 @@ sets the format of the cells it calculates.
   out over those. The conditions and orders that make an axis or a set of the query (`Filter`,
   `TopCount`, ...) take a hidden cell as empty. A formula that reads such a set of the query
   (`Count([Big])` over `WITH SET [Big] AS Filter(...)`) gives nothing where a hidden cell was met
-  in making it: it would count the user's own rows. A dynamic subset in a formula is made anew
-  there, as if its expression were written in it. `Count(<set>)` of a set that no
+  in making it: it would count the user's own rows. A dynamic subset is as such a set is: made
+  once for a query, of the cells of the query's cube, and nothing to a formula where a hidden cell
+  was met in making it. `Count(<set>)` of a set that no
   hidden cell made reads no cell and counts.
   A cube an expression names (`[cube].(tuple)`, `LookupCube`) is read with the same rights
   as the cube of a query: without `READ` on it the query fails (`400`, code 65,

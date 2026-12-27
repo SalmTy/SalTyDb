@@ -12,11 +12,18 @@ impl<'a> Evaluator<'a> {
     /// so is no formula's to read (see `met_set`).
     pub(super) fn hidden_cell(&mut self) -> Result<V> {
         if !self.in_formula {
-            self.taken_empty.set(true);
+            self.take_empty();
             return Ok(V::Empty);
         }
         self.hid = true;
         Err(err("a cell the formula reads is hidden from the user"))
+    }
+
+    /// Counts a hidden cell taken as an empty one, or a question about a
+    /// hidden member answered no: a set that is kept, or a figure over one,
+    /// is known by it to be the user's own (see `met_set`, `mark`).
+    pub(super) fn take_empty(&self) {
+        self.taken_empty.set(self.taken_empty.get() + 1);
     }
 
     /// `v`, worked out in a function over a set: where it is a hidden
@@ -31,8 +38,17 @@ impl<'a> Evaluator<'a> {
         v
     }
 
-    /// Ends the formula where a function over a set is known to read a
-    /// hidden cell at `key` (see `keep_hidden`).
+    /// Notes of a figure kept at `key` that hidden cells were taken as
+    /// empty in it, where more were than `before` it was worked out. An
+    /// axis has it so again; to a formula it is a hidden cell itself.
+    pub(super) fn mark(&mut self, key: &KeptKey, before: u64) {
+        if self.taken_empty.get() > before {
+            self.hidden_at.insert(key.clone());
+        }
+    }
+
+    /// Reads a hidden cell where a function over a set is known to read
+    /// one at `key` (see `keep_hidden`, `mark`).
     pub(super) fn known_hidden(&mut self, key: &KeptKey) -> Result<()> {
         if self.hidden_at.contains(key) {
             self.hidden_cell()?;

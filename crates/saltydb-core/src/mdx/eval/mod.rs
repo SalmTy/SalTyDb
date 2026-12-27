@@ -755,10 +755,18 @@ pub struct Evaluator<'a> {
     rules_kind: Option<(bool, bool)>,
     hiers: Vec<HInfo>,
     calcs: Vec<Calc>,
-    set_exprs: HashMap<NameKey, Expr>,
+    set_exprs: HashMap<NameKey, Arc<Expr>>,
     /// The query's sets (`WITH SET`) worked out so far: each once, as the
     /// user may see it, and shared by everything that refers to it.
     sets: HashMap<NameKey, Arc<Vec<Tuple>>>,
+    /// The dynamic subsets worked out so far, the same way, by their
+    /// expressions and whether unknown members were nothing in them (see
+    /// `dynamic_set`).
+    subset_sets: HashMap<(String, bool), Arc<Vec<Tuple>>>,
+    /// The expressions of texts that a `KeptKey` names (see `with_parsed`).
+    parsed: HashMap<String, Vec<Arc<Expr>>>,
+    /// How many `KeptKey`s were made.
+    keys_made: u64,
     /// Sets written out in the query that are the same wherever they are
     /// evaluated (see [`Self::inline_set`]), by what they are written as.
     inline_sets: HashMap<u64, Vec<(Expr, InlineSet)>>,
@@ -842,7 +850,8 @@ pub struct Evaluator<'a> {
     /// a kept one), and the rank tables of `Rank` over one, by the set,
     /// the value expression and the context the set's tuples do not replace
     /// (see `Evaluator::kept_key`); the set is held so that its address
-    /// is not used again. A share of the sum over 20 groups summed the 20
+    /// is not used again (the expression: see `with_parsed`). A share of
+    /// the sum over 20 groups summed the 20
     /// at each of 40,000 cells; a rank among 2,000 evaluated the 2,000
     /// values at each of 2,000 rows.
     kept_aggregates: HashMap<KeptKey, (Arc<Vec<Tuple>>, V)>,
@@ -881,9 +890,9 @@ pub struct Evaluator<'a> {
     met_hidden: std::cell::Cell<bool>,
     /// The kept sets, by their addresses, hidden elements were left out of.
     cut_sets: rustc_hash::FxHashSet<usize>,
-    /// Outside a formula a cell hidden from the user was taken as an empty
-    /// one, or a question about a hidden member answered no.
-    taken_empty: std::cell::Cell<bool>,
+    /// How often outside a formula a cell hidden from the user was taken as
+    /// an empty one, or a question about a hidden member answered no.
+    taken_empty: std::cell::Cell<u64>,
     /// The kept sets, by their addresses, that were made so (see `met_set`).
     guessed_sets: rustc_hash::FxHashSet<usize>,
     /// A value is being worked out, not the members of an axis or a set
@@ -895,14 +904,19 @@ pub struct Evaluator<'a> {
     /// Whether the error on its way is that one.
     hid: bool,
     /// Functions over a set that is the same everywhere which read a hidden
-    /// cell in a formula, by their keys (see `keep_hidden`).
+    /// cell, by their keys (see `keep_hidden`, `mark`).
     hidden_at: std::collections::HashSet<KeptKey>,
 }
 
 /// See `Evaluator::kept_aggregates`: the set's and the expression's
-/// addresses, the function, and the context with the set's hierarchies set
-/// to its first tuple.
-type KeptKey = (usize, usize, u8, Vec<Mem>);
+/// addresses, the function, the place it is worked out in, and the context
+/// with the set's hierarchies set to its first tuple.
+type KeptKey = (usize, usize, u8, Option<Place>, Vec<Mem>);
+
+/// What tells one `Elsewhere` from another: the cube, what is at its
+/// positions, and the members that meet there (held by the query, so by
+/// their addresses).
+type Place = (usize, Vec<std::result::Result<usize, ElementId>>, Vec<(usize, usize)>);
 
 /// Most cells of calculated members one query keeps; past it, the rest
 /// are worked out again where they are asked for again (memory audit 16).
@@ -973,6 +987,9 @@ impl<'a> Evaluator<'a> {
             calcs: Vec::new(),
             set_exprs: HashMap::default(),
             sets: HashMap::default(),
+            subset_sets: HashMap::default(),
+            parsed: HashMap::default(),
+            keys_made: 0,
             inline_sets: HashMap::default(),
             levels: Default::default(),
             occurrences: Default::default(),
@@ -1012,7 +1029,7 @@ impl<'a> Evaluator<'a> {
             missing_member: std::cell::Cell::new(false),
             met_hidden: std::cell::Cell::new(false),
             cut_sets: Default::default(),
-            taken_empty: std::cell::Cell::new(false),
+            taken_empty: std::cell::Cell::new(0),
             guessed_sets: Default::default(),
             in_value: false,
             in_formula: false,
@@ -1459,27 +1476,21 @@ impl<'a> Evaluator<'a> {
     fn cell(&mut self, coords: &[Mem]) -> Result<V> {
         let v = self.cell_unmasked(coords)?;
         // (A cell of another cube was asked about there: see `met_cell`.)
-        // (A formula, and a set of the query's one may read, is told of a
-        // hidden cell whatever it holds: that it went on over an empty one
-        // told the user which are.)
-        let told = self.in_formula || !self.making_sets.is_empty();
-        if self.masks && self.elsewhere.is_none() && (told || !matches!(v, V::Empty)) && self.cell_masked(coords) {
-            return self.hidden_cell();
-        }
-        // (Shown empty before, and kept so.)
-        if self.secured && told && matches!(v, V::Empty) && self.stands_at_hidden_leaf(coords) {
+        // (Whatever it holds: a formula that went on over an empty one, or
+        // read a figure or a set an axis had made of it, told the user
+        // which are. Only an axis's cells being noted need no asking.)
+        let noted = self.collecting.is_some() && !self.in_formula;
+        if self.masks && !noted && self.elsewhere.is_none() && self.cell_masked(coords) {
             return self.hidden_cell();
         }
         Ok(v)
     }
 
-    /// Whether members of a cell meet at an element hidden from the user.
-    fn stands_at_hidden_leaf(&self, coords: &[Mem]) -> bool {
-        let Some(cube) = self.cube.filter(|_| self.elsewhere.is_none()) else { return false };
-        coords.iter().take(self.dims.len()).any(|m| match m.id {
-            MId::Calc(c) => self.calcs[c as usize].meet.as_ref().is_some_and(|meet| self.at_hidden_leaf(cube, meet)),
-            MId::Element(_) => false,
-        })
+    /// Where a calculated member is worked out: `None` in the query's cube.
+    fn place(&self) -> Option<Place> {
+        let e = self.elsewhere.as_ref()?;
+        let met = e.met.iter().map(|(p, meet)| (*p, Arc::as_ptr(meet) as usize)).collect();
+        Some((Arc::as_ptr(&e.cube) as usize, e.at.clone(), met))
     }
 
     /// Of two calculated members a cell names (`a` of the earlier dimension
@@ -1538,6 +1549,7 @@ impl<'a> Evaluator<'a> {
                 _ => None,
             })
             .reduce(|a, b| self.outer_calc(a, b));
+        let before = self.taken_empty.get();
         let v = match calc {
             Some(c) => match self.calc_cell(c, coords)? {
                 Some(v) => v,
@@ -1562,7 +1574,8 @@ impl<'a> Evaluator<'a> {
                 V::from(self.read_raw(cube, &ids)?)
             }
         };
-        if self.collecting.is_none() && self.cache.len() < CELL_MEMO {
+        // (Not a hidden cell taken as empty, which each reading is told.)
+        if self.collecting.is_none() && self.taken_empty.get() == before && self.cache.len() < CELL_MEMO {
             self.cache.insert(coords.into(), v.clone());
         }
         Ok(v)

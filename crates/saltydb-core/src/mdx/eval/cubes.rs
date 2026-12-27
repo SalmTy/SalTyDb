@@ -460,16 +460,15 @@ impl<'a> Evaluator<'a> {
         if let Some(source) = &foreign.source {
             there = there.with_source(&**source);
         }
-        // (What is hidden there ends the formula here, and is told to a set
-        // being made here: see `cell`.)
+        // (What is hidden there ends the formula here, or is taken as empty
+        // here.)
         there.in_formula = self.in_formula;
-        there.making_sets.clone_from(&self.making_sets);
         let v = self.foreign_cell(database, cube, &target, &mut there, items, ctx);
         if there.hid {
             return self.hidden_cell();
         }
-        if there.taken_empty.get() {
-            self.taken_empty.set(true);
+        if there.taken_empty.get() > 0 {
+            self.take_empty();
         }
         v
     }

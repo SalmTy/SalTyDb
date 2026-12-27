@@ -511,7 +511,8 @@ An axis goes on where a formula ends. The conditions and orders that make it, or
 query (`WITH SET`), take a hidden cell as empty (`Filter`, `Order`, `TopCount`, `TopSum`), so that
 the rows are the user's own; `NonEmpty` keeps a hidden cell that holds a value, as `NON EMPTY`
 does, in a formula too. Such a set of the query is the user's own as well, so a formula that reads it
-(`Count([Big])`) gives nothing where a hidden cell was met in making it.
+(`Count([Big])`) gives nothing where a hidden cell was met in making it; so does one that reads a
+dynamic subset made by such a cell.
 
 A figure that must be the same for everybody belongs in the cube, as a consolidation of the
 dimension or a rule: it is then a cell, which the user is shown as everybody is, or not at all.

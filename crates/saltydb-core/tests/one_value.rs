@@ -3,6 +3,7 @@
 //! worked out for that user alone. Asked of every form a cell is read in,
 //! over every element and every cell of a small model hidden in turn.
 
+use saltydb_core::compat::NAME_PREFIX;
 use saltydb_core::config::SyncMode;
 use saltydb_core::dimension::AttributeKind;
 use saltydb_core::mdx::{AllowAll, MdxOptions, MemberFilter};
@@ -815,7 +816,18 @@ fn a_hidden_cell_of_a_set_is_come_to_once() {
         }
     }
     let db = build();
+    let few = "{[P].[P].[a],[P].[P].[c],[P].[P].[d],[P].[P].[b]}";
+    db.db
+        .execute(vec![Op::CreateSubset {
+            dimension: "P".into(),
+            hierarchy: "P".into(),
+            name: "Over".into(),
+            expression: Some(format!("Filter({few}, [M].[M].[v] > 1)")),
+            elements: vec![],
+        }])
+        .unwrap();
     for x in [
+        "Count([P].[P].[Over])",
         "Sum([Few], [M].[M].[v])",
         "Median([Few], [M].[M].[v])",
         "Rank([P].[P].[a], [Few], [M].[M].[v])",
@@ -827,7 +839,7 @@ fn a_hidden_cell_of_a_set_is_come_to_once() {
             let user = User { db: &db, elements: vec![], cells: vec![("C", ["b", "v"])] };
             let user = Counted(user, Default::default());
             let q = format!(
-                "WITH SET [Few] AS {{[P].[P].[a],[P].[P].[c],[P].[P].[d],[P].[P].[b]}} MEMBER [M].[M].[x] AS {x} \
+                "WITH SET [Few] AS {few} MEMBER [M].[M].[x] AS {x} \
                  SELECT {{[M].[M].[x]}} ON 0, {rows} ON 1 FROM [C]"
             );
             assert!(shown(&db, &q, false, &user).values().all(Option::is_none), "{x}");
@@ -1422,4 +1434,234 @@ fn a_count_read_from_a_cell_is_each_rows_own() {
             assert_eq!(LEAVES.map(row), want, "{x} (cell by cell: {cell_by_cell})");
         }
     }
+}
+
+/// The cell of a query at `row` and each of `columns`, by both paths.
+fn at(db: &Db, q: &str, row: &str, columns: &[&str], filter: &dyn MemberFilter) -> Vec<Option<String>> {
+    let of = |cell_by_cell| {
+        let got = shown(db, q, cell_by_cell, filter);
+        columns.iter().map(|c| got[&(row.to_string(), c.to_string())].clone()).collect::<Vec<_>>()
+    };
+    let (kept, anew) = (of(false), of(true));
+    assert_eq!(kept, anew, "{q}: kept, and cell by cell");
+    kept
+}
+
+fn texts(of: &[&str]) -> Vec<Option<String>> {
+    of.iter().map(|v| Some(v.to_string()).filter(|v| !v.is_empty())).collect()
+}
+
+/// What a function over a set came to on an axis, a hidden cell taken as
+/// empty, is kept for the axis and no formula's to show, nor is a set made
+/// by it, whichever of the query's sets came to it first.
+#[test]
+fn a_figure_kept_for_an_axis_is_no_formulas() {
+    let db = build();
+    let user = User { db: &db, elements: vec![], cells: vec![("C", ["b", "v"])] };
+    for held in [2.0, 0.0] {
+        write(&db.db, "C", ["b", "v"], held);
+        for x in [
+            "Sum([S])",
+            "Avg([S])",
+            "Min([S])",
+            "Max([S])",
+            "Median([S])",
+            "Stdev([S])",
+            "Var([S])",
+            "Count([S], EXCLUDEEMPTY)",
+            "Rank(([P].[P].[d],[M].[M].[v]), StrToSet(\"[S]\"), 0 + StrToValue(\"[M].[M].[v]\"))",
+            "StrToValue(\"Sum([Few], [M].[M].[v])\")",
+            "StrToValue(\"Rank([P].[P].[d], [Few], [M].[M].[v])\")",
+            "StrToValue(\"Count(Filter([Few], [M].[M].[v] > 1))\")",
+            "StrToValue(\"Len(Filter([Few], [M].[M].[v] > 1).Item(0).Item(0).Name)\")",
+            "StrToValue(\"Len(TopCount([Few], 2, [M].[M].[v]).Item(1).Item(0).Name)\")",
+            "StrToValue(\"Len(Order([Few], [M].[M].[v], BDESC).Item(1).Item(0).Name)\")",
+        ] {
+            let q = format!(
+                "WITH SET [S] AS {{([P].[P].[a],[M].[M].[v]),([P].[P].[b],[M].[M].[v]),([P].[P].[d],[M].[M].[v])}} \
+                 SET [Few] AS {{[P].[P].[a],[P].[P].[b],[P].[P].[d]}} \
+                 SET [A] AS Filter({{[P].[P].[T],[P].[P].[X]}}, {x} > 0) SET [B] AS Filter({{[P].[P].[T],[P].[P].[X]}}, {x} > 0) \
+                 MEMBER [M].[M].[x] AS {x} MEMBER [M].[M].[1] AS Count([A]) MEMBER [M].[M].[2] AS Count([B]) \
+                 SELECT {{[M].[M].[x],[M].[M].[1],[M].[M].[2]}} ON 0, \
+                 Filter({{[P].[P].[T]}}, {x} > 0 OR 1 = 1) ON 1 FROM [C]"
+            );
+            let columns = ["x", "1", "2"];
+            let all = at(&db, &q, "T", &columns, &AllowAll);
+            assert!(all.iter().all(Option::is_some), "{x}: {all:?}");
+            assert_eq!(at(&db, &q, "T", &columns, &user), [None, None, None], "{x} over {held}");
+        }
+    }
+    // (A place by value of what is not in the set is 0, whatever is hidden.)
+    let q = "WITH SET [Few] AS {[P].[P].[a],[P].[P].[b],[P].[P].[d]} \
+             SET [A] AS Filter({[P].[P].[T]}, Rank([P].[P].[c], [Few], [M].[M].[v]) = 0) \
+             MEMBER [M].[M].[x] AS Count([A]) SELECT {[M].[M].[x]} ON 0, {[P].[P].[T]} ON 1 FROM [C]";
+    assert_eq!(at(&db, q, "T", &["x"], &user), texts(&["1"]));
+    // (Nor is the first that passes of a set which has the hidden one after it.)
+    let first = "StrToSet(\"Filter([Few], [M].[M].[v] > 1)\")";
+    let q = format!(
+        "WITH SET [Few] AS {{([P].[P].[d],[M].[M].[v]),([P].[P].[b],[M].[M].[v])}} SET [A] AS Filter({{[P].[P].[T]}}, Count({first}) + 0 > 0) \
+         MEMBER [M].[M].[x] AS {first}.Item(0).Item(0).Name MEMBER [M].[M].[y] AS Count({first}) \
+         SELECT {{[M].[M].[x],[M].[M].[y]}} ON 0, [A] ON 1 FROM [C]"
+    );
+    assert_eq!(at(&db, &q, "T", &["x", "y"], &user), texts(&["d", ""]));
+}
+
+/// A calculated member worked out in two cubes, or in two places of one,
+/// has a figure in each: what is kept for one is not taken for the other,
+/// nor that a hidden cell was read there.
+#[test]
+fn a_figure_kept_for_a_cube_is_that_cubes() {
+    let db = build();
+    db.db
+        .execute(vec![
+            Op::AddElement {
+                dimension: "L".into(),
+                hierarchy: "".into(),
+                name: "k".into(),
+                element_type: ElementType::Numeric,
+            },
+            Op::CreateCube { name: "E".into(), dimensions: ["P", "M", "L"].map(Into::into).into() },
+        ])
+        .unwrap();
+    for (l, by) in [("l", 100.0), ("k", 1000.0)] {
+        for (e, n) in [("a", 1.0), ("b", 2.0), ("d", 8.0)] {
+            let model = db.db.model();
+            let coords = model.resolve(model.cube("E").unwrap(), &[e, "v", l].map(Into::into)).unwrap();
+            let cells = vec![CellWrite { coords, value: (n * by).into() }];
+            db.db.execute(vec![Op::WriteCells { cube: "E".into(), cells }]).unwrap();
+        }
+    }
+    for (x, here, there, l, k) in [
+        ("Sum([Few], [M].[M].[v])", "11", "110", "1100", "11000"),
+        ("Max([Few], [M].[M].[v])", "8", "80", "800", "8000"),
+        ("Median([Few], [M].[M].[v])", "2", "20", "200", "2000"),
+        ("Rank([P].[P].[b], [Few], IIF([M].[M].[v] = 20, 100, [M].[M].[v]))", "2", "1", "2", "2"),
+        ("Count(Filter([Few], [M].[M].[v] > 10))", "", "2", "3", "3"),
+        ("Order([Few], IIF([M].[M].[v] = 20, 100, [M].[M].[v]), BDESC).Item(0).Item(0).Name", "d", "b", "d", "d"),
+        ("TopCount([Few], 1, IIF([M].[M].[v] = 20, 100, [M].[M].[v])).Item(0).Item(0).Name", "d", "b", "d", "d"),
+    ] {
+        let q = |columns: &[&str]| {
+            let columns: Vec<String> = columns.iter().map(|c| format!("[M].[M].[{c}]")).collect();
+            format!(
+                "WITH SET [Few] AS {{[P].[P].[a],[P].[P].[b],[P].[P].[d]}} MEMBER [M].[M].[x] AS {x} \
+                 MEMBER [M].[M].[D] AS [D].([M].[M].[x]) MEMBER [M].[M].[El] AS [E].([M].[M].[x],[L].[L].[l]) \
+                 MEMBER [M].[M].[Ek] AS [E].([M].[M].[x],[L].[L].[k]) \
+                 SELECT {{{}}} ON 0, {{[P].[P].[T]}} ON 1 FROM [C]",
+                columns.join(",")
+            )
+        };
+        let user = |cube| User { db: &db, elements: vec![], cells: vec![(cube, ["b", "v"])] };
+        for columns in [["x", "D", "El", "Ek"], ["Ek", "El", "D", "x"]] {
+            let of = |hidden: &str| {
+                let value = |c: &&str| match *c {
+                    c if c == hidden => "",
+                    "x" => here,
+                    "D" => there,
+                    "El" => l,
+                    _ => k,
+                };
+                texts(&columns.iter().map(value).collect::<Vec<_>>())
+            };
+            assert_eq!(at(&db, &q(&columns), "T", &columns, &AllowAll), of(""), "{x}");
+            assert_eq!(at(&db, &q(&columns), "T", &columns, &user("C")), of("x"), "{x}");
+            assert_eq!(at(&db, &q(&columns), "T", &columns, &user("D")), of("D"), "{x}");
+        }
+    }
+    // Nor is a member that asks for itself at the other place led back to its own cell.
+    let q = "WITH MEMBER [M].[M].[x] AS IIF([M].[M].[v] > 5000, [M].[M].[v], [E].([M].[M].[x],[L].[L].[k])) \
+             MEMBER [M].[M].[El] AS [E].([M].[M].[x],[L].[L].[l]) \
+             SELECT {[M].[M].[El],[M].[M].[x]} ON 0, {[P].[P].[d]} ON 1 FROM [C]";
+    assert_eq!(at(&db, q, "d", &["El", "x"], &AllowAll), texts(&["8000"; 2]));
+}
+
+/// A dynamic subset is as a set of the query is: made once, of the cells of
+/// the query's cube; to a formula it is nothing where a hidden cell was met
+/// in making it, whatever that cell holds and wherever it was read first.
+#[test]
+fn a_dynamic_subset_made_by_a_hidden_cell_is_nothing_to_a_formula() {
+    let db = build();
+    let subset = |name: &str, expression: &str| Op::CreateSubset {
+        dimension: "P".into(),
+        hierarchy: "P".into(),
+        name: name.into(),
+        expression: Some(expression.into()),
+        elements: vec![],
+    };
+    let few = "{[P].[P].[a],[P].[P].[b],[P].[P].[d]}";
+    db.db
+        .execute(vec![
+            subset("Over", &format!("Filter({few}, [M].[M].[v] > 1)")),
+            subset("Named", &format!("Filter({few}, [C].([M].[M].[v]) > 1)")),
+            subset("Top", &format!("TopCount({few}, 2, [M].[M].[v])")),
+        ])
+        .unwrap();
+    let user = User { db: &db, elements: vec![], cells: vec![("C", ["b", "v"])] };
+    for held in [2.0, 0.0] {
+        write(&db.db, "C", ["b", "v"], held);
+        for name in ["Over", "Named", "Top"] {
+            for set in [format!("[P].[P].[{name}]"), format!("{NAME_PREFIX}SubsetToSet([P].[P],\"{name}\")")] {
+                let over = if name != "Top" && held == 0.0 { "1" } else { "2" };
+                for on in [
+                    "{[P].[P].[T]}".to_string(),
+                    format!("{{[P].[P].[T],{set},{set}}}"),
+                    format!("Filter({{[P].[P].[T],[P].[P].[X],[P].[P].[Y]}}, Count({set}) > 0)"),
+                    // (Enough of them to be read ahead.)
+                    format!("{{{}}}", ["[P].[P].[T]"; 40].join(",")),
+                ] {
+                    let q = format!(
+                        "WITH MEMBER [M].[M].[x] AS Count({set}) MEMBER [M].[M].[y] AS Count({set}) + 0 \
+                         MEMBER [M].[M].[D] AS [D].([M].[M].[x]) \
+                         SELECT {{[M].[M].[D],[M].[M].[x],[M].[M].[y]}} ON 0, {on} ON 1 FROM [C]"
+                    );
+                    let columns = ["D", "x", "y"];
+                    assert_eq!(at(&db, &q, "T", &columns, &AllowAll), texts(&[over; 3]), "{set} {on} {held}");
+                    assert_eq!(at(&db, &q, "T", &columns, &user), [None, None, None], "{set} {on} {held}");
+                }
+            }
+        }
+    }
+}
+
+/// An expression a text gives is worked out as that text says at every row:
+/// what is kept for one text is not taken for another.
+#[test]
+fn a_figure_kept_for_a_text_is_that_texts() {
+    let db = build();
+    // (In columns enough for the places of texts gone to be used again.)
+    let measure =
+        |first: &str, second: &str| format!("IIF([P].[P].CurrentMember.Name < \"c\", \"{first}\", \"{second}\")");
+    let (vw, vt) = (measure("v", "w"), measure("v", "t"));
+    for x in [
+        format!("StrToValue(\"Sum([Few], [M].[M].[\" + {vw} + \"])\")"),
+        format!("Sum(StrToSet(\"Filter([Few], [M].[M].[\" + {vw} + \"] > 2)\"), 1)"),
+        format!("Len(LookupCube(\"C\", \"[P].[P].[a],[M].[M].[\" + {vt} + \"]\"))"),
+    ] {
+        let members: Vec<String> = (0..40).map(|n| format!("MEMBER [M].[M].[x{n}] AS {x} + 0")).collect();
+        let columns: Vec<String> = (0..40).map(|n| format!("[M].[M].[x{n}]")).collect();
+        let q = format!(
+            "WITH SET [Few] AS {{[P].[P].[a],[P].[P].[b],[P].[P].[d]}} {} \
+             SELECT {{{}}} ON 0, [P].[P].Members ON 1 FROM [C]",
+            members.join(" "),
+            columns.join(",")
+        );
+        assert_eq!(shown(&db, &q, false, &AllowAll), shown(&db, &q, true, &AllowAll), "{x}");
+    }
+}
+
+/// Members that meet at a hidden leaf are met at every reading: a set made
+/// by such a cell is nothing to a formula, whichever set was made first.
+#[test]
+fn every_set_made_by_members_that_meet_at_a_hidden_leaf_is_no_formulas() {
+    let db = build();
+    // (X and R meet at b.)
+    let set = "NonEmpty({([P].[P].[X],[P].[Alt].[R])}, {[M].[M].[v]})";
+    let q = format!(
+        "WITH SET [A] AS {set} SET [B] AS {set} MEMBER [M].[M].[1] AS Count([A]) + 1 MEMBER [M].[M].[2] AS Count([B]) + 1 \
+         MEMBER [M].[M].[3] AS Count({set}) + 1 MEMBER [M].[M].[4] AS Count(Filter([A], [M].[M].[v] > 0)) + 1 \
+         SELECT {{[M].[M].[1],[M].[M].[2],[M].[M].[3],[M].[M].[4]}} ON 0, {{[P].[P].[T]}} ON 1 FROM [C]"
+    );
+    let columns = ["1", "2", "3", "4"];
+    assert_eq!(at(&db, &q, "T", &columns, &AllowAll), texts(&["2"; 4]));
+    let user = User { db: &db, elements: vec!["b"], cells: vec![] };
+    assert_eq!(at(&db, &q, "T", &columns, &user), [None, None, None, None]);
 }

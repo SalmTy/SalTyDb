@@ -202,17 +202,16 @@ impl<'a> Evaluator<'a> {
     /// A set made to be kept: whether hidden elements were left out of it,
     /// or hidden cells taken as empty, is remembered with it (see `met_set`).
     pub(super) fn set_kept(&mut self, make: impl FnOnce(&mut Self) -> Result<Vec<Tuple>>) -> Result<Arc<Vec<Tuple>>> {
-        let before = (self.met_hidden.replace(false), self.taken_empty.replace(false));
+        let (met, before) = (self.met_hidden.replace(false), self.taken_empty.get());
         let set = make(self);
-        let (hidden, guessed) = (self.met_hidden.replace(before.0), self.taken_empty.replace(before.1));
+        let hidden = self.met_hidden.replace(met);
         let set = Arc::new(set?);
         if hidden {
             self.cut_sets.insert(Arc::as_ptr(&set) as usize);
             self.met_hidden.set(true);
         }
-        if guessed {
+        if self.taken_empty.get() > before {
             self.guessed_sets.insert(Arc::as_ptr(&set) as usize);
-            self.taken_empty.set(true);
         }
         Ok(set)
     }

@@ -181,30 +181,79 @@ impl<'a> Evaluator<'a> {
         subset: &crate::dimension::Subset,
         limit: Option<usize>,
     ) -> Result<Vec<Tuple>> {
-        let s: Vec<Tuple> = match &subset.expression {
-            Some(src) => {
-                // (A subset whose expression leads back to itself is told,
-                // as a query's set is: see `making_sets`.)
-                let making = (h, NameKey::new(&subset.name));
-                if self.making_subsets.contains(&making) {
-                    return Err(err(format!("subset '{}' is recursive", subset.name)));
-                }
-                self.making_subsets.push(making);
-                let e = crate::mdx::parser::parse_expression(src);
-                // (A set of its own, not what a value makes of it: see
-                // `default_named`.)
-                let in_value = std::mem::replace(&mut self.in_value, false);
-                let r = e.and_then(|e| {
-                    let base = self.default_context()?;
-                    self.eval_set(&e, &base, None)
-                });
-                self.in_value = in_value;
-                self.making_subsets.pop();
-                r?
-            }
-            None => subset.elements.iter().filter_map(|e| self.find_member(h, e)).map(|m| vec![m]).collect(),
-        };
+        if let Some(src) = &subset.expression {
+            let set = self.dynamic_set(h, &subset.name, src)?;
+            return Ok(set[..limit.map_or(set.len(), |l| l.min(set.len()))].to_vec());
+        }
+        let s = subset.elements.iter().filter_map(|e| self.find_member(h, e)).map(|m| vec![m]).collect();
         Ok(self.secure(s, limit))
+    }
+
+    /// The set of a dynamic subset, worked out the first time the query
+    /// asks for it, as a set of the query's own is (see `query_set`): it is
+    /// the same wherever it is read. (By its expression: a private and a
+    /// public subset may have one name.)
+    fn dynamic_set(&mut self, h: u16, name: &str, src: &str) -> Result<Arc<Vec<Tuple>>> {
+        let key = (src.to_string(), self.lenient_members);
+        if let Some(set) = self.subset_sets.get(&key).cloned() {
+            self.met_set(&set)?;
+            return Ok(set);
+        }
+        // (A subset whose expression leads back to itself is told, as a
+        // query's set is: see `making_sets`.)
+        let making = (h, NameKey::new(name));
+        if self.making_subsets.contains(&making) {
+            return Err(err(format!("subset '{name}' is recursive")));
+        }
+        self.making_subsets.push(making);
+        let made = self.for_the_query(|me| {
+            me.with_parsed(src, |me, e| {
+                let base = me.default_context()?;
+                me.eval_set(e, &base, None)
+            })?
+        });
+        self.making_subsets.pop();
+        let set = made?;
+        // (An axis it leaves empty for want of a member asks why: see
+        // `eval_axes`.)
+        if !(set.is_empty() && self.missing_member.get()) {
+            self.subset_sets.insert(key, set.clone());
+        }
+        self.met_set(&set)?;
+        Ok(set)
+    }
+
+    /// Makes a set that is kept for the whole query, whatever asks for it
+    /// first: of the cells as they are where a formula is only looked
+    /// through for the cells it reads, and of the query's cube where the
+    /// formula is worked out in another; a set, not what a value or a
+    /// formula makes of it (see `default_named`, `met_set`).
+    fn for_the_query(&mut self, make: impl FnOnce(&mut Self) -> Result<Vec<Tuple>>) -> Result<Arc<Vec<Tuple>>> {
+        let in_value = std::mem::replace(&mut self.in_value, false);
+        let in_formula = std::mem::replace(&mut self.in_formula, false);
+        let (collecting, noted) = (self.collecting.take(), std::mem::take(&mut self.noted));
+        let elsewhere = self.elsewhere.take();
+        let made = self.set_kept(make);
+        (self.collecting, self.noted, self.elsewhere) = (collecting, noted, elsewhere);
+        (self.in_value, self.in_formula) = (in_value, in_formula);
+        made
+    }
+
+    /// Works `f` out of the expression a text gives (an error: of the text).
+    /// The expression is held where figures over sets were kept by it: they
+    /// are known by its address, which another text's would have next.
+    pub(super) fn with_parsed<R>(&mut self, text: &str, f: impl FnOnce(&mut Self, &Expr) -> R) -> Result<R> {
+        if let Some(e) = self.parsed.get(text).and_then(|of| of.first()).cloned() {
+            return Ok(f(self, &e));
+        }
+        let e = Arc::new(crate::mdx::parser::parse_expression(text)?);
+        let before = self.keys_made;
+        let r = f(self, &e);
+        if self.keys_made != before {
+            // (Worked out within itself, a text has more than one.)
+            self.parsed.entry(text.to_string()).or_default().push(e);
+        }
+        Ok(r)
     }
 
     /// Whether a name that is no element of a hierarchy is answered as a
@@ -352,17 +401,7 @@ impl<'a> Evaluator<'a> {
             None => self.default_context()?,
         };
         self.making_sets.push(key.clone());
-        let in_value = std::mem::replace(&mut self.in_value, false);
-        let in_formula = std::mem::replace(&mut self.in_formula, false);
-        // (It is made here for the whole query: of the cells as they are
-        // where the formula that asks for it first is only looked through
-        // for the cells it reads, and in the query's cube where that is
-        // worked out in another.)
-        let (collecting, noted) = (self.collecting.take(), std::mem::take(&mut self.noted));
-        let elsewhere = self.elsewhere.take();
-        let made = crate::with_stack(|| self.set_kept(|me| me.eval_set(&expr, &ctx, None)));
-        (self.collecting, self.noted, self.elsewhere) = (collecting, noted, elsewhere);
-        (self.in_value, self.in_formula) = (in_value, in_formula);
+        let made = crate::with_stack(|| self.for_the_query(|me| me.eval_set(&expr, &ctx, None)));
         self.making_sets.pop();
         let set = made?;
         NAMED_SETS_MADE.with(|n| n.set(n.get() + 1));

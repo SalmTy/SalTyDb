@@ -8,7 +8,7 @@ impl<'a> Evaluator<'a> {
         for item in with {
             match item {
                 WithItem::Set { name, expr } => {
-                    self.set_exprs.insert(NameKey::new(name), expr.clone());
+                    self.set_exprs.insert(NameKey::new(name), Arc::new(expr.clone()));
                 }
                 WithItem::Member { path, expr, solve_order, format_string } => {
                     let (h, used) = self
@@ -1178,8 +1178,9 @@ impl<'a> Evaluator<'a> {
     }
 
     /// The key a value over `set` (the same everywhere) is kept under at
-    /// `ctx`: the set, the expression, the function, and the context with
-    /// the set's hierarchies replaced as its tuples replace them. `None`
+    /// `ctx`: the set, the expression, the function, the place it is worked
+    /// out in, and the context with the set's hierarchies replaced as its
+    /// tuples replace them. `None`
     /// when the set is empty or its tuples are not of the same hierarchies.
     pub(super) fn kept_key(
         &mut self,
@@ -1205,7 +1206,9 @@ impl<'a> Evaluator<'a> {
             return None;
         }
         let at = self.apply_tuple(ctx, first);
-        Some((Arc::as_ptr(set) as usize, expr.map_or(0, |e| std::ptr::from_ref(e) as usize), tag, at))
+        self.keys_made += 1;
+        let expr = expr.map_or(0, |e| std::ptr::from_ref(e) as usize);
+        Some((Arc::as_ptr(set) as usize, expr, tag, self.place(), at))
     }
 
     /// A set function's result over a set that is the same everywhere (see
@@ -1225,10 +1228,12 @@ impl<'a> Evaluator<'a> {
         let Some(key) = self.kept_key(&shared, expr, tag, ctx) else {
             return Ok(Kept::Compute(None, shared));
         };
-        // (A filter asked for its first alone may not come to the cell.)
-        if limit.is_none() || tag != FILTER {
-            self.known_hidden(&key)?;
+        // (A filter asked for its first alone may not come to the cell: it
+        // is worked out as far as it has to be.)
+        if limit.is_some() && tag == FILTER && self.hidden_at.contains(&key) {
+            return Ok(Kept::Compute(None, shared));
         }
+        self.known_hidden(&key)?;
         if self.collecting.is_some() {
             if !self.noted.insert(key) {
                 return Ok(Kept::Done(Vec::new()));
@@ -1264,9 +1269,10 @@ impl<'a> Evaluator<'a> {
     }
 
     /// Keeps a result `kept_set` asked for: the places in the set of the
-    /// result's tuples, in their order.
-    pub(super) fn keep_set(&mut self, key: Option<(KeptKey, Arc<Vec<Tuple>>)>, out: &[u32]) {
+    /// result's tuples, in their order. (`before`: see `mark`.)
+    pub(super) fn keep_set(&mut self, key: Option<(KeptKey, Arc<Vec<Tuple>>)>, out: &[u32], before: u64) {
         if let (Some((key, set)), None) = (key, &self.collecting) {
+            self.mark(&key, before);
             if self.kept_tuples + out.len() > super::KEPT_TUPLES {
                 return;
             }
@@ -1291,15 +1297,21 @@ impl<'a> Evaluator<'a> {
         if self.collecting.is_some() && self.noted.contains(&key) {
             return Ok(Some(0.0));
         }
+        // (What is not in the set has no rank, whatever is hidden in it.)
+        if self.hidden_at.contains(&key) {
+            if !set.contains(t) {
+                return Ok(Some(0.0));
+            }
+            self.hidden_cell()?;
+        }
         let table = match self.rank_tables.get(&key) {
             Some((_, table)) => table.clone(),
             None => {
+                let before = self.taken_empty.get();
                 let mut values = match by {
                     Some(e) => {
-                        let values = self.known_hidden(&key).and_then(|()| self.rank_keys(&set, e, ctx));
+                        let values = self.rank_keys(&set, e, ctx);
                         match self.keep_hidden(Some(&key), values) {
-                            // (What is not in the set has no rank, whatever
-                            // is hidden in it.)
                             Err(_) if self.hid && !set.contains(t) => {
                                 self.hid = false;
                                 return Ok(Some(0.0));
@@ -1321,6 +1333,10 @@ impl<'a> Evaluator<'a> {
                     // (Values read as empty while cells are noted: not kept.)
                     self.noted.insert(key);
                 } else {
+                    self.mark(&key, before);
+                    if !table.places.contains_key(t) {
+                        self.taken_empty.set(before);
+                    }
                     self.rank_tables.insert(key, (set.clone(), table.clone()));
                 }
                 table

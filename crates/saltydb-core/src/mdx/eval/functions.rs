@@ -121,10 +121,10 @@ impl<'a> Evaluator<'a> {
         if hidden && Self::is_nowhere(&tv) {
             match lname.as_str() {
                 "name" | "uniquename" | "caption" | "properties" | "value" if !self.in_formula => {
-                    self.taken_empty.set(true);
+                    self.take_empty();
                 }
                 "level" | "hierarchy" | "dimension" if !self.in_formula => {
-                    self.taken_empty.set(true);
+                    self.take_empty();
                     return Ok(V::Member(None));
                 }
                 "members" => return Ok(V::Set(Vec::new())),
@@ -413,9 +413,11 @@ impl<'a> Evaluator<'a> {
         Ok(self.kept_aggregates.get(k).map(|(_, v)| v.clone()))
     }
 
-    /// Keeps an aggregate worked out at `key` (not in a noting pass).
-    fn keep_aggregate(&mut self, key: Option<KeptKey>, set: &SetRead, v: &V) {
+    /// Keeps an aggregate worked out at `key` (not in a noting pass);
+    /// `before`: see `mark`.
+    fn keep_aggregate(&mut self, key: Option<KeptKey>, set: &SetRead, v: &V, before: u64) {
         if let (Some(k), SetRead::Shared(s), None) = (key, set, &self.collecting) {
+            self.mark(&k, before);
             self.kept_aggregates.insert(k, (s.clone(), v.clone()));
         }
     }
@@ -625,7 +627,7 @@ impl<'a> Evaluator<'a> {
         let mut h = rustc_hash::FxHasher::default();
         calc.hash(&mut h);
         coords.hash(&mut h);
-        self.elsewhere.as_ref().map(|e| Arc::as_ptr(&e.cube) as usize).hash(&mut h);
+        self.place().hash(&mut h);
         let key = h.finish();
         if self.evaluating.contains(&key) {
             return None;
@@ -895,9 +897,8 @@ impl<'a> Evaluator<'a> {
             Func::Nametoset => {
                 need(1)?;
                 let s = Self::text(&self.eval_scalar(&args[0], ctx)?);
-                let e = crate::mdx::parser::parse_expression(&s)
-                    .map_err(|e| Error::MdxRuntime(format!("NAMETOSET: {e}")))?;
-                match self.eval(&e, ctx, None)? {
+                let runtime = |e: Error| Error::MdxRuntime(format!("NAMETOSET: {e}"));
+                match self.with_parsed(&s, |me, e| me.eval(e, ctx, None)).map_err(runtime)?? {
                     V::Member(Some(m)) => V::Set(self.secure(vec![vec![m]], limit)),
                     V::Member(None) => V::Set(vec![]),
                     _ => return Err(err("NAMETOSET() expects a member name")),
@@ -1027,7 +1028,7 @@ impl<'a> Evaluator<'a> {
                     if limit.is_some() {
                         key = None;
                     }
-                    let pred = args[1].clone();
+                    let before = self.taken_empty.get();
                     let mut out = Vec::new();
                     // (Where in the set the tuples that pass are: what is kept.)
                     let mut passed: Vec<u32> = Vec::new();
@@ -1047,7 +1048,7 @@ impl<'a> Evaluator<'a> {
                     while at < end && upto.is_none_or(|l| out.len() < l) {
                         let part = &set[at..end.min(at.saturating_add(step))];
                         if cond.is_none() {
-                            self.prefetch_for(part, ctx, |me, c| me.eval_scalar(&pred, c).map(|_| ()))?;
+                            self.prefetch_for(part, ctx, |me, c| me.eval_scalar(&args[1], c).map(|_| ()))?;
                         }
                         for (i, t) in part.iter().enumerate() {
                             if upto.is_some_and(|l| out.len() >= l) {
@@ -1063,21 +1064,23 @@ impl<'a> Evaluator<'a> {
                         at += part.len();
                         step = step.saturating_mul(4);
                     }
-                    if let (Some(k), Some(l), None) = (firsts, upto, &self.collecting) {
+                    // (Not where a hidden cell was taken as empty: these are
+                    // no formula's.)
+                    let told = self.taken_empty.get() > before;
+                    if let (Some(k), Some(l), None, false) = (firsts, upto, &self.collecting, told) {
                         self.limited.insert(k, (set.clone(), Arc::new(out.clone()), out.len() < l));
                     }
-                    self.keep_set(key, &passed);
+                    self.keep_set(key, &passed, before);
                     return Ok(V::Set(self.secure(out, limit)));
                 }
                 // (Under a limit the set is asked for as far as is needed:
                 // see `pull_first`.)
                 let mut ask = self.pull_first(&args[0], limit);
                 let mut set = self.eval_set(&args[0], ctx, ask)?;
-                let pred = args[1].clone();
                 // (Under a limit, cells are read ahead as the tuples are
                 // reached: see below.)
                 if cond.is_none() && limit.is_none() {
-                    self.prefetch_for(&set, ctx, |me, c| me.eval_scalar(&pred, c).map(|_| ()))?;
+                    self.prefetch_for(&set, ctx, |me, c| me.eval_scalar(&args[1], c).map(|_| ()))?;
                 }
                 // A condition on one hierarchy's current member alone (or on
                 // none) is asked once per member that may be it: the one the
@@ -1111,7 +1114,7 @@ impl<'a> Evaluator<'a> {
                         if limit.is_some() && cond.is_none() && i == ahead {
                             ahead = set.len().min(i.saturating_add(step));
                             step = step.saturating_mul(4);
-                            self.prefetch_for(&set[i..ahead], ctx, |me, c| me.eval_scalar(&pred, c).map(|_| ()))?;
+                            self.prefetch_for(&set[i..ahead], ctx, |me, c| me.eval_scalar(&args[1], c).map(|_| ()))?;
                         }
                         let t = t.clone();
                         let key = match by {
@@ -1204,9 +1207,9 @@ impl<'a> Evaluator<'a> {
                     Kept::Compute(key, set) => (key, SetRead::Shared(set)),
                     Kept::Not => (None, SetRead::Own(self.eval_set(&args[0], ctx, None)?)),
                 };
-                let key_expr = args[1].clone();
-                if member_condition(&key_expr).is_none() {
-                    self.prefetch_for(&set, ctx, |me, c| me.eval_scalar(&key_expr, c).map(|_| ()))?;
+                let before = self.taken_empty.get();
+                if member_condition(&args[1]).is_none() {
+                    self.prefetch_for(&set, ctx, |me, c| me.eval_scalar(&args[1], c).map(|_| ()))?;
                 }
                 let mut values = Vec::with_capacity(set.len());
                 for t in set.iter() {
@@ -1223,14 +1226,14 @@ impl<'a> Evaluator<'a> {
                     }
                 };
                 let places = if hierarchical {
-                    self.order_hierarchically(&set, values, &key_expr, ctx, desc)?
+                    self.order_hierarchically(&set, values, &args[1], ctx, desc)?
                 } else {
                     let values = keys::one_kind(values);
                     let mut places: Vec<u32> = (0..set.len() as u32).collect();
                     places.sort_by(|a, b| cmp(&values[*a as usize], &values[*b as usize]));
                     places
                 };
-                self.keep_set(key, &places);
+                self.keep_set(key, &places, before);
                 // (All of them where elements are hidden from the user:
                 // they go before the limit counts.)
                 let upto = if self.secured { places.len() } else { limit.unwrap_or(places.len()) };
@@ -1266,8 +1269,8 @@ impl<'a> Evaluator<'a> {
                         Kept::Compute(key, set) => (key, SetRead::Shared(set)),
                         Kept::Not => (None, SetRead::Own(self.eval_set(&args[0], ctx, None)?)),
                     };
-                let value_expr = args[2].clone();
-                self.prefetch_for(&set, ctx, |me, c| me.eval_scalar(&value_expr, c).map(|_| ()))?;
+                let before = self.taken_empty.get();
+                self.prefetch_for(&set, ctx, |me, c| me.eval_scalar(&args[2], c).map(|_| ()))?;
                 // (Texts as `Order` puts them, not by the number written
                 // in them.)
                 let values = self.rank_keys(&set, &args[2], ctx);
@@ -1290,7 +1293,7 @@ impl<'a> Evaluator<'a> {
                     places.truncate(n);
                 }
                 places.sort_unstable_by(by);
-                self.keep_set(key, &places);
+                self.keep_set(key, &places, before);
                 V::Set(self.secure(placed(set, &places, n), limit))
             }
             Func::Hierarchize => {
@@ -1894,24 +1897,27 @@ impl<'a> Evaluator<'a> {
                     format!("{cube}.({text})")
                 };
                 let runtime = |e: Error| Error::MdxRuntime(format!("LOOKUPCUBE: {e}"));
-                let e = crate::mdx::parser::parse_expression(&src).map_err(runtime)?;
-                self.eval_scalar(&e, ctx).map_err(runtime)?
+                self.with_parsed(&src, |me, e| me.eval_scalar(e, ctx)).and_then(|v| v).map_err(runtime)?
             }
             Func::Strtoset | Func::Strtomember | Func::Strtotuple => {
                 need(1)?;
                 let s = Self::text(&self.eval_scalar(&args[0], ctx)?);
                 // Failures inside the string are runtime errors (the reference server code 248).
                 let runtime = |e: Error| Error::MdxRuntime(format!("{}: {e}", name.to_ascii_uppercase()));
-                let e = crate::mdx::parser::parse_expression(&s).map_err(runtime)?;
-                match self.eval(&e, ctx, limit).map_err(runtime)? {
+                let (v, element) = self
+                    .with_parsed(&s, |me, e| {
+                        let v = me.eval(e, ctx, limit)?;
+                        let nobodys = func == Func::Strtomember && matches!(v, V::Member(None));
+                        Ok((v, nobodys && me.names_an_element(e)?))
+                    })
+                    .and_then(|v| v)
+                    .map_err(runtime)?;
+                match v {
                     // (Text that names no member is an error, not nothing.)
                     // (One that is hidden from the caller is none, as a member
                     // named in the query is; as one that is not there where
                     // unknown members are concealed.)
-                    V::Member(None)
-                        if func == Func::Strtomember
-                            && (self.opts.conceal_unknown_members || !self.names_an_element(&e)?) =>
-                    {
+                    V::Member(None) if func == Func::Strtomember && (self.opts.conceal_unknown_members || !element) => {
                         return Err(runtime(Error::not_found("Member", s.clone())))
                     }
                     v => v,
@@ -1970,6 +1976,7 @@ impl<'a> Evaluator<'a> {
                 if let Some(v) = self.kept_aggregate(&key)? {
                     return Ok(v);
                 }
+                let before = self.taken_empty.get();
                 let mut vals = Vec::new();
                 for t in set.iter() {
                     let c = self.apply_tuple(ctx, t);
@@ -1996,7 +2003,7 @@ impl<'a> Evaluator<'a> {
                     "max" => V::Num(vals.iter().copied().fold(f64::NEG_INFINITY, f64::max)),
                     _ => V::Num(vals.iter().sum()),
                 };
-                self.keep_aggregate(key, &set, &v);
+                self.keep_aggregate(key, &set, &v, before);
                 v
             }
             Func::Median
@@ -2025,6 +2032,7 @@ impl<'a> Evaluator<'a> {
                 if let Some(v) = self.kept_aggregate(&key)? {
                     return Ok(v);
                 }
+                let before = self.taken_empty.get();
                 let mut vals = Vec::new();
                 for t in set.iter() {
                     let c = self.apply_tuple(ctx, t);
@@ -2055,7 +2063,7 @@ impl<'a> Evaluator<'a> {
                     let var = ss / if population { n } else { n - 1.0 };
                     V::Num(if lname.starts_with("std") { var.sqrt() } else { var })
                 };
-                self.keep_aggregate(key, &set, &v);
+                self.keep_aggregate(key, &set, &v, before);
                 v
             }
             Func::Isleaf => {
@@ -2185,8 +2193,7 @@ impl<'a> Evaluator<'a> {
                 need(1)?;
                 let text = Self::text(&self.eval_scalar(&args[0], ctx)?);
                 let wrong = || Error::invalid("STRTOVALUE: Error in value expression: \"\"  (rte 336)");
-                let e = crate::mdx::parser::parse_expression(&text).map_err(|_| wrong())?;
-                match self.eval_scalar(&e, ctx) {
+                match self.with_parsed(&text, |me, e| me.eval_scalar(e, ctx)).map_err(|_| wrong())? {
                     Err(Error::Invalid(_) | Error::MdxRuntime(_) | Error::NotFound { .. }) => return Err(wrong()),
                     done => done?,
                 }
