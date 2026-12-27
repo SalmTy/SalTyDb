@@ -91,8 +91,9 @@ fn nothing_acknowledged_to_the_last_moment_is_lost() {
             last
         });
         std::thread::sleep(Duration::from_millis(100));
-        let went = cluster.go_on_alone(DB, None, &lost_b(), false, "admin").unwrap();
+        let went = cluster.go_on_alone(DB, None, &lost_b(), false, "admin");
         over.store(true, Ordering::Release);
+        let went = went.unwrap();
         let acknowledged = sends.join().unwrap();
         // (The last one was not known to be committed. It is now.)
         assert!(went.entry >= acknowledged + 2 && went.not_known <= 1, "{went:?}, {acknowledged} acknowledged");

@@ -402,7 +402,8 @@ impl Cluster {
     }
 
     /// What every node tells of its copies, those on their way out too. (One
-    /// that does not answer is missing.)
+    /// that does not answer is missing.) The databases are named as here: the
+    /// nodes' configurations may write a name in other letters.
     fn ask_for_copies(&self, m: &ClusterMembership) -> Told {
         let leaving = self.leaving();
         let nodes: BTreeSet<NodeId> = m.nodes.iter().chain(&leaving).map(|n| n.id).chain([self.me()]).collect();
@@ -411,11 +412,23 @@ impl Cluster {
                 nodes.into_iter().map(|n| s.spawn(move || (n, self.ask_node(n, Msg::CopiesLeft, TELL)))).collect();
             let answers = asked.into_iter().filter_map(|a| a.join().ok());
             let told = answers.filter_map(|(n, told)| match told {
-                Ok(Msg::CopiesAre(told)) => Some((n, *told)),
+                Ok(Msg::CopiesAre(told)) => Some((n, self.named_as_here(*told))),
                 _ => None,
             });
             told.collect()
         })
+    }
+
+    pub(super) fn named_as_here(&self, mut told: Copies) -> Copies {
+        let here: Vec<String> = self.databases().iter().flatten().map(|db| db.name().to_string()).collect();
+        let name = |db: &mut String| {
+            if let Some(same) = here.iter().find(|h| h.eq_ignore_ascii_case(db)) {
+                db.clone_from(same);
+            }
+        };
+        told.databases.iter_mut().for_each(name);
+        told.copies.iter_mut().map(|c| &mut c.db).for_each(name);
+        told
     }
 
     fn look_time(&self) -> Duration {

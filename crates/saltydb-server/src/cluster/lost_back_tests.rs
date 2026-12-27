@@ -51,7 +51,7 @@ fn an_old_copy_that_turns_up_takes_part_in_nothing() {
     // Alone.
     let b = begin(&nodes, "b", &list, &["P"]);
     std::thread::sleep(Duration::from_millis(2500));
-    assert!(!cluster(&b).is_out() && closed(&b, "P").is_none(), "it knows nothing of it");
+    assert!(!cluster(&b).is_out() && b.served("P").is_ok(), "it knows nothing of it");
     for group in [None, Some(0), Some(1), Some(2)] {
         let leads = cluster(&b).raft("P", group).is_some_and(|r| cluster(&b).is_leader(&r));
         assert!(!leads, "{group:?} is led by the old copy alone");
@@ -155,9 +155,13 @@ fn two_sides_that_went_on_without_each_other_never_mix() {
     (0..3).for_each(|k| write(&b, "P", &format!("K{k}"), 30.0));
 
     let a = begin(&nodes, "a", &list, &["P"]);
-    cluster(&a).meet_the_lost();
-    cluster(&b).meet_the_lost();
     wait_served(&[&a], &["P"]);
+    // (Neither counts the other: they meet as each looks for the lost.)
+    for from in [&a, &b] {
+        [&a, &b].iter().for_each(|n| cluster(n).apart.lock().clear());
+        cluster(from).meet_the_lost();
+        assert!([&a, &b].iter().all(|n| cluster(n).apart.lock().len() == 1), "they did not meet");
+    }
     for (node, other, value) in [(&a, "b", 20.0), (&b, "a", 30.0)] {
         assert!(!cluster(node).is_out(), "a side of the two went out");
         let status = cluster(node).status("P");

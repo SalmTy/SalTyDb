@@ -149,6 +149,53 @@ fn two_nodes_that_meet_know_who_is_out() {
     }
 }
 
+/// A lost number is let in by nobody, whatever its node makes of what it is
+/// told: a new connection is closed once it was told, on one from before
+/// nothing more is done, and nobody opens one to it.
+#[test]
+fn a_lost_number_is_not_let_in() {
+    use super::lineage::Side;
+    use super::number_tests::listening;
+    use super::tests::{handshake_config, NODE_A, WIRE_SECRET};
+    let dir = tempfile::tempdir().unwrap();
+    let (registry, a) = super::tests::registry(dir.path(), 1, &["a", "b"], WIRE_SECRET);
+    let at = listening(&a);
+    let of_b = Side { cluster: 1, number: 2, lost: Vec::new(), last: Vec::new() };
+    let connected = || {
+        let mut s = Wire::Plain(TcpStream::connect(at).unwrap());
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let told = introduce_with(&mut s, &handshake_config("b", WIRE_SECRET), NODE_A, &of_b);
+        (told.ok().expect("told of the node reached"), s)
+    };
+    let asks = |s: &mut Wire| write_msg(s, &Msg::Clock).and_then(|()| read_msg(s)).is_ok();
+    let (told, mut before) = connected();
+    assert!(told.lost.is_empty() && asks(&mut before));
+    a.bar(&lost(2, 20)).unwrap();
+    assert!(!asks(&mut before), "done on a connection of before");
+    let (told, mut after) = connected();
+    assert_eq!((told.lost, told.last.len()), (vec![(2, 20)], 1));
+    assert!(!asks(&mut after), "let in");
+    let e = a.call(2, &Msg::Clock, true, Wait::For(CATALOG_ASK)).unwrap_err().to_string();
+    assert!(e.contains("number 2 was declared lost for good"), "{e}");
+    registry.shutdown();
+}
+
+/// Of a database whose name another node writes in other letters the copies
+/// are told together.
+#[test]
+fn the_copies_of_a_database_are_found_however_its_name_is_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let (registry, a) = super::tests::registry(dir.path(), 1, &["a", "b"], super::tests::WIRE_SECRET);
+    let of = |db: &str| Copies {
+        databases: vec![db.into()],
+        copies: vec![Copy { db: db.into(), ..copy(&[&[S, L]], 1, 5) }],
+        ..Copies::default()
+    };
+    assert_eq!(a.named_as_here(of("p")), of("P"));
+    assert_eq!(a.named_as_here(of("Q")), of("Q"));
+    registry.shutdown();
+}
+
 fn lost(id: NodeId, mark: u64) -> LostNode {
     LostNode { id, name: format!("n{id}"), address: String::new(), declared_ms: 1, by: "admin".into(), mark }
 }

@@ -214,7 +214,7 @@ fn another_nodes_folder_is_refused() {
 }
 
 /// Serves node a's connections on a port of its own, as its listener does.
-fn listening(cluster: &Arc<Cluster>) -> std::net::SocketAddr {
+pub(super) fn listening(cluster: &Arc<Cluster>) -> std::net::SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let cluster = Arc::downgrade(cluster);

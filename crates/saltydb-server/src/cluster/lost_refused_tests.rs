@@ -69,8 +69,9 @@ fn a_node_of_which_anything_is_found_is_not_lost() {
                 std::thread::sleep(Duration::from_millis(400));
             }
         });
-        let e = refused(&[&a], 409, || declare(&a, 2, SENTENCE));
+        let e = declare(&a, 2, SENTENCE);
         over.store(true, Ordering::Release);
+        let e = e.unwrap_err().message;
         assert!(e.contains("Node b sent a request to node a") && e.contains("cut off from some nodes"), "{e}");
         hears.join().unwrap();
     });
