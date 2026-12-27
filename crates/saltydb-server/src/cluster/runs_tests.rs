@@ -381,6 +381,61 @@ fn a_run_reads_a_cube_of_another_node_with_its_own_changes() {
     running.into_iter().for_each(stopped);
 }
 
+/// A cube of more than one page of cells, moved through a node that does not
+/// lead its shard, while another node comes to lead that shard: the copy begins
+/// again there, and every node has every cell.
+#[test]
+fn a_cube_of_many_cells_moved_while_its_shard_gets_another_leader_is_whole() {
+    const SIDE: u32 = 330;
+    let nodes = Nodes::new(&["a", "b", "c"], 3);
+    let running: Vec<Node> = ["a", "b", "c"].iter().map(|me| nodes.start(me, &["a", "b", "c"])).collect();
+    let all: Vec<&Node> = running.iter().collect();
+    wait_led(&all);
+    model(all[0], "P", 1);
+    let leads = |n: &Node, shard: u32| cluster(n).raft("P", Some(shard)).is_some_and(|r| cluster(n).is_leader(&r));
+    let db = all[0].get("P").unwrap().clone();
+    let more = |d: &str| -> Vec<Op> {
+        (1..SIDE)
+            .map(|i| Op::AddElement {
+                dimension: d.into(),
+                hierarchy: String::new(),
+                name: format!("e{i}"),
+                element_type: saltydb_core::ElementType::Numeric,
+            })
+            .collect()
+    };
+    db.execute(more("D").into_iter().chain(more("M")).collect()).unwrap();
+    let cells = (0..SIDE).flat_map(|d| (0..SIDE).map(move |m| vec![d, m]));
+    let cells = cells.map(|coords| saltydb_core::CellWrite { coords, value: CellValue::Number(1.0) }).collect();
+    db.execute(vec![Op::WriteCells { cube: "K0".into(), cells }]).unwrap();
+    let from = db.model().cube("K0").unwrap().shard();
+    let old = all.iter().find(|n| leads(n, from)).expect("a leader");
+    let others: Vec<&&Node> = all.iter().filter(|n| !Arc::ptr_eq(n, old)).collect();
+    let (mover, next) = (others[0].get("P").unwrap().clone(), cluster(others[1]).me());
+    std::thread::scope(|s| {
+        let moved = s.spawn(|| mover.move_cube("K0", (from + 1) % mover.shard_count()));
+        // (The first page is copied, and the next one asked of another node.)
+        let staged = |db: &Database| {
+            let model = db.model();
+            let staged = model.cubes().find(|c| c.name() != "K0" && c.name().ends_with("K0"));
+            staged.is_some_and(|c| c.stored_cells().0 > 0)
+        };
+        wait_long("the first page", || staged(&mover) || moved.is_finished(), String::new);
+        assert!(!moved.is_finished(), "the move ended before its shard got another leader");
+        let raft = cluster(old).raft("P", Some(from)).unwrap();
+        cluster(old).run(async move { raft.trigger().transfer_leader(next).await }).unwrap().unwrap();
+        moved.join().unwrap().unwrap();
+    });
+    assert_ne!(mover.model().cube("K0").unwrap().shard(), from);
+    for n in &all {
+        let held = || n.get("P").unwrap().model().cube("K0").unwrap().stored_cells().0;
+        wait_long("every cell", || held() == (SIDE * SIDE) as usize, || held().to_string());
+    }
+    drop((db, mover));
+    drop(all);
+    running.into_iter().for_each(stopped);
+}
+
 /// A write sent to a member that does not lead the shard is answered as
 /// what it is, also where that member's catalog is behind the sender's (as
 /// just after an election), and one whose answer takes a moment is waited for
