@@ -586,12 +586,17 @@ impl Drop for OneByOne {
 }
 
 /// Whether the stored rights are kept, or were gone through often enough
-/// for them to be: a request that goes on asking is better served by `read`.
-pub(super) fn worth_reading(sec: &Cube) -> bool {
+/// for them to be: a request that goes on asking is better served by
+/// `read`. (Not while somebody puts them in order: `read` would go through
+/// all of them for this request alone. It goes on one by one, and finds
+/// them when they are.)
+fn worth_reading(sec: &Cube) -> bool {
     let Some(version) = current(sec) else { return false };
     let stored = sec.stored_cells().1;
-    let slot = sec.kept_rights().slot.lock();
-    slot.version == Some(version) && (slot.by_group.is_some() || slot.earned(stored))
+    let kept = sec.kept_rights();
+    let slot = kept.slot.lock();
+    slot.version == Some(version)
+        && (slot.by_group.is_some() || slot.earned(stored) && !kept.reading.load(Ordering::Acquire))
 }
 
 /// Notes `reads` rights read one by one by a request that found nothing
@@ -926,6 +931,10 @@ mod tests {
         few(false);
         assert_eq!(sec.kept_rights().slot.lock().read, 16);
         assert!(worth_reading(sec) && due(sec, 64, 64, 0) && !due(sec, 63, 64, 0));
+        // (Somebody puts them in order: the others go on as they were.)
+        sec.kept_rights().reading.store(true, Ordering::Release);
+        assert!(!worth_reading(sec) && !due(sec, 64, 64, 0));
+        sec.kept_rights().reading.store(false, Ordering::Release);
         read(sec, &[1]);
         assert!(kept(&db).1);
     }

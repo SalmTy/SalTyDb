@@ -1675,13 +1675,13 @@ impl CellSecurity<'_> {
     }
 
     /// Whether any cell may be below `need` for the user. Where the stored
-    /// rights are few (see `CELL_SCAN_AT_ONCE`), or kept, they are read to
-    /// tell.
+    /// rights are few (see `CELL_SCAN_AT_ONCE`), or kept and at hand, they
+    /// tell; of many nobody has read, some may be: a query of a few cells
+    /// does not go through them all.
     pub fn restricts(&self, need: Level) -> bool {
         let mut slot = self.rights.borrow_mut();
         let rights = slot.as_mut().expect("rights");
-        let few = || self.sec.stored_cells().1 <= CELL_SCAN_AT_ONCE;
-        if rights.table.is_none() && rights.stored && (few() || by_group::worth_reading(&self.sec)) {
+        if rights.table.is_none() && rights.stored && self.sec.stored_cells().1 <= CELL_SCAN_AT_ONCE {
             self.read_table(rights);
         }
         rights.table.as_ref().is_none_or(|table| table.restricts(need))

@@ -409,6 +409,33 @@ fn done(f: impl FnOnce()) -> work::Work {
     work::taken().since(before)
 }
 
+/// Of a cube with many rights, a query of one cell reads that cell's: it
+/// goes through nothing, also where enough was gone through for the rights
+/// to be put in order by the next who asks about many.
+#[test]
+fn one_cell_among_many_rights_is_read_by_itself() {
+    let _turn = turn();
+    const GROUPS: usize = 40;
+    let dir = tempfile::tempdir().unwrap();
+    let db = made(dir.path(), GROUPS);
+    let everywhere = || (0..ITEMS).flat_map(|i| (0..KINDS).map(move |k| (i, k, "NONE"))).collect::<Vec<_>>();
+    stocked(&db, 0..GROUPS, |_| everywhere());
+    assert!(db.model().cube("}CellSecurity_Stock").unwrap().stored_cells().1 > 1 << 16);
+    // One who asks about all of them, for eight groups each.
+    let eight: Vec<String> = (0..8).map(|g| format!("g{g}")).collect();
+    assert_eq!(done(|| assert_eq!(asks(&db, &eight, ITEMS * KINDS), (true, 0))).passes, 1);
+    let one = done(|| {
+        for g in 8..20 {
+            assert_eq!(asks(&db, &[format!("g{g}")], 1), (true, 0));
+        }
+    });
+    assert_eq!((one.passes, one.gathered, one.cells), (0, 0, 12), "{one:?}");
+    // One who goes on asking has them put in order, for the others too.
+    assert_eq!(done(|| assert_eq!(asks(&db, &["g20".into()], 200), (true, 0))).passes, 1);
+    let kept = done(|| assert_eq!(asks(&db, &["g21".into()], 200), (true, 0)));
+    assert_eq!((kept.passes, kept.cells), (0, 0), "{kept:?}");
+}
+
 /// Users in one group of many rights and a small one of their own: whether
 /// anything is hidden from them is told without going over what the large
 /// one has, for each of them.
