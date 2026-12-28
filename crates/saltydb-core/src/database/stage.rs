@@ -1140,10 +1140,10 @@ fn stage_locks(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_limi
             twophase::stage_commit(model, &p, effects)?;
         }
         Op::DecideTx { txid, commit, shards, uncommitted } => match model.decisions.get(txid) {
-            Some(d) if d != commit => {
+            Some(d) if d != *commit => {
                 return Err(Error::invalid(format!(
                     "transaction {txid} was already {}",
-                    if *d { "committed" } else { "aborted" }
+                    if d { "committed" } else { "aborted" }
                 )))
             }
             Some(_) => {}

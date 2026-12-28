@@ -60,9 +60,9 @@ pub struct Model {
     pub(crate) reservations: Arc<Vec<crate::reservation::Reservation>>,
     /// Two-phase transactions prepared on this node's shards, by (id, shard).
     pub(crate) prepared: Arc<std::collections::BTreeMap<(String, u32), crate::checkpoint::PreparedTx>>,
-    /// The catalog's two-phase decisions (most recent last; bounded, those
-    /// still awaited not counted).
-    pub(crate) decisions: Arc<IndexMap<String, bool, FxBuildHasher>>,
+    /// The catalog's two-phase decisions (bounded, those still awaited not
+    /// counted).
+    pub(crate) decisions: Arc<crate::database::Decisions>,
     /// Decisions some shard holding the transaction prepared has yet to
     /// acknowledge, with those shards: kept whatever their number.
     pub(crate) awaiting: Arc<std::collections::BTreeMap<String, Vec<u32>>>,

@@ -377,6 +377,8 @@ impl ReadPin {
 
 mod apply;
 mod changes;
+mod decisions;
+pub(crate) use decisions::Decisions;
 mod moves;
 pub use moves::staging_of;
 mod owners;
@@ -2182,7 +2184,7 @@ fn image_header(
         locks: model.locks.values().cloned().collect(),
         reservations: (*model.reservations).clone(),
         prepared: model.prepared.iter().map(|((t, _), v)| (t.clone(), v.clone())).collect(),
-        decisions: model.decisions.iter().map(|(k, v)| (k.clone(), *v)).collect(),
+        decisions: model.decisions.iter().map(|(k, v)| (k.to_string(), v)).collect(),
         awaiting: model.awaiting.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
         decisions_dropped: model.decisions_dropped,
         cluster: model.cluster.clone(),

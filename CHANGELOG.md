@@ -89,6 +89,7 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 - Clusters: a node removed while it was down or cut off shuts its members of the consensus groups down once it is back and reaches the others, and says so in its event log, with what is to be done before its folders are emptied. It called elections for good, which nobody answered.
 - Tests: a failed test of a cluster says what each node was at (state, leader, term and positions of each consensus group, the time votes took to be saved) and what it went through before: its terms, the votes it asked for and gave, its connections, and the time each took.
 - Tests: a wait for the nodes of a cluster that runs out says what is missing and where each node's consensus groups are; the refusal of `AddNode` and `RemoveNode` says how far each member got.
+- Clusters: a transaction over several shards that was aborted, as its node had stood still, and is then told to commit by that node is refused however many others were committed meanwhile. After more than 100,000 of them the abort was forgotten: the transaction's changes of the model were made without its cells, and it was answered as committed. The catalog keeps the latest 100,000 aborts beside the latest 100,000 commits.
 
 ### Faster
 
@@ -99,6 +100,7 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 
 - A sandbox that had been read stayed in memory once it was discarded, published, shared or deleted (or its cube, its owner or the whole database went), until the server stopped: its cells, the cells of the cube under it and all of the model as it was read through it. A process that read and wrote in a sandbox by turns left as much behind at every write, with a copy of all the sandbox's cells. All of it is freed now, and such a process writes the sandbox's cells in place.
 
+- Clusters: a commit over several shards, or of a model change with cells, takes the same time however many came before it. The catalog's list of decisions was copied whole for each: beside the 100,000 it keeps, a commit took 9.9 ms where the first ones took 0.6 (a node alone, without waiting for the disk).
 ## 0.9.0-beta.27
 
 **Before upgrading:** a data folder made by 0.9.0-beta.26 or earlier does not open with this version (checkpoint format 15, log version 7). Make the data folder again with this version.

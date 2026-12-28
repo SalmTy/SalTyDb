@@ -194,7 +194,7 @@ impl State {
                 (c.name().to_string(), all)
             })
             .collect();
-        let mut decisions: Vec<(String, bool)> = model.decisions.iter().map(|(t, d)| (t.clone(), *d)).collect();
+        let mut decisions: Vec<(String, bool)> = model.decisions.iter().map(|(t, d)| (t.to_string(), d)).collect();
         decisions.sort();
         State {
             cells,

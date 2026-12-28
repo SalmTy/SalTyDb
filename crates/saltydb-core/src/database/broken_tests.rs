@@ -68,7 +68,7 @@ fn no_abort_for_a_transaction_older_than_the_decisions_kept() {
         |txid: String| db.execute(vec![Op::DecideTx { txid, commit: false, shards: Vec::new(), uncommitted: false }]);
     // While fewer decisions were made than are kept, none was let go.
     abort(id(100 * hour, 0)).unwrap();
-    let decided: Vec<Op> = (1..=twophase::KEEP_DECISIONS)
+    let decided: Vec<Op> = (1..=twophase::KEEP_DECISIONS + 1)
         .map(|n| Op::DecideTx {
             txid: id(100 * hour + n as u128, n),
             commit: true,
@@ -77,7 +77,8 @@ fn no_abort_for_a_transaction_older_than_the_decisions_kept() {
         })
         .collect();
     db.execute(decided).unwrap();
-    assert_eq!(db.model().decisions.len(), twophase::KEEP_DECISIONS);
+    // (The abort is counted apart from the commits.)
+    assert_eq!(db.model().decisions.len(), twophase::KEEP_DECISIONS + 1);
     // Began long before the newest let go, and soon after it: not known.
     for began in [50 * hour, 100 * hour + hour / 2] {
         let e = abort(id(began, 7)).unwrap_err().to_string();

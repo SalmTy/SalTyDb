@@ -78,7 +78,8 @@ aborts as the catalog decided, and with no decision after 30 seconds it records 
 first decision stands, so a late commit then fails). The catalog keeps a decision until every
 shard that held the transaction prepared has acknowledged it (the leader of each shard tells the
 catalog, within a second or so, of the decisions whose transactions its shard no longer holds
-prepared); of the decisions acknowledged it keeps the latest 100,000. A shard that was without a
+prepared); of the decisions acknowledged it keeps the latest 100,000 commits and the latest 100,000
+aborts. A shard that was without a
 quorum for a long time so still finds the decision on what it holds, and no abort is recorded for
 a transaction whose decision may have been let go (one its prepare got no answer from: left
 prepared and reported). A cube's move to another shard ends as such a transaction, with no cells:

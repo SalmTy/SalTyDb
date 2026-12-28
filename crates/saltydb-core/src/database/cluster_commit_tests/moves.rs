@@ -182,17 +182,20 @@ fn a_move_waits_for_prepared_writes_of_its_cube() {
     assert_eq!((sales(&db), db.prepared_transactions()), ((1, 1.0, 2.0), 0));
 }
 
-/// So many decisions made that the catalog has let go of some of the last
-/// hour.
+/// So many decisions made, commits and aborts, that the catalog has let go of
+/// some of either of the last hour.
 fn decisions_let_go(db: &Database) {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-    let decided = (0..=super::super::twophase::KEEP_DECISIONS).map(|n| Op::DecideTx {
+    let decided = (0..2 * super::super::twophase::KEEP_DECISIONS + 2).map(|n| Op::DecideTx {
         txid: format!("B-{now:x}-{n}"),
-        commit: true,
+        commit: n % 2 == 0,
         shards: vec![],
-        uncommitted: false,
+        uncommitted: n % 2 == 1,
     });
-    db.execute(decided.collect()).unwrap();
+    // (No more at once than an entry of the log takes.)
+    for some in decided.collect::<Vec<_>>().chunks(50_000) {
+        db.execute(some.to_vec()).unwrap();
+    }
     assert!(db.model().decisions_dropped > 0);
 }
 

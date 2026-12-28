@@ -25,8 +25,8 @@ use crate::checkpoint::PreparedTx;
 use crate::name::names_equal;
 use crate::ops::{AddressedElement, NamedCells};
 
-/// Decisions kept in the catalog (they are looked up by shards finishing a
-/// transaction, normally moments after it was decided).
+/// Commits, and aborts, kept in the catalog (they are looked up by shards
+/// finishing a transaction, normally moments after it was decided).
 pub(super) const KEEP_DECISIONS: usize = 100_000;
 /// How much later than the oldest decision kept a transaction must have
 /// begun for a decision on it to be among those kept, if there was one: a
@@ -59,7 +59,7 @@ fn began_ns(txid: &str) -> Option<u128> {
 /// prepared has yet to acknowledge are not let go (see `let_go`): this is
 /// for a shard the decision did not name (its prepare got no answer).
 pub(super) fn decision_may_be_gone(model: &Model, txid: &str) -> bool {
-    if model.decisions_dropped == 0 || model.decisions.contains_key(txid) {
+    if model.decisions_dropped == 0 || model.decisions.get(txid).is_some() {
         return false;
     }
     match began_ns(txid) {
@@ -71,7 +71,7 @@ pub(super) fn decision_may_be_gone(model: &Model, txid: &str) -> bool {
 
 /// Records a decision, kept until each of `shards` has acknowledged it.
 pub(super) fn decide(model: &mut Model, txid: &str, commit: bool, shards: &[u32]) {
-    Arc::make_mut(&mut model.decisions).insert(txid.to_string(), commit);
+    Arc::make_mut(&mut model.decisions).insert(txid, commit);
     if !shards.is_empty() {
         let mut awaited = shards.to_vec();
         awaited.sort_unstable();
@@ -98,19 +98,18 @@ pub(super) fn acknowledged(model: &mut Model, acks: &[(String, u32)]) {
     let_go(model);
 }
 
-/// Lets the oldest decisions go past `KEEP_DECISIONS` of those no shard
-/// awaits, and none a shard has yet to acknowledge: a shard that was without a quorum while the others
-/// committed, and came back after that many other transactions, found no
-/// decision, recorded an abort for a committed transaction and dropped its
-/// part of it (robustness X4).
+/// Lets the oldest commits, and the oldest aborts, go past `KEEP_DECISIONS`,
+/// and none a shard has yet to acknowledge: a shard that was without a quorum
+/// while the others committed, and came back after that many other
+/// transactions, found no decision, recorded an abort for a committed
+/// transaction and dropped its part of it (robustness X4).
 fn let_go(model: &mut Model) {
-    if model.decisions.len() <= KEEP_DECISIONS + model.awaiting.len() {
+    let most = KEEP_DECISIONS + model.awaiting.len();
+    if !model.decisions.has_more_than(most) {
         return;
     }
-    let decisions = Arc::make_mut(&mut model.decisions);
-    while decisions.len() > KEEP_DECISIONS + model.awaiting.len() {
-        let Some(i) = decisions.keys().position(|t| !model.awaiting.contains_key(t)) else { break };
-        let (txid, _) = decisions.shift_remove_index(i).expect("a decision");
+    let awaiting = &model.awaiting;
+    for txid in Arc::make_mut(&mut model.decisions).let_go(most, |t| awaiting.contains_key(t)) {
         let began = began_ns(&txid).map_or(0, |b| u64::try_from(b).unwrap_or(u64::MAX));
         model.decisions_dropped = model.decisions_dropped.max(began);
     }
@@ -341,7 +340,7 @@ impl Database {
 
     /// The catalog's decision on a two-phase transaction, if any.
     pub fn transaction_decision(&self, txid: &str) -> Option<bool> {
-        self.model().decisions.get(txid).copied()
+        self.model().decisions.get(txid)
     }
 
     /// Prepares cell writes on their shard without deciding: what a
@@ -590,7 +589,7 @@ impl Database {
         let deadline = std::time::Instant::now() + wait;
         loop {
             if let Some(d) = self.model().decisions.get(txid) {
-                return Some(*d);
+                return Some(d);
             }
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
@@ -1037,14 +1036,14 @@ mod tests {
         let shards = || BTreeMap::from([(0u32, Vec::new()), (1u32, Vec::new())]);
         let (_dir, db, remote) = with_answers_lost("Made", true);
         db.run_two_phase(Vec::new(), shards()).unwrap();
-        assert_eq!(db.model().decisions.values().copied().collect::<Vec<_>>(), [true]);
+        assert_eq!(db.model().decisions.iter().map(|(_, d)| d).collect::<Vec<_>>(), [true]);
         let seen = remote.seen.lock().clone();
         assert_eq!(seen.iter().filter(|s| *s == "commit").count(), 2, "{seen:?}");
         assert!(!seen.iter().any(|s| s.starts_with("abort")), "{seen:?}");
 
         let (_dir, db, remote) = with_answers_lost("Unmade", false);
         assert!(db.run_two_phase(Vec::new(), shards()).is_err());
-        assert_eq!(db.model().decisions.values().copied().collect::<Vec<_>>(), [false]);
+        assert_eq!(db.model().decisions.iter().map(|(_, d)| d).collect::<Vec<_>>(), [false]);
         let seen = remote.seen.lock().clone();
         assert_eq!(seen.iter().filter(|s| *s == "abort shard").count(), 2, "{seen:?}");
         assert!(!seen.iter().any(|s| s == "commit"), "{seen:?}");
@@ -1070,7 +1069,7 @@ mod tests {
         assert_eq!(*remote.holders.lock(), [9, 9], "a prepare was sent for no transaction");
         let seen = aborts_sent(&remote, 2);
         assert_eq!(seen, ["abort", "abort shard", "abort shard", "prepare", "refused"]);
-        assert_eq!(db.model().decisions.values().copied().collect::<Vec<_>>(), [false]);
+        assert_eq!(db.model().decisions.iter().map(|(_, d)| d).collect::<Vec<_>>(), [false]);
         assert_eq!(db.model().awaiting.values().cloned().collect::<Vec<_>>(), [vec![0u32, 1]]);
     }
 
@@ -1108,7 +1107,7 @@ mod tests {
             // (Known not to be made, though a shard did not answer: it can be
             // sent again.)
             assert!(matches!(failed, Err(Error::Cluster { sent: false, .. })), "{lost:?}: {failed:?}");
-            assert_eq!(db.model().decisions.values().copied().collect::<Vec<_>>(), [false], "{lost:?}");
+            assert_eq!(db.model().decisions.iter().map(|(_, d)| d).collect::<Vec<_>>(), [false], "{lost:?}");
             assert_eq!(db.model().awaiting.values().cloned().collect::<Vec<_>>(), [vec![0u32, 1]], "{lost:?}");
             let seen = aborts_sent(&remote, 2);
             assert_eq!(seen.iter().filter(|s| *s == "abort shard").count(), 2, "{lost:?}: {seen:?}");
@@ -1132,7 +1131,7 @@ mod tests {
             let failed = db.run_two_phase(Vec::new(), BTreeMap::from([(0u32, Vec::new()), (1u32, Vec::new())]));
             assert!(matches!(failed, Err(Error::Cluster { sent: false, .. })), "{lost:?}: {failed:?}");
             assert_eq!(READ_BACKS.with(|n| n.get()), 0, "{lost:?}: a decision nobody proposed was read back");
-            assert!(db.model().decisions.is_empty(), "{lost:?}");
+            assert!(db.model().decisions.len() == 0, "{lost:?}");
             let seen = remote.seen.lock().clone();
             assert!(!seen.iter().any(|s| s == "commit" || s == "decide" || s == "abort shard"), "{lost:?}: {seen:?}");
         }
