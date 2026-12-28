@@ -593,10 +593,11 @@ order by group, for everybody. So what is kept is some bytes for each right stor
 there are, also where each has a group of their own, and a user moved to another group reads what is
 kept of that group. For users whose groups together have many (more than four groups of 256 rights or
 more each, or over 1,024 rights beside those of the largest group) the rights of the whole set of
-groups are kept too, for all who have the same groups: at most eight times the rights stored, the
-sets asked for longest ago given up first. A transaction's or a sandbox's own rights are kept for
-nobody else, and what the rules of a security cube give is worked out for each request. All of it
-counts against `Server.CacheMemoryMb` with the cubes' other caches.
+groups are kept too, for all who have the same groups. This part does grow with the number of
+different sets of such groups that ask, up to thirty-two times the rights stored, the sets asked for
+longest ago given up first. A transaction's or a sandbox's own rights are kept for nobody else, and
+what the rules of a security cube give is worked out for each request. All of it counts against
+`Server.CacheMemoryMb` with the cubes' other caches.
 
 ## Requests from web pages
 

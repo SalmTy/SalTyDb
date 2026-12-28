@@ -255,10 +255,10 @@ const APART: usize = 4;
 const AT_ONCE: usize = 1024;
 
 /// The entries of whole sets of groups that are kept, at most, as times
-/// the rights stored. (Sets of many groups in common have much the same
-/// rights, each set its own copy: ten sets asking in turn need several
-/// times the rights stored, or each finds its own just given up.)
-const SETS_KEPT: usize = 8;
+/// the rights stored. (No set has more than those, so some thirty sets
+/// asking in turn find their own, whichever they are: with less room each
+/// would find its own just given up.)
+const SETS_KEPT: usize = 32;
 
 /// Every stored right of a security cube, by group.
 #[derive(Debug, Default)]
@@ -270,8 +270,9 @@ struct ByGroup {
     groups: Vec<(ElementId, usize)>,
     keys: Vec<ElementId>,
     levels: Vec<Level>,
-    /// The tables of the large groups asked about so far.
-    tables: parking_lot::Mutex<FxHashMap<ElementId, Arc<Table>>>,
+    /// The tables of the large groups asked about so far. (Who comes while
+    /// one is made waits for it: that takes no longer than making another.)
+    tables: parking_lot::Mutex<FxHashMap<ElementId, Arc<OnceLock<Arc<Table>>>>>,
 }
 
 /// Goes over the stored rights of a security cube: the place, the group and
@@ -345,13 +346,21 @@ impl ByGroup {
 
     /// A large group's table, made for the first who asks.
     fn table(&self, group: ElementId, range: std::ops::Range<usize>) -> Arc<Table> {
-        if let Some(table) = self.tables.lock().get(&group) {
-            return table.clone();
-        }
-        let mut entries = Entries::default();
-        self.add(range, &mut entries);
-        let made = Arc::new(Table::of(self.picked, entries));
-        self.tables.lock().entry(group).or_insert(made).clone()
+        let table = self.tables.lock().entry(group).or_default().clone();
+        let made = table.get_or_init(|| {
+            work::gathered(range.len());
+            let mut entries = Entries::default();
+            self.add(range, &mut entries);
+            Arc::new(Table::of(self.picked, entries))
+        });
+        made.clone()
+    }
+
+    /// Whether the large ones among some groups have their tables.
+    fn made(&self, groups: &[ElementId]) -> bool {
+        let tables = self.tables.lock();
+        let made = |g: &ElementId| tables.get(g).is_some_and(|t| t.get().is_some());
+        groups.iter().all(|g| self.range(*g).len() < LARGE || made(g))
     }
 
     /// The rights of some groups (`groups` names each once).
@@ -395,7 +404,7 @@ impl ByGroup {
         self.groups.capacity() * std::mem::size_of::<(ElementId, usize)>()
             + self.keys.capacity() * 4
             + self.levels.capacity()
-            + self.tables.lock().values().map(|t| t.bytes()).sum::<usize>()
+            + self.tables.lock().values().filter_map(|t| t.get()).map(|t| t.bytes()).sum::<usize>()
     }
 }
 
@@ -520,7 +529,8 @@ impl Drop for Reading<'_> {
 }
 
 /// The stored rights of `groups` in `sec` where they are kept and at hand,
-/// for a request that has asked nothing yet.
+/// for a request that has asked nothing yet. (How much it will ask is not
+/// known: a large group's table is not made for it.)
 pub(super) fn at_hand(sec: &Cube, groups: &[ElementId]) -> Option<Arc<GroupRights>> {
     let version = current(sec)?;
     let set = named(groups);
@@ -533,7 +543,7 @@ pub(super) fn at_hand(sec: &Cube, groups: &[ElementId]) -> Option<Arc<GroupRight
             sec.used();
             return Some(rights);
         }
-        let by_group = slot.by_group.clone().filter(|b| b.at_once(&set))?;
+        let by_group = slot.by_group.clone().filter(|b| b.at_once(&set) && b.made(&set))?;
         slot.used += 1;
         by_group
     };
@@ -862,12 +872,14 @@ mod tests {
             Arc::new(GroupRights::of(1, entries))
         };
         // (Room for 4,000: each takes 900 and some.)
+        const STORED: usize = 4000 / SETS_KEPT;
+        assert_eq!(STORED, 125);
         for g in 0..4 {
-            slot.keep(named(&[g, 9]), &rights(900), 500);
-            slot.keep(named(&[g, 9]), &rights(900), 500);
+            slot.keep(named(&[g, 9]), &rights(900), STORED);
+            slot.keep(named(&[g, 9]), &rights(900), STORED);
         }
         assert!(slot.find(&named(&[9, 0])).is_some());
-        slot.keep(vec![7], &rights(900), 500);
+        slot.keep(vec![7], &rights(900), STORED);
         let held = |slot: &Slot| {
             let mut held: Vec<ElementId> = slot.sets.keys().map(|s| s[0]).collect();
             held.sort_unstable();
@@ -875,7 +887,7 @@ mod tests {
         };
         assert_eq!(held(&slot), [0, 2, 3, 7]);
         assert_eq!(slot.held, 4 * 916 + 3 * 2 + 1);
-        slot.keep(vec![8], &rights(5000), 500);
+        slot.keep(vec![8], &rights(5000), STORED);
         assert_eq!((held(&slot), slot.held), (vec![8], 5017));
     }
 

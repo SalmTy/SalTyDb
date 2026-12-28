@@ -432,8 +432,49 @@ fn one_cell_among_many_rights_is_read_by_itself() {
     assert_eq!((one.passes, one.gathered, one.cells), (0, 0, 12), "{one:?}");
     // One who goes on asking has them put in order, for the others too.
     assert_eq!(done(|| assert_eq!(asks(&db, &["g20".into()], 200), (true, 0))).passes, 1);
-    let kept = done(|| assert_eq!(asks(&db, &["g21".into()], 200), (true, 0)));
-    assert_eq!((kept.passes, kept.cells), (0, 0), "{kept:?}");
+    let kept = done(|| assert_eq!(asks(&db, &["g20".into()], 200), (true, 0)));
+    assert_eq!((kept.passes, kept.cells, kept.gathered), (0, 0, 0), "{kept:?}");
+    // In order by group, one cell is still read by itself: the table of a
+    // group's many rights is made for who asks about many.
+    let one = done(|| {
+        for g in 21..30 {
+            assert_eq!(asks(&db, &[format!("g{g}")], 1), (true, 0));
+        }
+    });
+    assert_eq!((one.passes, one.gathered, one.cells), (0, 0, 9), "{one:?}");
+    let many = done(|| assert_eq!(asks(&db, &["g21".into()], 200), (true, 0)));
+    assert_eq!((many.passes, many.gathered), (0, (ITEMS * KINDS) as u64), "{many:?}");
+    assert_eq!(done(|| assert_eq!(asks(&db, &["g21".into()], 1), (true, 0))).cells, 0);
+}
+
+/// Users of one large group who ask at the same moment: its table is made
+/// once, the others take it.
+#[test]
+fn a_large_groups_table_is_made_once_for_all_who_ask_together() {
+    let _turn = turn();
+    const GROUPS: usize = 40;
+    const TOGETHER: usize = 8;
+    let dir = tempfile::tempdir().unwrap();
+    let db = made(dir.path(), GROUPS);
+    stocked(&db, 0..GROUPS, |_| (0..ITEMS).flat_map(|i| (0..KINDS).map(move |k| (i, k, "NONE"))).collect());
+    // (One pass for eight groups; then all of them in order.)
+    let eight: Vec<String> = (0..8).map(|g| format!("g{g}")).collect();
+    asks(&db, &eight, ITEMS * KINDS);
+    asks(&db, &["g8".into()], ITEMS * KINDS);
+    let start = std::sync::Barrier::new(TOGETHER);
+    let made = done(|| {
+        std::thread::scope(|s| {
+            for _ in 0..TOGETHER {
+                s.spawn(|| {
+                    for g in 9..GROUPS {
+                        start.wait();
+                        assert_eq!(asks(&db, &[format!("g{g}")], ITEMS * KINDS), (true, 0));
+                    }
+                });
+            }
+        });
+    });
+    assert_eq!((made.passes, made.gathered), (0, ((GROUPS - 9) * ITEMS * KINDS) as u64), "{made:?}");
 }
 
 /// Users in one group of many rights and a small one of their own: whether
@@ -467,21 +508,25 @@ fn what_everybody_has_is_not_gone_over_for_each_user() {
 
 /// Users in ten sets of many groups each ask in turn: what a set has is put
 /// together for the first of them, of large groups as of small ones, and of
-/// two large ones what they hide together is told once.
+/// two large ones what they hide together is told once. So it is of thirty
+/// sets whose groups have their rights at places of their own, each set
+/// with three quarters of all.
 #[test]
 fn what_takes_long_to_put_together_is_kept_for_the_set() {
     let _turn = turn();
-    const SETS: usize = 10;
-    // The rights of each group, and the groups of each set.
-    for (rights, groups, of) in [(300, 40, 30), (150, 40, 30), (1500, 11, 2)] {
+    // The rights of each group, the groups, those of each set, and the sets.
+    for (rights, groups, of, sets) in
+        [(300, 40, 30, 10), (150, 40, 30, 10), (1500, 11, 2, 10), (ITEMS * KINDS / 40, 40, 30, 30)]
+    {
         let dir = tempfile::tempdir().unwrap();
         let db = made(dir.path(), groups);
         stocked(&db, 0..groups, |g| {
-            let place = |n: usize| (n * 7 + g * 31) % (ITEMS * KINDS);
+            let apart = sets > 10;
+            let place = |n: usize| if apart { g * rights + n } else { (n * 7 + g * 31) % (ITEMS * KINDS) };
             (0..rights).map(|n| (place(n) / KINDS, place(n) % KINDS, "NONE")).collect()
         });
         let in_turn = || {
-            for s in 0..SETS {
+            for s in 0..sets {
                 let set: Vec<String> = (0..of).map(|n| format!("g{}", (s + n) % groups)).collect();
                 assert!(asks(&db, &set, ITEMS * KINDS).0);
             }
