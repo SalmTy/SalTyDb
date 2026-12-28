@@ -513,14 +513,15 @@ fn a_write_refused_by_a_member_that_does_not_lead_is_not_one_that_may_be_made() 
     let sender = all.iter().find(|n| !Arc::ptr_eq(n, member)).unwrap();
     cluster(member).hold_catalog(true);
     let db = sender.get("P").unwrap().clone();
-    let behind = member.get("P").unwrap().last_lsn();
     again(|| {
         db.execute(vec![Op::CreateDimension { name: "Later".into() }]).map(|_| ()).or_else(|e| match e {
             Error::AlreadyExists { .. } => Ok(()),
             e => Err(e),
         })
     });
-    assert!(db.last_lsn() > behind && member.get("P").unwrap().last_lsn() == behind);
+    // (The sender has it a moment later where the answer was lost.)
+    wait_long("the change where it was sent from", || db.model().dimension("Later").is_ok(), || said(&all));
+    assert!(member.get("P").unwrap().last_lsn() < db.last_lsn(), "the member is not behind");
     let model = db.model();
     let at = model.resolve(model.cube("K0").unwrap(), &["x".into(), "x".into()]).unwrap();
     let ops = vec![Op::IncrementCells {

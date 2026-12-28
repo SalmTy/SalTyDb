@@ -448,7 +448,9 @@ fn a_cube_moved_between_shards_under_writers_keeps_every_write() {
     let last = writers(&nodes, "K0", 3000, move |nodes| {
         let began = Instant::now();
         for k in 0.. {
-            if began.elapsed() > Duration::from_millis(3000) {
+            // (Three at least, however long each takes on a busy machine.)
+            let enough = made.load(Ordering::Relaxed) >= 3;
+            if began.elapsed() > Duration::from_secs(if enough { 3 } else { 60 }) {
                 break;
             }
             let from = nodes[0].db().model().cube("K0").unwrap().shard();

@@ -234,7 +234,7 @@ const LONGER: &str = "b is lost for good and the last changes may be missing";
 /// Node `me`'s folder of database P, as the machine's power cut leaves it.
 fn kept(nodes: &Nodes, me: &str, name: &str) -> std::path::PathBuf {
     let to = nodes.dir.path().join(name);
-    adding_tests::copied(&nodes.folder(me, "P"), &to);
+    adding_tests::copied_running(&nodes.folder(me, "P"), &to);
     to
 }
 

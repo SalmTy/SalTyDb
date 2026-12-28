@@ -366,13 +366,29 @@ fn a_number_given_is_not_given_again() {
 
 /// A folder and all in it copied.
 pub(super) fn copied(from: &std::path::Path, to: &std::path::Path) {
-    std::fs::create_dir_all(to).unwrap();
-    for e in std::fs::read_dir(from).unwrap().flatten() {
+    copy(from, to).unwrap();
+}
+
+/// [`copied`] of the folder of a node that runs: begun again where a file it
+/// was to copy has gone meanwhile (a log let go of, one written under another
+/// name first).
+pub(super) fn copied_running(from: &std::path::Path, to: &std::path::Path) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while let Err(e) = copy(from, to) {
+        assert!(e.kind() == std::io::ErrorKind::NotFound && Instant::now() < deadline, "{e}");
+        std::fs::remove_dir_all(to).unwrap();
+    }
+}
+
+fn copy(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for e in std::fs::read_dir(from)?.flatten() {
         match e.path().is_dir() {
-            true => copied(&e.path(), &to.join(e.file_name())),
-            false => drop(std::fs::copy(e.path(), to.join(e.file_name())).unwrap()),
+            true => copy(&e.path(), &to.join(e.file_name()))?,
+            false => drop(std::fs::copy(e.path(), to.join(e.file_name()))?),
         }
     }
+    Ok(())
 }
 
 /// The numbers a group's member on a node counts.

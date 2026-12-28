@@ -24,7 +24,7 @@ fn set(db: &Database, region: &str, v: f64) {
 
 /// A database whose shard another node leads (as this node sees it).
 fn held_elsewhere(dir: &Path) -> (Arc<Database>, Arc<Led>) {
-    let db = region_with(dir, true, |c| c.engine.lock_wait_seconds = 1);
+    let db = region(dir, true);
     let led = Led::of(&db, false);
     (db, led)
 }
@@ -271,27 +271,29 @@ fn a_write_comes_after_what_was_committed_before_it() {
         fn execute_as(&self, d: &str, s: Option<u32>, ops: Vec<Op>, h: &Holder) -> Result<RemoteExecuted> {
             self.led.execute_as(d, s, ops, h)
         }
+        // (Its resolver ends nothing it finds prepared, as it does after five
+        // seconds: the write that waits has it done.)
+        fn serves_reads(&self, _: &str, _: u32) -> bool {
+            std::thread::current().name() != Some("saltydb-resolve")
+        }
         fn follow_catalog(&self, _: &str) {
             if let Some(txid) = self.decided.lock().take() {
                 decide(&self.led.db(), &txid);
             }
         }
-        forward!(led: lock_cube unlock_cube renew_cube cube_cells cube_cell_count shard_applied_everywhere read_cells serves_reads leader_committed leaf_cells);
+        forward!(led: lock_cube unlock_cube renew_cube cube_cells cube_cell_count shard_applied_everywhere read_cells leader_committed leaf_cells);
     }
     for behind in [false, true] {
         for (how, then) in [("plain", 20.0), ("increment", 16.0), ("two phases", 20.0)] {
             let dir = tempfile::tempdir().unwrap();
-            // (Less than the five seconds after which the shard's leader ends
-            // what it finds prepared.)
-            let db = region_with(dir.path(), true, |c| c.engine.lock_wait_seconds = 3);
+            let db = region_with(dir.path(), true, |c| c.engine.lock_wait_seconds = 20);
             let txid = db.prepare_without_decision("Sales", &to_north(&db, 11.0)).unwrap();
             if !behind {
                 decide(&db, &txid);
             }
-            db.set_remote(Arc::new(Late {
-                led: Led::of(&db, true),
-                decided: parking_lot::Mutex::new(behind.then_some(txid)),
-            }));
+            let late =
+                Arc::new(Late { led: Led::of(&db, true), decided: parking_lot::Mutex::new(behind.then_some(txid)) });
+            db.set_remote(late.clone());
             match how {
                 "plain" => set(&db, "North", 20.0),
                 "increment" => {

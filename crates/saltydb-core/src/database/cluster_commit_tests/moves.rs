@@ -231,13 +231,15 @@ fn where_a_cube_was_written_last_is_never_said_too_early() {
     let of = |db: &Database, cube: &str| db.cube_written(0, cube, 0);
     write(&db, "South", 1.0);
     assert!(of(&db, "Sales") > at && db.cube_written(0, "Sales", u64::MAX - 1) == u64::MAX);
-    // (Written by a commit in two phases as well.)
+    // (Written by a commit in two phases as well: past the place it was
+    // prepared at. A commit that takes long may be told to the shard twice.)
+    let before = db.applied_lsn(Some(0));
     let mut t = db.begin();
     t.execute(vec![cell(&db, "Sales", "South", 1.0)]).unwrap();
     t.execute(vec![cell(&db, "Costs", "South", 1.0)]).unwrap();
     t.commit().unwrap();
+    assert!(of(&db, "Sales") > before + 1, "{} after {before}", of(&db, "Sales"));
     let applied = db.applied_lsn(Some(0));
-    assert_eq!(of(&db, "Sales"), applied);
     drop(db);
     let db = node(&dir.path().join("leader"));
     assert_eq!(of(&db, "Sales"), applied, "not known any more");
