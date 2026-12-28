@@ -496,7 +496,15 @@ fn runs_that_clear_cubes_while_a_node_is_lost_are_whole() {
     let [a, c] = &all[..] else { unreachable!() };
     let over = AtomicBool::new(false);
     let done = [const { AtomicU64::new(0) }; 2];
+    /// Ends the runs, also where the test fails (which waited for them for ever).
+    struct Ends<'a>(&'a AtomicBool);
+    impl Drop for Ends<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
     std::thread::scope(|s| {
+        let ends = Ends(&over);
         let runs = |node, cubes: Vec<&str>, i: usize| {
             let node: &Node = node;
             let cubes: Vec<String> = cubes.into_iter().map(String::from).collect();
@@ -514,7 +522,13 @@ fn runs_that_clear_cubes_while_a_node_is_lost_are_whole() {
                             done.fetch_add(1, Ordering::AcqRel);
                         }
                         Ok(o) => assert_eq!(o.status, Status::Aborted, "{:?}", o.log),
-                        Err(e) => assert!(matches!(e, Error::Cluster { .. }), "{e}"),
+                        // (Refused too where the node was declared lost as it ran.)
+                        Err(e) => {
+                            assert!(
+                                e.of_the_cluster() || e.to_string().contains("nothing of the work is written"),
+                                "{e}"
+                            )
+                        }
                     }
                     ended += 1;
                     std::thread::sleep(Duration::from_millis(5));
@@ -537,7 +551,7 @@ fn runs_that_clear_cubes_while_a_node_is_lost_are_whole() {
         std::thread::sleep(Duration::from_secs(1));
         declare(a, 2, SENTENCE).unwrap_or_else(|e| panic!("{}", e.message));
         more("writes after it");
-        over.store(true, Ordering::Release);
+        drop(ends);
         let (two, one) = (two.join().unwrap(), one.join().unwrap());
         two_copies_each(&[a, c], &["P"], &[1, 3]);
         let read = |n: &Node, k: &str| match again(|| n.get("P").unwrap().read_cell(k, &["x".into(), "x".into()])) {
