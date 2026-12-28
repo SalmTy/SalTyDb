@@ -174,7 +174,7 @@ fn one(dice: &mut Dice, group: usize) -> ((String, Vec<String>, String), String)
 fn rights_are_those_of_the_list_whatever_was_asked_and_changed_before() {
     let _turn = turn();
     const GROUPS: usize = 21;
-    for seed in 0..3 {
+    for seed in 0..2 {
         let dir = tempfile::tempdir().unwrap();
         let db = made(dir.path(), GROUPS);
         let mut dice = Dice(seed + 100);

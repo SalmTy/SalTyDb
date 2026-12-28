@@ -186,18 +186,10 @@ impl GroupRights {
         }
         // (One group's is made up for by another's at the same place.)
         self.tables.iter().filter(|t| below(t)).any(|t| {
+            let all: Vec<usize> = (0..t.present.len().max(1)).collect();
             let mut found = false;
             t.for_each(|key, level| {
-                let positions = [0, 1, 2, 3, 4, 5, 6, 7];
-                let own: Vec<usize>;
-                let positions = match positions.get(..key.len()) {
-                    Some(p) => p,
-                    None => {
-                        own = (0..key.len()).collect();
-                        &own
-                    }
-                };
-                found = found || level < need && self.level(positions, key).is_some_and(|l| l < need);
+                found = found || level < need && self.level(&all, key).is_some_and(|l| l < need);
             });
             found
         })
