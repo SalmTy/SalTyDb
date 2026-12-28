@@ -505,7 +505,7 @@ FROM [Sales]
   dimension has no member there: the cell is empty, unless the tuple names a member of the
   dimension, and conditions within the tuple read nothing of it. (With
   `Security.HideUnknownMembers` a name that is no element there is answered the same way, in
-  dimensions with element security there.)
+  dimensions with element security there and in `}Clients`.)
 * `CurrentMember` and the other functions inside the tuple work on the other database's
   hierarchies, starting from those current members.
 * Naming the query's own database is the same as `[cube].(...)`.

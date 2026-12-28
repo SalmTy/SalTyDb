@@ -486,6 +486,66 @@ fn an_operations_administrator_manages_no_users_groups_or_backups() {
     for path in ["AuditLogEntries", "Sessions", "Threads", "StaticConfiguration"] {
         s.get("op", path).ok();
     }
+    // It ends sessions by their numbers: another user is not there for it.
+    let theirs = s.session("u1", "pw");
+    let alive = |cookie: &str| s.with(cookie, "GET", "ActiveUser", Value::Null).status == 200;
+    assert_eq!(s.by("op", "POST", &act("Users('u1')", "Disconnect"), Value::Null).status, 404);
+    assert!(alive(&theirs));
+    let listed = s.get("op", "Sessions?$expand=User").ok().body.clone();
+    for one in listed["value"].as_array().unwrap().iter().filter(|x| x["User"]["Name"] == "u1") {
+        s.by("op", "POST", &act(&format!("Sessions({})", one["ID"]), "Close"), Value::Null).ok();
+    }
+    assert!(!alive(&theirs));
+    s.user("both", &["OperationsAdmin", "SecurityAdmin"]);
+    let theirs = s.session("u1", "pw");
+    s.by("both", "POST", &act("Users('u1')", "Disconnect"), Value::Null).ok();
+    assert!(!alive(&theirs));
+}
+
+/// Without `}CubeSecurity` a security administrator reads and writes the
+/// cells of the model as anyone does; with it, it reads them masked.
+#[test]
+fn a_security_administrators_values_are_masked_where_there_is_cube_security() {
+    let s = started();
+    s.user("sa", &["SecurityAdmin"]);
+    let at = [("A", "a"), ("M", "v")];
+    assert_eq!(s.cell_of("sa", "C", &at), json!(10));
+    s.write("sa", "C", &["a", "v"], 11).ok();
+    assert_eq!(s.cell("a", "v"), json!(11));
+    s.rights("}CubeSecurity", "G1", "C:WRITE");
+    assert_eq!(s.cell_of("sa", "C", &at), Value::Null);
+    s.write("sa", "C", &["a", "v"], 12).refused(400, "67");
+    assert_eq!(s.cell("a", "v"), json!(11));
+}
+
+/// Without `}CubeSecurity`: the security cubes, and the attributes of
+/// users and groups, to the administrators alone (read-only to a data
+/// administrator); the other control cubes read by everybody.
+#[test]
+fn the_control_cubes_without_cube_security_are_read_but_those_of_security() {
+    let s = started();
+    s.user("da", &["DataAdmin"]);
+    s.attribute("A", "Colour", "String");
+    s.attribute("}Clients", "Desk", "String");
+    let (colours, desks) = ("}ElementAttributes_A", "}ElementAttributes_}Clients");
+    for (cube, at) in [("}ClientGroups", ["u1", "G1"]), ("}ClientProperties", ["u1", "STATUS"])] {
+        assert_eq!((s.get("u1", &at_cube(cube)).status, s.get("da", &at_cube(cube)).status), (404, 200), "{cube}");
+        assert!([400, 404].contains(&s.write("u1", cube, &at, "").status), "{cube}");
+        s.write("da", cube, &at, "").refused(400, "285");
+    }
+    s.user("sa", &["SecurityAdmin"]);
+    s.user("both", &["DataAdmin", "SecurityAdmin"]);
+    s.put(desks, &["da", "Desk"], "hers");
+    for who in ["da", "sa", "u1"] {
+        s.write(who, desks, &["u1", "Desk"], "x").refused(400, "285");
+    }
+    s.write("both", desks, &["u1", "Desk"], "4").ok();
+    // (Of the users, those each sees.)
+    let shown = "SELECT {[}ElementAttributes_}Clients].[Desk]} ON 0, {[}Clients].[u1], [}Clients].[da]} ON 1 FROM [}ElementAttributes_}Clients]";
+    assert_eq!((s.grid("u1", shown), s.grid("sa", shown)), (vec![json!("4")], vec![json!("4"), json!("hers")]));
+    s.get("u1", &at_cube(colours)).ok();
+    s.write("u1", colours, &["a", "Colour"], "x").refused(400, "285");
+    s.write("da", colours, &["a", "Colour"], "x").ok();
 }
 
 #[test]

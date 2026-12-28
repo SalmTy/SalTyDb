@@ -336,4 +336,27 @@ fn the_names_that_still_show_are_those_documented() {
     assert_eq!(copy("nobody").status, 404);
     copy(ADMIN).refused(400, "63");
     copy("u3").ok();
+    // Who is signed in, and who did what, to who runs the server's work.
+    s.sign_in("u2", "pw").ok();
+    let tells = |who: &str, path: &str| s.get(who, path).text.contains("u2");
+    assert!(tells("oa", "Sessions?$expand=User") && tells("oa", "AuditLogEntries"));
+    assert!(tells("oa", "TransactionLogEntries") && !tells("u1", "Sessions?$expand=User"));
+    assert_eq!(s.names("oa", "Users"), ["oa"]);
+}
+
+/// Who writes the memberships does so in their own row alone: they make
+/// themselves an administrator, and nobody else.
+#[test]
+fn a_writer_of_the_memberships_reaches_their_own_row() {
+    let s = with_users();
+    s.rights("}CubeSecurity", "G1", "}ClientGroups:WRITE");
+    for (user, group, value) in [("u2", "ADMIN", "ADMIN"), (ADMIN, "ADMIN", ""), ("u2", "G1", "")] {
+        assert_eq!(s.write("u1", "}ClientGroups", &[user, group], value).status, 404, "{user} {group}");
+    }
+    let of = |who: &str, user: &str| s.names(who, &format!("Users('{user}')/Groups"));
+    assert_eq!((of(ADMIN, "u2"), of(ADMIN, ADMIN)), (vec!["G1".to_string()], vec!["ADMIN".to_string()]));
+    s.write("u1", "}ClientGroups", &["u1", "ADMIN"], "ADMIN").ok();
+    assert_eq!(of(ADMIN, "u1"), ["ADMIN", "G1"]);
+    // (An administrator now.)
+    s.write("u1", "}ClientGroups", &["u2", "ADMIN"], "ADMIN").ok();
 }

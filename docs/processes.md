@@ -597,5 +597,8 @@ Every running request and scheduled chore run is listed in `GET Threads`.
 * A cancelled chore stops before its next task.
 * Long MDX queries and consolidations stop too.
 
-Processes, chores and debugging require administrator rights. Inside a run,
-cell and element security is not checked.
+Making, changing, deleting and debugging processes and chores require administrator rights. Other
+users see and run those their groups have `READ` on in `}ProcessSecurity` and `}ChoreSecurity`
+([process security](security.md#process-security)). Inside a run, cell and element security is not
+checked: whoever may run a process does all it does, but for changes of security, which need its
+`HasSecurityAccess`.

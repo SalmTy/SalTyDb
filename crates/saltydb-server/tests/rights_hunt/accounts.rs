@@ -237,6 +237,24 @@ fn memberships_loaded_at_once_follow_the_rights_of_each() {
     assert_eq!(groups_of(&s, "u1"), ["DataAdmin", "G1"]);
 }
 
+/// Of the attribute cubes, those of the users and of the groups are kept
+/// from a session signed in long ago, their definitions too.
+#[test]
+fn attributes_of_users_need_the_credentials_given_lately() {
+    let s = started_with(|d| d.security.reauth_minutes = 5);
+    s.attribute("A", "Colour", "String");
+    s.attribute("}Clients", "Desk", "String");
+    let desks = "}ElementAttributes_}Clients";
+    s.put(desks, &["u1", "Desk"], "4");
+    s.registry.age_sign_ins(std::time::Duration::from_secs(600));
+    let late = |r: Answer| assert!(r.status == 401 && r.text.contains("ReauthMinutes"), "{} {}", r.status, r.text);
+    late(s.write(ADMIN, desks, &["u1", "Desk"], "5"));
+    late(s.by(ADMIN, "PATCH", &at_cube(desks), json!({ "Rules": "" })));
+    let more = json!({ "Name": "More", "Type": "String" });
+    late(s.by(ADMIN, "POST", &format!("{}/ElementAttributes", hier("}Groups")), more));
+    s.put("}ElementAttributes_A", &["a", "Colour"], "red");
+}
+
 // ----- the same inside a change set of a `$batch` -----
 
 #[test]

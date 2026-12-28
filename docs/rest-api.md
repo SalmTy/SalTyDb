@@ -508,7 +508,7 @@ may read their own user. Changes need `ADMIN` or `SecurityAdmin` (else `400`, co
 | `POST Users` | `{"Name", "Password", "FriendlyName", "Enabled", "Groups@odata.bind": ["Groups(g)"]}` |
 | `PATCH Users(u)` | Change `Password`, `FriendlyName`, `Enabled`; `Groups@odata.bind` replaces the memberships |
 | `DELETE Users(u)/Groups?$id=Groups(g)` | Takes the user out of that group (`204`; `404` when not in it) |
-| `POST Users(u)/tm1.Disconnect` | Ends every session of the user (`204`); operations administrators only |
+| `POST Users(u)/tm1.Disconnect` | Ends every session of the user (`204`): for `ADMIN`, and who is in both `OperationsAdmin` and `SecurityAdmin`. To an operations administrator alone another user is not there (`404`): it ends their sessions one by one, `POST Sessions(n)/tm1.Close` |
 | `DELETE Users(u)` | |
 | `GET Groups`, `GET Groups(g)` | `Name`; navigation `Users`. `ADMIN` and `SecurityAdmin` are shown all of them, everybody else (`DataAdmin` too) the groups they are in |
 | `POST Groups`, `DELETE Groups(g)` | Built-in groups cannot be deleted |
@@ -566,7 +566,11 @@ the reference server, so a process reads it as a file.
   * At creation it gets `asciiDecimalSeparator`, `asciiQuoteCharacter`,
     `asciiThousandSeparator` and `dataSourceNameForClient` defaults.
 * **Parameters.** A parameter without `Type` takes the type of its `Value`.
-* **Administrator only.** All process requests need administrator rights.
+* **Who may.** Users outside `ADMIN` see and run the processes for which one of their groups has
+  `READ` in `}ProcessSecurity`, and find no other (`404`); so too the chores of `}ChoreSecurity`. Making,
+  changing, deleting and debugging them, running or compiling one that is not kept
+  (`ExecuteProcess`, `ExecuteProcessWithReturn`, `CompileProcess`) and the error logs need `ADMIN`
+  ([process security](security.md#process-security)).
 
 | `GET` / `POST Chores`, `GET` / `PATCH` / `DELETE Chores('c')` | Chores: `Name`, `StartTime`, `DSTSensitive`, `Active`, `ExecutionMode`, `Frequency`, `Tasks` (`Step`, `Process@odata.bind`, `Parameters`); `$expand=Tasks($expand=Process)`. A `PATCH`, `tm1.Activate`, `tm1.Deactivate` and `tm1.SetServerLocalStartTime` change only what they give (tasks given are appended), on the chore as it is when the change lands |
 | `GET Chores('c')/Tasks`, `Chores('c')/Tasks(n)`, `Chores('c')/Tasks/$count` | A chore's tasks (`$expand=Process`, `Chore` or `*`) and how many |
