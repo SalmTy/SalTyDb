@@ -5,7 +5,8 @@
 //! helper: every user in a group of their own (nothing of a user's rights
 //! is another's too) and the users in ten sets of groups; as many rights
 //! are stored in the one as in the other. (And in a third, each user in
-//! thirty of forty groups, by ten sets.)
+//! thirty of forty groups, by ten sets; in a fourth, each in a group of
+//! their own and all in one with rights on nearly every cell.)
 //!
 //! Beside each time is what was counted (`security::work`): passes over a
 //! cube's texts and the texts they went over, rights read one by one, the
@@ -17,8 +18,8 @@
 //! Sizes: `SALTYDB_RIGHTS_USERS` (5,000), `SALTYDB_RIGHTS_SESSIONS` (500
 //! of them signed in), `SALTYDB_RIGHTS_ELEMENTS` (20,000),
 //! `SALTYDB_RIGHTS_EXPANDED` (2: the groups `Groups?$expand=Users` is
-//! asked for; at some 2 s a group when this was written, all 5,000 of the
-//! first model would have taken hours), `SALTYDB_RIGHTS_WRITES` (40: rights
+//! asked for; at 0.7 to 2 s a group when this was written, all 5,000 of
+//! the first model would have taken an hour or more), `SALTYDB_RIGHTS_WRITES` (40: rights
 //! written, and memberships, with one request after each).
 
 use std::alloc::{GlobalAlloc, Layout};
@@ -113,12 +114,14 @@ enum Shape {
     Sets,
     /// Each in thirty groups of forty, and in `everyone`: ten sets.
     Broad,
+    /// As `Own`, and `everyone` has a right on nine cells in ten too.
+    Large,
 }
 
 impl Shape {
     fn groups(self, users: usize) -> usize {
         match self {
-            Shape::Own => users,
+            Shape::Own | Shape::Large => users,
             Shape::Sets => SETS,
             Shape::Broad => BROAD.0,
         }
@@ -127,7 +130,7 @@ impl Shape {
     /// The groups of a user but `everyone`, of `groups`.
     fn of(self, user: usize, groups: usize) -> Vec<usize> {
         match self {
-            Shape::Own | Shape::Sets => vec![user % groups],
+            Shape::Own | Shape::Sets | Shape::Large => vec![user % groups],
             Shape::Broad => (0..BROAD.1).map(|n| (user % SETS * 3 + n) % groups).collect(),
         }
     }
@@ -246,12 +249,15 @@ fn fill(db: &Database, shape: Shape, s: &Sizes, secured: bool) {
         rights.push((vec![items[(nth * 3 + g * 7) % s.elements], groups[g]], "WRITE"));
     }
     texts(db, "}ElementSecurity_Item", rights);
+    let of_all = (0..s.elements * MONTHS).filter(|c| shape == Shape::Large && c / MONTHS % 10 != 9);
+    let of_all = of_all.map(|c| (vec![items[c / MONTHS], months[c % MONTHS], everyone], "READ"));
     let cells = (0..s.users * 14)
         .map(|k| {
             let (g, nth) = ((k / 14) % groups.len(), (k / 14) / groups.len() * 14 + k % 14);
             let cell = (nth * 7 + g * 11) % (1000 * MONTHS);
             (vec![items[cell / MONTHS], months[cell % MONTHS], groups[g]], if k % 2 == 0 { "NONE" } else { "READ" })
         })
+        .chain(of_all)
         .collect();
     texts(db, "}CellSecurity_Sales", cells);
 }
@@ -306,8 +312,8 @@ fn measure(label: &str, runs: usize, mut f: impl FnMut()) -> work::Work {
     let w = done.0;
     println!("{label}: {:.3}ms, {:.1} KB allocated", best.as_secs_f64() * 1e3, done.1 as f64 / 1e3);
     println!(
-        "{label}: Stats {{ passes: {}, entries: {}, reads: {}, elements: {}, cells: {} }}",
-        w.passes, w.entries, w.reads, w.elements, w.cells
+        "{label}: Stats {{ passes: {}, entries: {}, reads: {}, elements: {}, cells: {}, gathered: {} }}",
+        w.passes, w.entries, w.reads, w.elements, w.cells, w.gathered
     );
     w
 }
@@ -470,7 +476,9 @@ fn rights_of(shape: Shape) {
     let secured = format!("SELECT [Month].[Month].Members ON 0, {{{first}}} ON 1 FROM [Sales]");
     let cold = measure("a grid of secured cells, for the first time", 1, || assert!(grid(one, &secured) > 0));
     let warm = measure("a grid of secured cells, again", 3, || assert!(grid(one, &secured) > 0));
-    assert!(cold != warm, "the first grid found the rights on its cells made already");
+    // (Of the many rights of the fourth model a grid reads those of its cells,
+    // the second as the first.)
+    assert!(cold != warm || shape == Shape::Large, "the first grid found the rights on its cells made already");
     let filter = "SELECT {FILTER([Item].[Item].Members, [Sales].([Month].[Month].[m0]) > 900)} ON 0 FROM [Sales] \
                   WHERE ([Month].[Month].[m0])";
     measure("a filter of the secured dimension", 3, || assert!(grid(one, filter) > 0));
@@ -493,6 +501,17 @@ fn rights_of(shape: Shape) {
     };
     measure("a grid of secured cells, every session in turn after one right was written", 1, in_turn);
     measure("a grid of secured cells, every session in turn again", 1, in_turn);
+    let single = "SELECT {[Month].[Month].[m0]} ON 0, {[Item].[Item].[i900]} ON 1 FROM [Sales]";
+    let one_cell_each = || {
+        for c in &sessions {
+            assert_eq!(grid(c, single), 1);
+        }
+    };
+    measure("one secured cell, every session in turn", 3, one_cell_each);
+    right("READ");
+    grid(one, &secured);
+    measure("one secured cell, every session in turn after one right was written and a grid", 1, one_cell_each);
+    right("WRITE");
     let mut last = false;
     measure("a grid of secured cells and a listing of the elements, one right written before each", 1, || {
         for c in sessions.iter().cycle().take(s.writes) {
@@ -608,6 +627,14 @@ fn rights_with_ten_sets_of_groups() {
 #[ignore = "performance measurement"]
 fn rights_with_users_of_many_groups() {
     rights_of(Shape::Broad);
+}
+
+/// 5,000 users, each in a group of their own and all in one that has rights
+/// on nearly every cell.
+#[test]
+#[ignore = "performance measurement"]
+fn rights_with_a_large_group_of_everybody() {
+    rights_of(Shape::Large);
 }
 
 /// Queries of which the first tuples are asked for, in a model without
