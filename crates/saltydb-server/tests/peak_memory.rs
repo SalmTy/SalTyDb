@@ -238,6 +238,35 @@ fn a_partition_of_a_cellset_holds_no_list_of_its_cells() {
     assert!(peak < cells * 8 / 2, "{peak} bytes held for {cells} cells");
 }
 
+/// The pieces of an answer that wait for a client slower than the server take
+/// what they hold: most took twice that, grown past their room by the last few
+/// bytes, and an answer read slowly was held in twice the memory (which failed
+/// the next test now and then, on a busy machine).
+#[test]
+fn an_answer_read_slowly_is_held_in_full_pieces() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let api = served();
+    let mdx = json!({ "MDX": "SELECT {[D].[D].Members} * {[M].[M].Members} ON 0, {[N].[N].Members} ON 1 FROM [C3]" });
+    let (status, v) = json_of("POST", api, "ExecuteMDX", Some(mdx));
+    assert_eq!(status, 201, "{v}");
+    let id = v["ID"].as_str().unwrap().to_string();
+    let url = format!("{api}/Cellsets('{id}')/{SCHEMA_ALIAS}.GetPartition(Begin=0,End=999999)?$select=Ordinal");
+    let ((), peak) = least_peak(|| {
+        let r = http::send("GET", &url, &[("Accept-Encoding", "identity")], None).unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+        let mut reader = r.into_body().into_reader();
+        let mut buf = [0u8; 1 << 14];
+        reader.read_exact(&mut buf).unwrap();
+        // (Everything between the two is full by then.)
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        while reader.read(&mut buf).unwrap() > 0 {}
+    });
+    println!("an answer read slowly: peak {:.2} MB", peak as f64 / MB);
+    // (Eight pieces wait, one is written and one is on its way, and the
+    // connection holds as many as fit in 0.4 MB, and the two ends' buffers.)
+    assert!(peak < 3 << 19, "{peak} bytes held");
+}
+
 /// A cellset's long axes are written as the response is sent: they were
 /// written into its head first, held until its last cell was sent.
 #[test]
@@ -819,13 +848,18 @@ fn cell_updates_are_read_as_they_come() {
 /// A request's body that comes in several pieces is put together in a block
 /// of the length the request states: grown as the pieces came, the block
 /// was up to twice the body, and was held so while the request was answered.
+/// (What the connection holds beside it is the same for a body of any length,
+/// up to 1.2 MB: the piece being taken and the one being read after it, 0.9 MB
+/// together where the server is slower than the client, and the client's two
+/// buffers. The body is long enough for an eighth of it to be more: of 9 MB
+/// it was not, and a busy machine failed the test.)
 #[test]
 fn a_request_body_is_held_in_a_block_of_its_length() {
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let api = served();
     // (Not valid JSON: refused as soon as it is read, so what is held at
     // most is the body as it was received.)
-    let body = vec![b'x'; 9 << 20];
+    let body = vec![b'x'; 17 << 20];
     let headers = [("Content-Type", "application/json")];
     let url = format!("{api}/Cubes('C')/{SCHEMA_ALIAS}.UpdateCells");
     let started = std::time::Instant::now();

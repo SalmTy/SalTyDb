@@ -1392,6 +1392,9 @@ impl http_body::Body for ChannelBody {
     }
 }
 
+/// Bytes in a chunk of a response that is written as it is sent.
+const CHUNK: usize = 1 << 16;
+
 /// Writes into a channel in chunks.
 struct ChannelWriter {
     tx: tokio::sync::mpsc::Sender<std::io::Result<axum::body::Bytes>>,
@@ -1400,17 +1403,21 @@ struct ChannelWriter {
 
 impl std::io::Write for ChannelWriter {
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        self.buf.extend_from_slice(data);
-        if self.buf.len() >= 1 << 16 {
+        // (What does not fit goes into the next chunk: a chunk that grew past
+        // its room by a few bytes took twice as much, and so did each of
+        // those that waited for the client.)
+        let taken = data.len().min(CHUNK - self.buf.len());
+        self.buf.extend_from_slice(&data[..taken]);
+        if self.buf.len() == CHUNK {
             self.flush()?;
         }
-        Ok(data.len())
+        Ok(taken)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
         if !self.buf.is_empty() {
             // (The next chunk starts with room for all of it.)
-            let chunk = axum::body::Bytes::from(std::mem::replace(&mut self.buf, Vec::with_capacity(1 << 16)));
+            let chunk = axum::body::Bytes::from(std::mem::replace(&mut self.buf, Vec::with_capacity(CHUNK)));
             self.tx.blocking_send(Ok(chunk)).map_err(|_| std::io::Error::other("client went away"))?;
         }
         Ok(())
@@ -1599,7 +1606,7 @@ fn response_from(
             let (tx, rx) = tokio::sync::mpsc::channel(8);
             compressed = coding;
             let write = move || {
-                let w = ChannelWriter { tx: tx.clone(), buf: Vec::with_capacity(1 << 16) };
+                let w = ChannelWriter { tx: tx.clone(), buf: Vec::with_capacity(CHUNK) };
                 let result = match coding {
                     Some(Coding::Gzip) => {
                         let mut z = Beside::new(Gzip(gzip(w)));

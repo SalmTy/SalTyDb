@@ -92,6 +92,7 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 - Clusters: a transaction over several shards that was aborted, as its node had stood still, and is then told to commit by that node is refused however many others were committed meanwhile. After more than 100,000 of them the abort was forgotten: the transaction's changes of the model were made without its cells, and it was answered as committed. The catalog keeps the latest 100,000 aborts beside the latest 100,000 commits.
 
 ### Faster
+- Tests: the memory a request's body takes is measured with a body of 17 MB: what the connection holds beside it is the same for any body, and was more than the test's margin for one of 9 MB on a busy machine.
 
 - Queries with large axes (crossjoins, zero-suppressed rows) no longer work out `DisplayInfo` and `DisplayInfoAbove` of every member: each is worked out for a request that shows it, once a cellset, and is that of the query. Since 0.9.0-beta.26 both were worked out for every axis, which made such queries 10 to 35% slower. Where they are shown, runs of leaves and an inner set repeated under every outer member take less work. (A query answered by another node of a cluster still works both out, to send them with the axes.)
 - Queries through a sandbox that show values alone no longer look for the cells changed there: the first reader of `Updateable` does, and is told what the sandbox had changed when the query ran, whatever was written, published or discarded since. Since 0.9.0-beta.26 every query through a sandbox went through all its changed cells of the cube (repeated totals took 4.6 ms where they took 0.3). What is kept for that reader is which cells came to be changed or stopped being since the query, however often they were written; it counts against `Server.CellsetMemoryMb` with the cellsets, the oldest of which go when the limit is passed.
@@ -103,6 +104,7 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 - Clusters: a commit over several shards, or of a model change with cells, takes the same time however many came before it. The catalog's list of decisions was copied whole for each: beside the 100,000 it keeps, a commit took 9.9 ms where the first ones took 0.6 (a node alone, without waiting for the disk).
 ## 0.9.0-beta.27
 
+- An answer that is written as it is sent (a large cellset, a listing) is held in pieces of 64 KB while the client is slower than the server. Most pieces took 128 KB, half of it unused. For a request of 1M cells whose client reads slowly, client and server of a test together held 2.1 MB and hold 1.2.
 **Before upgrading:** a data folder made by 0.9.0-beta.26 or earlier does not open with this version (checkpoint format 15, log version 7). Make the data folder again with this version.
 
 **Before upgrading:** the nodes of a cluster tell each other a wire version (3) first on every connection, and a node of 0.9.0-beta.26 or earlier tells none: it and a node of this version refuse each other. Stop every node of a cluster, install this version on each, and start them (a cluster is upgraded all at once).
