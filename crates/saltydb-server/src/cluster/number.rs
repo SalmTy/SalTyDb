@@ -157,9 +157,21 @@ fn check_folder(folder: &Path, me: Option<&str>) -> Result<Option<Place>> {
         Err(e) => return Err(Error::Config(format!("{}: {e}", raft.display()))),
     };
     groups.sort();
+    // (A server of no cluster may have gone on with the folder of a node of an
+    // earlier version, which could be done: told to make it again, it would
+    // have thrown away what was written since.)
+    let of_a_group = |e: std::io::Error| {
+        match (me, e.kind()) {
+        (None, ErrorKind::InvalidData) => Error::Config(format!(
+            "{e}. That is for the nodes of a cluster. No `Cluster` section is configured here: to go on with {} as a single server, with what was written to it as one, remove its `raft` folder. The last writes it was given as a cluster's node, acknowledged ones too, may be missing, and it cannot go back to the cluster",
+            folder.display()
+        )),
+        _ => refused(e),
+    }
+    };
     let mut kept = false;
     for group in &groups {
-        kept |= format_of(group).map_err(refused)?;
+        kept |= format_of(group).map_err(of_a_group)?;
     }
     let place: Option<Place> = read_kept(&raft.join(NODE_FILE)).map_err(refused)?;
     match (me, place) {

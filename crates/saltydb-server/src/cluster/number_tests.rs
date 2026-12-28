@@ -193,7 +193,14 @@ fn a_nodes_folder_without_a_number_to_read_is_refused_as_it_is() {
     for cfg in [&clustered, &alone] {
         let e = refused(cfg, dir.path());
         assert!(e.contains("is of format 6 and this version reads format 7"), "{e}");
+        assert_eq!(e.contains("remove its `raft` folder"), cfg.cluster.is_none(), "{e}");
     }
+    // (What the server that is no cluster's is told to do keeps the cells.)
+    std::fs::remove_dir_all(p.join("raft")).unwrap();
+    let registry = started(&alone);
+    let read = registry.get("P").unwrap().read_cell("K", &["x".into(), "x".into()]).unwrap();
+    assert_eq!(read, CellValue::Number(7.0));
+    stopped(registry);
 }
 
 /// A node's folder opens as a single server's only once its consensus

@@ -262,7 +262,8 @@ folder but in the last case, where:
 * consensus groups are there and `raft/node` is not, or cannot be read;
 * the configuration has no `Cluster` section. To go on with such a folder as a single server remove
   its `raft` folder: the last writes, acknowledged ones too, may then be missing, and the folder
-  cannot go back to the cluster;
+  cannot go back to the cluster. (So too where it has gone on as one already, under 0.9.0-beta.27 or
+  earlier, and the error names the format of its consensus groups: what was written since stays;)
 * the database holds data and was no cluster node's. (This is seen once the database is open: its
   recovery and the `Started` line of its audit log are written as at any start, no number and no
   group is, and it still opens without a `Cluster` section.)
