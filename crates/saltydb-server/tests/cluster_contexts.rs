@@ -262,9 +262,9 @@ fn model_of(secured: bool) -> Cluster {
         let shard = |cube: &str| a.registry.get(db).unwrap().model().cube(cube).unwrap().shard();
         if shard("C0") == shard("C1") {
             a.ok(db, "POST", "Cubes('C1')/saltydb.MoveToShard", json!({ "Shard": 1 - shard("C0") }));
-            let staging = format!("{}C1", saltydb_core::MOVING_PREFIX);
             retry("the move", || {
-                let moving = cl.nodes.iter().any(|n| n.registry.get(db).unwrap().model().cube(&staging).is_ok());
+                let staged = |n: &Node| saltydb_core::staging_of(&n.registry.get(db).unwrap().model(), "C1");
+                let moving = cl.nodes.iter().any(|n| !staged(n).is_empty());
                 if moving {
                     Err("moving".into())
                 } else {

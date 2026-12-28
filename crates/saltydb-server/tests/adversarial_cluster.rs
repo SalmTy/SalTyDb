@@ -469,7 +469,7 @@ fn a_cube_moved_between_shards_under_writers_keeps_every_write() {
                 made.fetch_add(1, Ordering::Relaxed);
             }
             wait_until("the move in every catalog", || {
-                nodes.iter().all(|n| n.db().model().cube(&format!("{}K0", saltydb_core::MOVING_PREFIX)).is_err())
+                nodes.iter().all(|n| saltydb_core::staging_of(&n.db().model(), "K0").is_empty())
             });
         }
     });
@@ -515,9 +515,7 @@ fn two_moves_of_one_cube_at_once() {
         // follows checks that nothing is left half done.)
         assert!(*s == 204 || *s == 503 || (400..500).contains(s), "{s} {b}");
     }
-    wait_until("no staging cube", || {
-        nodes.iter().all(|n| n.db().model().cube(&format!("{}K0", saltydb_core::MOVING_PREFIX)).is_err())
-    });
+    wait_until("no staging cube", || nodes.iter().all(|n| saltydb_core::staging_of(&n.db().model(), "K0").is_empty()));
     let shards: Vec<u32> = nodes.iter().map(|n| n.db().model().cube("K0").unwrap().shard()).collect();
     wait_until("one shard in every catalog", || {
         let s: Vec<u32> = nodes.iter().map(|n| n.db().model().cube("K0").unwrap().shard()).collect();
@@ -984,9 +982,10 @@ fn moving(nodes: &[Node], cube: &str, ms: u64) -> u64 {
         if s == 204 {
             made += 1;
         }
-        let staging = format!("{}{cube}", saltydb_core::MOVING_PREFIX);
         let deadline = Instant::now() + Duration::from_secs(30);
-        while nodes.iter().any(|n| n.db().model().cube(&staging).is_ok()) && Instant::now() < deadline {
+        while nodes.iter().any(|n| !saltydb_core::staging_of(&n.db().model(), cube).is_empty())
+            && Instant::now() < deadline
+        {
             std::thread::sleep(Duration::from_millis(25));
         }
     }
@@ -1267,8 +1266,7 @@ fn the_node_running_a_move_stopped_in_the_middle_of_it() {
     wait_until("the move in every catalog", || {
         refs.iter().all(|n| {
             let m = n.db().model();
-            m.cube("K0").unwrap().shard() == (from + 1) % 3
-                && m.cube(&format!("{}K0", saltydb_core::MOVING_PREFIX)).is_err()
+            m.cube("K0").unwrap().shard() == (from + 1) % 3 && saltydb_core::staging_of(&m, "K0").is_empty()
         })
     });
     for (i, n) in last.iter().enumerate() {

@@ -378,6 +378,7 @@ impl ReadPin {
 mod apply;
 mod changes;
 mod moves;
+pub use moves::staging_of;
 mod owners;
 mod remote_noted;
 mod run_reads;

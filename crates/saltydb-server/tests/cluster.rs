@@ -1956,7 +1956,7 @@ fn cubes_move_between_shards() {
     // The staging cube is gone, the cube is on its new shard everywhere,
     // and a restart keeps all of it.
     wait_until("staging cube removed", || {
-        nodes.iter().all(|n| n.db().model().cube(&format!("{}Mover", saltydb_core::MOVING_PREFIX)).is_err())
+        nodes.iter().all(|n| saltydb_core::staging_of(&n.db().model(), "Mover").is_empty())
     });
     for n in nodes {
         n.stop();

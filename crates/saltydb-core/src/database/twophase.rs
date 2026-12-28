@@ -833,16 +833,16 @@ impl Database {
                     continue;
                 }
                 None if age >= ABORT_AFTER_MS => {
-                    match remote.execute(
-                        self.name(),
-                        None,
-                        vec![Op::DecideTx {
-                            txid: txid.clone(),
-                            commit: false,
-                            shards: vec![p.shard],
-                            uncommitted: closes,
-                        }],
-                    ) {
+                    // (With the staging cube of a move that is given up, so that
+                    // its switch finds none however late it comes: this decision
+                    // is let go of once so many others were made after it, and
+                    // the switch was made then, over the writes since.)
+                    let closed = p.writes.iter().filter(|w| w.closes);
+                    let staged = closed.flat_map(|w| moves::staging_of(&model, &w.cube));
+                    let decide =
+                        Op::DecideTx { txid: txid.clone(), commit: false, shards: vec![p.shard], uncommitted: closes };
+                    let ops = std::iter::once(decide).chain(staged.map(|name| Op::DeleteCube { name })).collect();
+                    match remote.execute(self.name(), None, ops) {
                         Ok(_) => Op::AbortTx { txid: txid.clone(), shard: p.shard },
                         // Committed meanwhile: commit on the next round.
                         Err(e) => {

@@ -470,8 +470,8 @@ fn a_cube_of_many_cells_moved_while_its_shard_gets_another_leader_is_whole() {
         // (The first page is copied, and the next one asked of another node.)
         let staged = |db: &Database| {
             let model = db.model();
-            let staged = model.cubes().find(|c| c.name() != "K0" && c.name().ends_with("K0"));
-            staged.is_some_and(|c| c.stored_cells().0 > 0)
+            let staged = saltydb_core::staging_of(&model, "K0").pop();
+            staged.is_some_and(|c| model.cube(&c).unwrap().stored_cells().0 > 0)
         };
         wait_long("the first page", || staged(&mover) || moved.is_finished(), String::new);
         assert!(!moved.is_finished(), "the move ended before its shard got another leader");

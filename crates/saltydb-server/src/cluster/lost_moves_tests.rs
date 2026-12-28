@@ -357,7 +357,7 @@ fn a_move_whose_leaders_are_lost_under_it_ends() {
             lead(&refs, refs[1], g);
         }
         let mover = refs[2].get("P").unwrap().clone();
-        let staged = format!("{}{k}", saltydb_core::database::MOVING_PREFIX);
+        let staged = || saltydb_core::staging_of(&mover.model(), &k).pop();
         // (From when its cells are to be copied: nobody takes what the group's
         // leader sends.)
         let hold = |held: bool| [refs[0], refs[2]].iter().for_each(|n| cluster(n).hold_messages(waits_for, held));
@@ -369,11 +369,14 @@ fn a_move_whose_leaders_are_lost_under_it_ends() {
             std::thread::spawn(move || mover.move_cube(&k, 1))
         };
         if waits_for.is_none() {
-            let copied = || mover.model().cube(&staged).is_ok_and(|c| c.stored_cells().0 > 0) || moved.is_finished();
+            let copied = || {
+                let cells = |c: String| mover.model().cube(&c).is_ok_and(|c| c.stored_cells().0 > 0);
+                staged().is_some_and(cells) || moved.is_finished()
+            };
             wait_long("the copy", copied, || said(&refs));
             hold(true);
         } else {
-            wait_long("the staging cube", || mover.model().cube(&staged).is_ok(), || said(&refs));
+            wait_long("the staging cube", || staged().is_some(), || said(&refs));
             std::thread::sleep(Duration::from_millis(500));
         }
         drop(refs);

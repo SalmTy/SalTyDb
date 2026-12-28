@@ -94,11 +94,13 @@ Rebalancing moves whole cubes between shards (`POST Cubes('c')/saltydb.MoveToSha
 {"Shard": n}`, admin). The cube stays readable throughout; writers wait (the mover owns the
 cube at the leader of its shard, as a read-modify-write does) and then write to the new shard:
 
-1. A staging cube `Moving_~<cube>` is created on the target shard, and the cube's cells are
+1. A staging cube is created on the target shard, `Moving_~<cube>~` and a number of the move's own (no
+   other move writes into it, however late what it sent arrives), and the cube's cells are
    copied into it in pages of 100K through the target shard's own log, so every replica of
    that shard gets them in order. The pages are all of one scan, by the node that leads the cube's
    shard: every node has an order of the cells of its own. Where another node comes to lead that
-   shard, it does not know the scan, and the copy begins again there.
+   shard, it does not know the scan, and the copy begins again there. (Of a cube without cells a
+   clear of the staging cube is logged: the end of the copy has a place in the log then too.)
 2. The cube is closed on its old shard: the shard prepares, as it prepares the writes of a
    transaction over several shards, that no write of the cube is applied from this place in its
    log on. Its leader takes that only from who owns the cube there still. Then the leader is asked
@@ -137,10 +139,11 @@ let through before it knew is refused there, and sent again where the cube is), 
 the shard's snapshots, the checkpoints and the logs of every node, as any prepared transaction is.
 And it always ends, as every prepared transaction does: a mover that is gone is outlived by the
 shard's leader, which after 30 s (`docs/storage-and-recovery.md`) has the catalog record that the
-transaction is aborted, then opens the cube. (Also where the catalog has let go of decisions made
+transaction is aborted, and delete the staging cube with it, then opens the cube. (Also where the catalog has let go of decisions made
 since the move began: a commit names the old shard and is kept until that shard has ended the
 transaction, so one that is still prepared there was not committed.) The first decision stands, so the switch of a mover
-that comes back later is refused, the decision with it, and nothing is moved. While the catalog has
+that comes back later is refused, the decision with it, and nothing is moved; also once so many other
+decisions were made that the catalog has let go of this one, as the staging cube is gone. While the catalog has
 no majority nothing can be decided, and a cube closed just before that stays closed until it has.
 The record names the cube and the staging cube by their creation times as well: a cube deleted or
 made again under its name meanwhile is not switched.

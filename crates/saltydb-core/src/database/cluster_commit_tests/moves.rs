@@ -37,7 +37,7 @@ fn write(db: &Database, region: &str, v: f64) {
 }
 
 fn staging_gone(db: &Database) -> bool {
-    db.model().cube(&format!("{MOVING_PREFIX}Sales")).is_err()
+    staging_of(&db.model(), "Sales").is_empty()
 }
 
 /// A write of the cube that a new leader of its old shard took, once the
@@ -207,7 +207,8 @@ fn a_refused_switch_opens_the_cube_among_many_decisions() {
     write(&db, "North", 1.0);
     decisions_let_go(&db);
     at_step("closed", |db| {
-        db.execute(vec![Op::DeleteCube { name: format!("{MOVING_PREFIX}Sales") }]).unwrap();
+        let staged = staging_of(&db.model(), "Sales").pop().unwrap();
+        db.execute(vec![Op::DeleteCube { name: staged }]).unwrap();
     });
     db.move_cube("Sales", 1).unwrap_err();
     assert_eq!(db.prepared_transactions(), 0);
@@ -281,11 +282,13 @@ fn a_write_of_a_closed_cube_is_written_where_it_goes() {
 #[test]
 fn a_cube_whose_mover_died_takes_writes_again() {
     // (Also where the catalog has let go of decisions made since then: the
-    // cube stayed closed for good.)
-    [false, true].into_iter().for_each(a_mover_dies);
+    // cube stayed closed for good; and since the abort itself: the switch was
+    // made then, over what had been written meanwhile.)
+    [None, Some(false), Some(true)].into_iter().for_each(a_mover_dies);
 }
 
-fn a_mover_dies(among_many_decisions: bool) {
+/// (`let_go_after`: decisions are let go of, before the abort or after it.)
+fn a_mover_dies(let_go_after: Option<bool>) {
     let began = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos() - 60_000_000_000;
     let gone = format!("S-{began:x}-0");
     let dir = tempfile::tempdir().unwrap();
@@ -320,20 +323,25 @@ fn a_mover_dies(among_many_decisions: bool) {
     assert!(closed(&db), "closed still, once started again");
     keeps.goes_on_with(&db);
     db.set_remote(keeps.clone());
-    if among_many_decisions {
+    if let_go_after == Some(false) {
         decisions_let_go(&db);
     }
     db.resolve_prepared();
-    assert!(!closed(&db));
+    assert!(!closed(&db) && staging_gone(&db));
     write(&db, "South", 2.0);
+    if let_go_after == Some(true) {
+        // (Acknowledged by the shard first.)
+        db.resolve_prepared();
+        decisions_let_go(&db);
+        assert_eq!(db.transaction_decision(&gone), None);
+    }
     let late = vec![
         Op::MoveCube { cube: "Sales".into(), staged, pages, made_ms: Some(made_ms) },
         Op::DecideTx { txid: gone, commit: true, shards: vec![0], uncommitted: false },
     ];
     let e = db.execute(late).unwrap_err().to_string();
-    assert!(e.contains("already aborted"), "{e}");
+    assert!(e.contains("does not exist"), "{e}");
     assert_eq!(sales(&db), (0, 1.0, 2.0));
-    // (The staging cube it left goes with the next move.)
     db.move_cube("Sales", 1).unwrap();
     assert!(sales(&db) == (1, 1.0, 2.0) && staging_gone(&db));
 }
@@ -438,6 +446,140 @@ fn moves_beside_writes_end_alike_in_every_order() {
     });
     let want = "Sales on 1: [0, 0]=Number(4.0) [1, 0]=Number(6.0) [2, 0]=Number(5.0); Costs on 0: [1, 0]=Number(6.0)";
     assert!(last.contains(want), "{last}");
+}
+
+/// A cube emptied where it was moved to, and moved back without a cell: a node
+/// whose copy of the shard is behind has none of its cells of before either.
+/// (The record of the move named no place in the shard's log, as no cell was
+/// copied, and such a node took the writes of the earlier stay for the
+/// cube's.)
+#[test]
+fn an_empty_cube_moved_back_gets_no_cell_of_before() {
+    let last = alike(|db| {
+        write(db, "North", 1.0);
+        let mut t = db.begin();
+        t.execute(vec![cell(db, "Sales", "South", 2.0)]).unwrap();
+        t.execute(vec![cell(db, "Costs", "South", 2.0)]).unwrap();
+        t.commit().unwrap();
+        db.move_cube("Sales", 1).unwrap();
+        db.execute(vec![Op::ClearCube { cube: "Sales".into() }]).unwrap();
+        db.move_cube("Sales", 0).unwrap();
+        write(db, "East", 3.0);
+    });
+    assert!(last.contains("Sales on 0: [2, 0]=Number(3.0);"), "{last}");
+}
+
+/// A move that lost its hold unawares, and stood still with a page of the
+/// cube's cells in hand while the next move copied the cube, puts nothing into
+/// that one's copy, nor takes it away. (The page went into it, by its name, and
+/// a write made between the two was gone with the switch.)
+#[test]
+fn a_late_page_of_a_move_does_not_reach_the_next_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = leader(dir.path());
+    write(&db, "North", 1.0);
+    let next: Arc<parking_lot::Mutex<Option<std::thread::JoinHandle<Result<()>>>>> = Default::default();
+    let (goes_on, waits) = std::sync::mpsc::channel::<()>();
+    let (shared, begun, wake) = (db.clone(), next.clone(), goes_on.clone());
+    let mut waits = Some(waits);
+    MOVING.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move |db: &Database, at: &str| {
+            if let Some(waits) = waits.take_if(|_| at == "fetched") {
+                hold_lost(db);
+                write(db, "North", 2.0);
+                let (shared, (copied, is_copied)) = (shared.clone(), std::sync::mpsc::channel());
+                *begun.lock() = Some(std::thread::spawn(move || {
+                    at_step("copied", move |_| {
+                        copied.send(()).unwrap();
+                        waits.recv().unwrap();
+                    });
+                    shared.move_cube("Sales", 1)
+                }));
+                is_copied.recv().unwrap();
+            } else if at == "page" {
+                wake.send(()).unwrap();
+                begun.lock().take().unwrap().join().unwrap().unwrap();
+            }
+        }))
+    });
+    let e = db.move_cube("Sales", 1).unwrap_err();
+    MOVING.with(|h| *h.borrow_mut() = None);
+    let _ = goes_on.send(());
+    if let Some(next) = next.lock().take() {
+        next.join().unwrap().unwrap();
+    }
+    assert_eq!(sales(&db), (1, 2.0, 0.0), "{e}");
+    assert!(staging_gone(&db));
+}
+
+/// On a server on its own, a move that waited for another of the same cube
+/// holds the cube as it is after that one: a write waits, and is there where
+/// the cube goes. (It held the cube of before, which nobody asks any more: the
+/// write was acknowledged, and gone.)
+#[test]
+fn a_move_that_waited_for_another_holds_the_cube() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = DatabaseConfig::in_dir("D", dir.path());
+    c.storage.sync_mode = SyncMode::Never;
+    c.sharding.shards = 3;
+    let db = Database::open(c).unwrap();
+    db.execute(vec![
+        Op::CreateDimension { name: "Region".into() },
+        add("Region", "North"),
+        Op::CreateDimension { name: "Measure".into() },
+        add("Measure", "Units"),
+    ])
+    .unwrap();
+    db.execute(vec![
+        Op::CreateCube { name: "Sales".into(), dimensions: vec!["Region".into(), "Measure".into()] },
+        Op::AssignShard { cube: "Sales".into(), shard: 0 },
+    ])
+    .unwrap();
+    write(&db, "North", 1.0);
+    let second: Arc<parking_lot::Mutex<Option<std::thread::JoinHandle<()>>>> = Default::default();
+    let (shared, begun) = (db.clone(), second.clone());
+    at_step("copied", move |_| {
+        *begun.lock() = Some(std::thread::spawn(move || {
+            let (writes, to) = (shared.clone(), Arc::new(parking_lot::Mutex::new(None)));
+            let writer = to.clone();
+            at_step("copied", move |_| {
+                *writer.lock() = Some(std::thread::spawn(move || write(&writes, "North", 2.0)));
+                std::thread::sleep(Duration::from_millis(300));
+            });
+            shared.move_cube("Sales", 2).unwrap();
+            to.lock().take().unwrap().join().unwrap();
+        }));
+        std::thread::sleep(Duration::from_millis(300));
+    });
+    db.move_cube("Sales", 1).unwrap();
+    second.lock().take().unwrap().join().unwrap();
+    let model = db.model();
+    assert_eq!((model.cube("Sales").unwrap().shard(), units(&db, "North")), (2, 2.0));
+    assert!(staging_gone(&db));
+}
+
+/// A cube of the longest name there is can be moved, and the staging cubes of
+/// a cube are not taken for those of another with a name that is alike.
+#[test]
+fn staging_cubes_are_known_by_their_cube() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = leader(dir.path());
+    let long = "é".repeat(127);
+    let dimensions = || vec!["Region".to_string(), "Measure".to_string()];
+    for name in [long.as_str(), "Sales~0123456789abcdef"] {
+        db.execute(vec![
+            Op::CreateCube { name: name.into(), dimensions: dimensions() },
+            Op::AssignShard { cube: name.into(), shard: 0 },
+        ])
+        .unwrap();
+        let of = name.to_string();
+        at_step("copied", move |db| {
+            assert_eq!(staging_of(&db.model(), &of).len(), 1);
+            assert!(staging_gone(db), "taken for another cube's");
+        });
+        db.move_cube(name, 1).unwrap();
+        assert_eq!(db.model().cube(name).unwrap().shard(), 1);
+    }
 }
 
 /// A node given a snapshot of the shard from while the cube was closed has it

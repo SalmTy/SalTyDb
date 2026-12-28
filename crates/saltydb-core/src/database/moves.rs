@@ -43,6 +43,48 @@ fn moving(db: &Database, step: &str) {
     }
 }
 
+/// The staging cubes in `model` of moves of a cube, by its name: of the one
+/// under way, and of any that stopped.
+pub fn staging_of(model: &Model, cube: &str) -> Vec<String> {
+    let whole = format!("{MOVING_PREFIX}{cube}");
+    let stem = staging_stem(cube);
+    let of = |name: &str| {
+        // (A name alone, without what tells the moves apart: 0.9.0-beta.27.)
+        crate::name::names_equal(name, &whole)
+            || name
+                .len()
+                .checked_sub(STAGING_ENDS)
+                .and_then(|at| name.split_at_checked(at))
+                .is_some_and(|(of, ends)| ends.starts_with('~') && crate::name::names_equal(of, &stem))
+    };
+    model.cubes().map(|c| c.name()).filter(|n| n.starts_with(MOVING_PREFIX) && of(n)).map(String::from).collect()
+}
+
+/// How long the end of a staging cube's name is: `~` and a number of the move's
+/// own.
+const STAGING_ENDS: usize = 17;
+/// The longest name a cube can have.
+const LONGEST_NAME: usize = 255;
+
+/// What the names of the staging cubes of a cube begin with.
+fn staging_stem(cube: &str) -> String {
+    let mut stem = format!("{MOVING_PREFIX}{cube}");
+    let mut most = stem.len().min(LONGEST_NAME - STAGING_ENDS);
+    while !stem.is_char_boundary(most) {
+        most -= 1;
+    }
+    stem.truncate(most);
+    stem
+}
+
+/// A name for the staging cube of a move, which no other move's has: a page or
+/// an end of one that lost its hold unawares, and comes late, finds no cube.
+/// (All moves of a cube had one name for it: the late page went into the copy
+/// of the next move, and the write it lacked was gone with the switch.)
+fn new_staging(cube: &str) -> String {
+    format!("{}~{:016x}", staging_stem(cube), new_scan())
+}
+
 impl Database {
     /// Moves a cube to another shard while it stays readable: its cells are
     /// copied into a staging cube on that shard through the shard's own log
@@ -54,6 +96,13 @@ impl Database {
     /// after it; one left by a move that stopped (hidden by its name) is
     /// cleared by the next move of the cube.
     pub fn move_cube(&self, cube: &str, to: u32) -> Result<()> {
+        while !self.move_cube_from(cube, to)? {}
+        Ok(())
+    }
+
+    /// Moves a cube from where it is now. `false`: another move had it as this
+    /// one came, and it is elsewhere since: nothing is done yet.
+    fn move_cube_from(&self, cube: &str, to: u32) -> Result<bool> {
         let model = self.model();
         let c = model.cube(cube)?.clone();
         if c.is_control() {
@@ -64,7 +113,7 @@ impl Database {
         }
         let from = c.shard();
         if from == to {
-            return Ok(());
+            return Ok(true);
         }
         let remote = self.remote.read().clone();
         let wait = self.config.engine.lock_wait();
@@ -74,15 +123,32 @@ impl Database {
         // (Gives where the shard's log stood: the cells read from here on have
         // all that was written up to there. The writes of a transaction in two
         // phases that are prepared are waited for: see `own_settled`.)
+        // (A move that was waited for has put another in this one's place, which
+        // is the one that writers ask for its owner: with the old one owned,
+        // they wrote the cube while it was copied, and that was gone.)
+        let moved = AtomicBool::new(false);
+        let still_there = |db: &Database| match db.model().cube(cube) {
+            Ok(now) if Arc::ptr_eq(now, &c) => Ok(()),
+            _ => {
+                c.release_owner(holder);
+                moved.store(true, Ordering::Release);
+                Err(Error::invalid(format!("cube '{cube}' {MOVED} while it was waited for")))
+            }
+        };
         let lock = |db: &Database| -> Result<u64> {
             match &remote {
                 Some(r) if !r.serves_reads(db.name(), from) => r.lock_cube(db.name(), from, cube, holder, wait, lease),
                 Some(r) => {
                     r.settle_owners(db.name(), from)?;
                     db.own_cube(&c, holder, wait, Some(lease))?;
+                    still_there(db)?;
                     Ok(db.visible_lsn(from))
                 }
-                None => c.acquire_owner(holder, wait, Some(lease), None).map(|()| 0),
+                None => {
+                    c.acquire_owner(holder, wait, Some(lease), None)?;
+                    still_there(db)?;
+                    Ok(0)
+                }
             }
         };
         // Kept from then on: this fails once the cube is not the move's any
@@ -97,7 +163,9 @@ impl Database {
                 },
             }
         };
-        lock(self)?;
+        if let Err(e) = lock(self) {
+            return if moved.load(Ordering::Acquire) { Ok(false) } else { Err(e) };
+        }
         // (Told to a node that comes to lead the shard meanwhile, which takes
         // the hold up: with the leader gone that had granted it nobody told
         // of it, and the move was given up. Gone with the guard.)
@@ -125,7 +193,7 @@ impl Database {
             }
             c.release_owner(holder);
         }
-        result
+        result.map(|()| true)
     }
 
     fn move_cube_owned(
@@ -139,11 +207,11 @@ impl Database {
         unsure: &std::cell::Cell<bool>,
     ) -> Result<()> {
         let cube = c.name().to_string();
-        let staged = format!("{MOVING_PREFIX}{cube}");
-        if self.model().cube(&staged).is_ok() {
-            // Left over from a move that did not complete: start afresh.
-            self.execute(vec![Op::DeleteCube { name: staged.clone() }])?;
+        for name in staging_of(&self.model(), &cube) {
+            // Left over from a move that did not complete.
+            self.execute(vec![Op::DeleteCube { name }])?;
         }
+        let staged = new_staging(&cube);
         let made = self.execute(vec![
             Op::CreateCube { name: staged.clone(), dimensions: c.dimensions().to_vec() },
             Op::AssignShard { cube: staged.clone(), shard: to },
@@ -292,10 +360,19 @@ impl Database {
                 break;
             }
             start += page.len();
+            #[cfg(test)]
+            moving(self, "fetched");
             pages = self.execute(vec![Op::WriteCells { cube: staged.clone(), cells: page }])?;
             hold.kept(&cube)?;
             #[cfg(test)]
             moving(self, "page");
+        }
+        // (A cube without cells has none to write, and the place its copy ends at
+        // is named all the same: what the log has for the cube before it is of
+        // an earlier stay on that shard. Named by nothing, a copy of the shard
+        // that was behind wrote those cells into the cube, for good.)
+        if pages == 0 && remote.is_some() {
+            pages = self.execute(vec![Op::ClearCube { cube: staged.clone() }])?;
         }
         hold.kept(&cube)?;
         #[cfg(test)]
@@ -411,7 +488,12 @@ impl Database {
             let look_for = if unknown { twophase::DECISION_READ_BACK / 4 } else { Duration::ZERO };
             match self.decision_within(&txid, look_for) {
                 Some(true) => break,
-                Some(false) => return Err(nothing_moved(e)),
+                // (By the leader of the old shard, which heard nothing of the
+                // move for too long.)
+                Some(false) => {
+                    let message = "it took too long, and was ended by the leader of the cube's shard. Move it again";
+                    return Err(nothing_moved(Error::Cluster { sent: false, message: message.into() }));
+                }
                 None if unknown && began.elapsed() < MOVE_SWITCH_FOR => {
                     tracing::warn!(cube, error = %e, "a cube's switch to its new shard is not confirmed; asked for again");
                     std::thread::sleep(Duration::from_millis(500));
