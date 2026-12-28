@@ -2576,6 +2576,14 @@ fn moved_by_a_leader_that_dies(logged: [bool; 2]) {
     // (Asked for again where a page of cells was not confirmed: node a has led
     // the shards for a moment only.)
     a.ok_again("POST", "/Cubes('Mover')/saltydb.MoveToShard", json!({ "Shard": to }));
+    // (The move ends with an entry of that shard's log. Only node c is let call
+    // an election there: with an entry less than node b it would win none.)
+    let last = |n: &Node| {
+        let status = n.ok("POST", "/saltydb.ClusterStatus", json!({}));
+        let groups = status["Groups"].as_array().unwrap();
+        groups.iter().find(|g| g["Shard"] == json!(from)).unwrap()["LastLogIndex"].as_u64()
+    };
+    wait_until("c has the shard's log", || last(&c) == last(&a));
     a.stop();
     // Node c comes to lead the shard the cube was on; the catalog has no leader yet.
     hold(&c, Some(from), false);
