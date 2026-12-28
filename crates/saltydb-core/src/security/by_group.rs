@@ -82,7 +82,7 @@ impl Table {
         table.keys = Vec::with_capacity(keys.len());
         for (i, level) in levels.into_iter().enumerate() {
             let key = &keys[i * picked..(i + 1) * picked];
-            match table.find(key.iter().copied()) {
+            match table.find(picked, |p| key[p]) {
                 Ok(at) => table.levels[at] = table.levels[at].max(level),
                 Err(slot) => {
                     table.keys.extend_from_slice(key);
@@ -98,16 +98,17 @@ impl Table {
         table
     }
 
-    /// The entry at a place, or the free slot where it would be.
+    /// The entry at a place, given as its element of each of the `picked`
+    /// dimensions, or the free slot where it would be.
     #[inline]
-    fn find(&self, key: impl Iterator<Item = ElementId> + Clone) -> Result<usize, usize> {
-        let picked = self.present.len();
+    fn find(&self, picked: usize, key: impl Fn(usize) -> ElementId) -> Result<usize, usize> {
         let mask = self.slots.len() - 1;
-        let hash = key.clone().fold(0, mix);
+        let hash = (0..picked).fold(0, |hash, p| mix(hash, key(p)));
         let mut slot = (hash >> 32) as usize & mask;
         loop {
             let Some(at) = (self.slots[slot] as usize).checked_sub(1) else { return Err(slot) };
-            if self.keys[at * picked..(at + 1) * picked].iter().copied().eq(key.clone()) {
+            let entry = &self.keys[at * picked..(at + 1) * picked];
+            if entry.iter().enumerate().all(|(p, e)| *e == key(p)) {
                 return Ok(at);
             }
             slot = (slot + 1) & mask;
@@ -118,14 +119,17 @@ impl Table {
     /// the security cube's dimensions but the last).
     #[inline]
     fn level(&self, positions: &[usize], coords: &[ElementId]) -> Option<Level> {
-        if !self.dense.is_empty() {
-            return self.dense.get(*coords.get(*positions.first()?)? as usize).copied().flatten();
+        // (One dimension: the entry is where its element says.)
+        if let (false, [at]) = (self.dense.is_empty(), positions) {
+            return self.dense.get(*coords.get(*at)? as usize).copied().flatten();
         }
+        // (Most cells of most cubes have no entry: told from the cell's
+        // elements alone, before anything is looked for.)
         let present = |(bits, p): (&IdBits, &usize)| coords.get(*p).is_some_and(|e| bits.holds(*e));
         if self.levels.is_empty() || !self.present.iter().zip(positions).all(present) {
             return None;
         }
-        self.find(positions.iter().map(|p| coords[*p])).ok().map(|at| self.levels[at])
+        self.find(self.present.len(), |p| coords[positions[p]]).ok().map(|at| self.levels[at])
     }
 
     /// Goes over the entries.
@@ -154,38 +158,48 @@ impl Table {
 /// among the tables.
 #[derive(Debug, Default)]
 pub(super) struct GroupRights {
-    tables: Vec<Arc<Table>>,
+    /// (By itself: most users have one, and it is asked for every cell.)
+    first: Arc<Table>,
+    others: Vec<Arc<Table>>,
 }
 
 impl GroupRights {
     fn of(picked: usize, entries: Entries) -> GroupRights {
-        GroupRights { tables: vec![Arc::new(Table::of(picked, entries))] }
+        GroupRights { first: Arc::new(Table::of(picked, entries)), others: Vec::new() }
     }
 
     /// The same with the levels rules give elements for other groups.
     pub(super) fn with(&self, ruled: impl Iterator<Item = (ElementId, Level)>) -> GroupRights {
         let mut entries = Entries::default();
         ruled.for_each(|(e, level)| entries.add(&[e], level));
-        let mut tables = self.tables.clone();
-        tables.push(Arc::new(Table::of(1, entries)));
-        GroupRights { tables }
+        let mut others = self.others.clone();
+        others.push(Arc::new(Table::of(1, entries)));
+        GroupRights { first: self.first.clone(), others }
     }
 
     /// The highest level of an entry at the place a cell has at `positions`
     /// (`None`: no group has one there; not the same as `NONE`).
     #[inline]
     pub(super) fn level(&self, positions: &[usize], coords: &[ElementId]) -> Option<Level> {
-        self.tables.iter().map(|t| t.level(positions, coords)).max().flatten()
+        let first = self.first.level(positions, coords);
+        if self.others.is_empty() {
+            return first;
+        }
+        self.others.iter().map(|t| t.level(positions, coords)).fold(first, Option::max)
+    }
+
+    fn tables(&self) -> impl Iterator<Item = &Arc<Table>> {
+        std::iter::once(&self.first).chain(&self.others)
     }
 
     /// Whether some place's right is below `need`.
     pub(super) fn restricts(&self, need: Level) -> bool {
         let below = |t: &Arc<Table>| t.lowest.is_some_and(|l| l < need);
-        if self.tables.len() == 1 {
-            return below(&self.tables[0]);
+        if self.others.is_empty() {
+            return below(&self.first);
         }
         // (One group's is made up for by another's at the same place.)
-        self.tables.iter().filter(|t| below(t)).any(|t| {
+        self.tables().filter(|t| below(t)).any(|t| {
             let all: Vec<usize> = (0..t.present.len().max(1)).collect();
             let mut found = false;
             t.for_each(|key, level| {
@@ -319,7 +333,8 @@ impl ByGroup {
         if !entries.levels.is_empty() || tables.is_empty() {
             tables.push(Arc::new(Table::of(self.picked, entries)));
         }
-        (GroupRights { tables }, together)
+        let first = tables.remove(0);
+        (GroupRights { first, others: tables }, together)
     }
 
     /// Whether the rights of some groups are put together at little cost.
@@ -406,7 +421,7 @@ impl Slot {
     fn keep(&mut self, set: Vec<ElementId>, rights: &Arc<GroupRights>, stored: usize) {
         self.sets.retain(|(s, _)| *s != set);
         self.sets.push((set, rights.clone()));
-        let entries = |r: &GroupRights| r.tables.iter().map(|t| t.levels.len() + t.dense.len()).sum::<usize>();
+        let entries = |r: &GroupRights| r.tables().map(|t| t.levels.len() + t.dense.len()).sum::<usize>();
         let mut held: usize = self.sets.iter().map(|(_, r)| entries(r)).sum();
         while held > stored && self.sets.len() > 1 {
             held -= entries(&self.sets.remove(0).1);
@@ -592,7 +607,7 @@ pub(super) fn read(sec: &Cube, groups: &[ElementId]) -> Arc<GroupRights> {
 impl KeptRights {
     pub(crate) fn bytes(&self) -> usize {
         let slot = self.slot.lock();
-        let of = |r: &GroupRights| r.tables.iter().map(|t| t.bytes()).sum::<usize>();
+        let of = |r: &GroupRights| r.tables().map(|t| t.bytes()).sum::<usize>();
         slot.by_group.as_ref().map_or(0, |b| b.bytes())
             + slot.sets.iter().map(|(s, r)| s.capacity() * 4 + of(r)).sum::<usize>()
     }
@@ -827,7 +842,7 @@ mod tests {
         for groups in [&[0, 1][..], &[1, 2, 3, 4], &[0, 1, 2, 3, 4, 5, 6, 7]] {
             let (rights, together) = of(groups);
             assert_eq!(together, groups.len() > APART);
-            assert_eq!(rights.tables.len(), if together { 1 } else { groups.len() });
+            assert_eq!(rights.tables().count(), if together { 1 } else { groups.len() });
             assert!(!rights.restricts(Level::Read) && rights.restricts(Level::Write), "{groups:?}");
         }
         assert!(of(&[0]).0.restricts(Level::Read) && of(&[0, 2]).0.restricts(Level::Read));
