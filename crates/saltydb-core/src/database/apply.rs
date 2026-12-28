@@ -345,7 +345,7 @@ impl Database {
             if kept.is_empty() || !ops.iter().any(|op| op.adds()) {
                 Error::invalid(format!("cube '{cube}' {MOVED}"))
             } else {
-                Error::invalid(format!("cube '{cube}' left the shard while the write was applied: {PARTLY}"))
+                Error::partly(&cube)
             }
         });
         Ok((kept, batches, refused))

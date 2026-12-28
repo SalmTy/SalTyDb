@@ -296,6 +296,9 @@ fn kind<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<&'static 
     Ok(k)
 }
 
+/// Says that the rest of a write was made (see [`Error::partly`]).
+const PARTLY: &str = "its cells were not written, those of the other cubes were";
+
 /// How many times a publish is worked out again when a rule came to
 /// calculate one of its cells meanwhile (see [`Error::is_rule_race`]).
 pub const RULE_RACE_ATTEMPTS: usize = 16;
@@ -368,6 +371,17 @@ impl Error {
     /// (Nothing is wrong with what was asked: asked later, it may be done.)
     pub fn of_the_cluster(&self) -> bool {
         matches!(self, Error::Cluster { .. } | Error::Remote(_))
+    }
+
+    /// A write some of whose cubes were written: `cube` had left the shard by
+    /// then. (Its increments would count twice, were it sent again whole.)
+    pub fn partly(cube: &str) -> Error {
+        Error::Invalid(format!("cube '{cube}' left the shard while the write was applied: {PARTLY}"))
+    }
+
+    /// Whether some of what was asked was made (see [`Error::partly`]).
+    pub fn made_in_part(&self) -> bool {
+        matches!(self, Error::Invalid(why) if why.contains(PARTLY))
     }
 
     pub fn not_found(kind: &'static str, name: impl Into<String>) -> Self {

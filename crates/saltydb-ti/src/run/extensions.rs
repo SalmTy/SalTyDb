@@ -140,7 +140,15 @@ impl<'db> Run<'db, '_> {
 
     /// Commits what the run has changed so far; it goes on in a new
     /// transaction.
+    ///
+    /// Not where the run is to end: that is asked after each statement, and
+    /// one can call a process that ends the run and then another that commits.
+    /// (It committed what the first had left, without what that one had not
+    /// got or had lost.)
     fn commit_now(&mut self) -> Result<()> {
+        if let Some(why) = self.cut_off() {
+            return Err(Error::invalid(why));
+        }
         // (What it could not reach says what it answers, no more: a shard
         // that has yet to hear of a commit that was made gets it later.)
         let done = unreached::apart(|| self.tx.commit_and_continue().map(|_| ()));
@@ -506,9 +514,13 @@ impl<'db> Run<'db, '_> {
         match job.failed {
             // (A lot whose commit failed is gone, and the run ends; so it does
             // on any error of the cluster.)
-            Some(e) if e.of_the_cluster() || self.lost.is_some() => {
-                let e = sentence(&e.to_string());
-                Err(Signal::Fatal(format!("CubeSliceCopy: {e} {} cells were copied before, and stay", job.written)))
+            Some(e) if e.of_the_cluster() || self.ended().is_some() => {
+                let (why, what) =
+                    self.ended().unwrap_or_else(|| (sentence(&e.to_string()), "The run ends here".into()));
+                Err(Signal::Fatal(format!(
+                    "CubeSliceCopy: {why} {} cells were copied before, and stay. {what}",
+                    job.written
+                )))
             }
             Some(e) => minor(format!("CubeSliceCopy: {e} ({} cells were copied before, and stay)", job.written)),
             None => Ok(Val::Num(job.written as f64)),
@@ -553,6 +565,35 @@ impl<'db> Run<'db, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What is said of a commit that failed: also where the cells of some of
+    /// its cubes were written all the same (on a cluster, as another cube of it
+    /// was moved): "nothing of the run is committed" was said there, and run
+    /// again it added them twice.
+    #[test]
+    fn a_failed_commit_says_what_of_the_run_is_there() {
+        let told = |e: &Error, commits| Lost::of(e).told(commits);
+        let partly = Error::partly("Costs");
+        assert!(told(&partly, 0).ends_with("what was written of it stays"), "{}", told(&partly, 0));
+        assert!(told(&partly, 2).ends_with("what the run had committed before stays"), "{}", told(&partly, 2));
+        let locked = || Error::denied(saltydb_core::Denial::CubeLocked);
+        assert!(told(&locked(), 0).ends_with("nothing of the run is committed"));
+        assert!(told(&locked(), 1).ends_with("what it had committed before stays"));
+        assert!(told(&Error::Log("disk full".into()), 0).ends_with("in its middle"));
+        // The last commit of a run, whatever it is refused for.
+        for e in [partly, locked(), Error::LeafTypeConflict("x".into()), Error::InUse("d".into()), Error::RuleApplies] {
+            let (why, kind) = (e.to_string(), std::mem::discriminant(&e));
+            let e = last_commit_failed(e, 1);
+            let text = e.to_string();
+            assert!(text.contains(why.trim_end_matches('.')) && text.contains("committed before it"), "{text}");
+            let denied = matches!(e, Error::AccessDenied { denial: saltydb_core::Denial::CubeLocked, .. });
+            assert_eq!(denied, kind == std::mem::discriminant(&locked()), "{text}");
+            assert_eq!(text.contains("made in part"), why.contains("Costs"), "{text}");
+        }
+        let text = last_commit_failed(Error::Log("disk full".into()), 1);
+        assert!(matches!(&text, Error::Log(t) if t.contains("not known") && t.contains("disk full")), "{text}");
+        assert_eq!(last_commit_failed(locked(), 0).to_string(), locked().to_string());
+    }
     use saltydb_core::config::{DatabaseConfig, SyncMode};
     use saltydb_core::{ElementType, Op};
 
@@ -608,7 +649,13 @@ mod tests {
         let log = |l: Option<&ErrorLog>| l.map(|l| l.lines.join("\n")).unwrap_or_default();
         let (own, called) = (log(out.log.as_ref()), log(out.child_logs.first()));
         assert_eq!(out.status, Status::Aborted, "{own} / {called}");
-        assert!(called.contains(&format!("{COPY_BATCH} cells were copied before, and stay")), "{called}");
+        // (Also where nobody called the process that made the copy: its log is
+        // the only one.)
+        assert!(
+            called.contains(&format!("{COPY_BATCH} cells were copied before, and stay. The run ends here")),
+            "{called}"
+        );
+        assert!(called.ends_with("committed before stays") && called.matches("is locked").count() == 1, "{called}");
         assert!(own.contains("The run ends here") && own.contains("committed before stays"), "{own}");
         assert_eq!(db.read_cell("Log", &["Y1".into(), "o".into()]).unwrap(), CellValue::Number(0.0));
     }

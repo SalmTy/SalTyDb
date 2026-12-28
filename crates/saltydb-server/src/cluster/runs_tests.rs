@@ -352,6 +352,10 @@ fn a_run_reads_a_cube_of_another_node_with_its_own_changes() {
         assert!(o.status == Status::Aborted && lines(&o).contains("run it through a node that holds shard"), "{o:?}");
     }
     assert!(db.model().dimension("D").unwrap().lookup("D", "n").is_err());
+    // Any cell, where the run works in a sandbox; the text says so.
+    again(|| db.execute(vec![Op::CreateSandbox { owner: "ann".into(), name: "Plan".into() }]));
+    let e = reads("ServerActiveSandboxSet('Plan'); SetUseActiveSandboxProperty(1);", &get(&far, "x")).unwrap_err();
+    assert!(e.contains("in a sandbox") && e.contains("run it through a node that holds shard"), "{e}");
     // A cell its rule gives from a rate the run has set, of a dimension the
     // cube does not have: not by the rate the cube's node knows.
     again(|| {

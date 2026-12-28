@@ -2243,7 +2243,7 @@ impl Remote for LeftMeanwhile {
         assert_eq!((sales.len(), costs.len()), (1, 1));
         self.node.execute_as(database, shard, sales, holder)?;
         self.node.execute_as(database, None, vec![Op::CreateDimension { name: "Moved".into() }], holder)?;
-        Err(Error::invalid(format!("cube 'Costs' left the shard while the write was applied: {PARTLY}")))
+        Err(Error::partly("Costs"))
     }
     forward!(node: lock_cube unlock_cube renew_cube cube_cells cube_cell_count shard_applied_everywhere read_cells serves_reads leader_committed leaf_cells);
 }

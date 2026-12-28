@@ -430,7 +430,7 @@ fn execute_top(
     // in the database: they go even when what came after is rolled back.
     let let_go = |tx: Transaction<'_>, temporaries: Vec<Temporary>| {
         drop(tx);
-        if (commits > 0 || lost.as_ref().is_some_and(|l| l.perhaps_made)) && !temporaries.is_empty() {
+        if (commits > 0 || lost.as_ref().is_some_and(|l| l.made != Made::No)) && !temporaries.is_empty() {
             let mut tx = db.begin();
             end_temporaries(&mut tx, temporaries);
             if let Err(e) = as_user(env, || tx.commit()) {
@@ -485,12 +485,30 @@ fn last_commit_failed(e: Error, commits: usize) -> Error {
                 ),
             }
         }
-        Error::Invalid(_) | Error::NotFound { .. } | Error::AlreadyExists { .. } if commits > 0 => {
-            Error::invalid(format!(
-                "The last commit of the run was not made: {} What the run had committed before it (ProcessCommit, \
-             CubeSliceCopy) stays: run again, it does that part twice",
-                sentence(&e.to_string())
-            ))
+        // (Refused for who asks, not for what: asked again so, it starts over.)
+        e @ (Error::Cancelled | Error::SignInAgain(_)) => e,
+        e if commits > 0 => {
+            let what = match Made::by(&e) {
+                Made::No => "was not made",
+                Made::Partly => "was made in part",
+                Made::Perhaps => "is not known to be made",
+            };
+            let text = |why: &str| {
+                format!(
+                    "The last commit of the run {what}: {} What the run had committed before it (ProcessCommit, \
+                     CubeSliceCopy) stays: run again, it does that part twice",
+                    sentence(why)
+                )
+            };
+            // (Of the kind it was where the kind says whose doing it is.)
+            match e {
+                Error::AccessDenied { denial, message } => Error::denied_as(denial, text(&message)),
+                Error::Log(why) => Error::Log(text(&why)),
+                Error::Stored(why) => Error::Stored(text(&why)),
+                Error::Remote(why) => Error::Remote(text(&why)),
+                Error::Io(why) => Error::Log(text(&why.to_string())),
+                e => Error::invalid(text(&e.to_string())),
+            }
         }
         e => e,
     }
@@ -713,14 +731,47 @@ struct Run<'db, 'e> {
 /// What a run had changed went with a commit in its middle that failed.
 struct Lost {
     why: String,
+    made: Made,
+}
+
+/// How much of a commit that failed was made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Made {
+    No,
+    /// The cells of some of its cubes.
+    Partly,
     /// Of the cluster's doing, or of the disk's: whether it was made may not be
     /// known.
-    perhaps_made: bool,
+    Perhaps,
+}
+
+impl Made {
+    fn by(e: &Error) -> Made {
+        match e {
+            e if e.made_in_part() => Made::Partly,
+            e if e.of_the_cluster() => Made::Perhaps,
+            Error::Log(_) | Error::Io(_) => Made::Perhaps,
+            _ => Made::No,
+        }
+    }
 }
 
 impl Lost {
     fn of(e: &Error) -> Lost {
-        Lost { why: e.to_string(), perhaps_made: e.of_the_cluster() || matches!(e, Error::Log(_) | Error::Io(_)) }
+        Lost { why: e.to_string(), made: Made::by(e) }
+    }
+
+    /// What became of the run whose commit this was, and which had made
+    /// `commits` before.
+    fn told(&self, commits: usize) -> String {
+        let before = match (self.made, commits) {
+            (Made::No, 0) => "; nothing of the run is committed",
+            (Made::Perhaps, 0) => "",
+            (Made::Partly, 0) => "; what was written of it stays",
+            (Made::Partly, _) => "; what was written of it stays, and what the run had committed before stays",
+            _ => "; what it had committed before stays",
+        };
+        format!("The run ends here, as this was a commit in its middle{before}")
     }
 }
 
@@ -890,20 +941,20 @@ impl<'db> Run<'db, '_> {
     /// process it called, that was an error of the called one: the caller went
     /// on, and committed what came after without what had come before.)
     fn cut_off(&self) -> Option<String> {
-        if let Some(Lost { why, perhaps_made }) = &self.lost {
-            let before = match self.commits {
-                0 if *perhaps_made => "",
-                0 => "; nothing of the run is committed",
-                _ => "; what it had committed before stays",
-            };
-            return Some(format!("{} The run ends here, as this was a commit in its middle{before}", sentence(why)));
+        self.ended().map(|(why, what)| format!("{why} {what}"))
+    }
+
+    /// See [`Run::cut_off`]: the reason, and what became of the run.
+    fn ended(&self) -> Option<(String, String)> {
+        if let Some(lost) = &self.lost {
+            return Some((sentence(&lost.why), lost.told(self.commits)));
         }
         self.unreached.told().map(|why| {
             let before = match self.commits {
                 0 => "nothing of the run is committed",
                 _ => "nothing of the run after its last commit (ProcessCommit, CubeSliceCopy) is committed",
             };
-            format!("{why} The run ends here, as the cluster could not serve it; {before}")
+            (why, format!("The run ends here, as the cluster could not serve it; {before}"))
         })
     }
 

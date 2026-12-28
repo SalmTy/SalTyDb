@@ -309,14 +309,16 @@ usual. On Linux, install `unixodbc` and the drivers you need.
   since its commit before went with it, so nothing after it may be committed. The status is
   `Aborted`, the last line of the error log gives the reason and says `The run ends here`, and so it
   is whichever process of the run asked for the commit: the callers of a called process end with it.
-  What the run had committed before stays, and the log says so. (On a cluster, where the log says that the
-  commit is not confirmed, it may have been made.) An error `CubeSliceCopy` meets before a lot is
+  Nothing more of the run is committed from then on, not in the rest of the same statement or condition
+  either. What the run had committed before stays, and the log says so. (On a cluster, where the log says
+  that the commit is not confirmed, it may have been made; and where it says that a cube left the shard
+  and the cells of the other cubes were written, those stay.) An error `CubeSliceCopy` meets before a lot is
   given up (the target cube held by another run for longer than `LockWaitSeconds`) stays a minor one.
 * **When the last commit fails.** What a run wrote with `CellIncrementN`, and its changes of the model,
   are sent as it commits. Where that is not done, `Execute` and `ExecuteWithReturn` answer `503`
   with the reason. An answer that begins with `Not sent:` says that nothing of the run is
-  committed: it can be run again. One that says that the last commit of the run was not made is of a
-  run that had committed before (`ProcessCommit`, `CubeSliceCopy`): that part stays, and a run that
+  committed: it can be run again. One that says that the last commit of the run was not made (or was made
+  in part) is of a run that had committed before (`ProcessCommit`, `CubeSliceCopy`): that part stays, and a run that
   adds to cells would add it twice. Any other says that a leader took the change and did not confirm
   it: whether it was made is not known, and it may yet be (or, where the answer says so, that it is
   made and this node has yet to see it). Look for what the run writes before running it again.
@@ -429,8 +431,9 @@ holds no copy of a cube's shard (more nodes than `Cluster.Replicas`):
 * rules read cells of such a cube through `DB`; a view defined by a query (`ViewCreateByMDX`)
   can be the data source or be zeroed out; a dynamic subset whose set asks for the cube's cells
   has the members it has elsewhere;
-* what needs all the cube's cells together with the run's changes ends the run, with an error that
-  names the shard: a total, or a cell a rule calculates, of a cube the run has written or whose
+* what needs all the cube's cells together with the run's changes, or with a sandbox, ends the run,
+  with an error that names the shard: any cell read while the run works in a sandbox (started with
+  `!sandbox`, or with `SetUseActiveSandboxProperty(1)`); a total, or a cell a rule calculates, of a cube the run has written or whose
   dimensions it has changed; a cell a rule calculates from anything else the run has changed
   (another cube, an attribute); any cell of a cube after the run used `CellIncrementN` on it; a
   native view as the data source or for `ViewZeroOut`; `CellPutProportionalSpread`. Run such a

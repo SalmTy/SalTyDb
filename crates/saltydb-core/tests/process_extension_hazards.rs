@@ -682,6 +682,38 @@ fn a_commit_that_fails_in_a_called_process_ends_the_whole_run() {
     assert_eq!((number(&db, NORTH), number(&db, SOUTH)), (1.0, 0.0));
 }
 
+/// A run that is to end commits nothing more, also in the rest of the statement
+/// or the condition it is to end at: a process called after the one that lost
+/// the run's changes makes no commit, and copies nothing. (What ends a run is
+/// asked after a statement: until then the copy made and committed its lots.)
+#[test]
+fn a_run_that_is_to_end_commits_nothing_more_in_its_statement() {
+    let calls = [
+        "nCode = ExecuteProcess('Loses') + CubeSliceCopy('Plan', 'Plan', '', 'Year', 'Y1', 'Y2');",
+        "IF(ExecuteProcess('Loses') <> 0 % ExecuteProcess('Copies') <> 0); nCode = 1; ENDIF;",
+        "IF(ExecuteProcess('Loses') <> 0 % ExecuteProcess('Writes') <> 0); nCode = 1; ENDIF;",
+    ];
+    for call in calls {
+        let dir = tempfile::tempdir().unwrap();
+        let db = db(dir.path());
+        // (Made by the run and by another meanwhile: its commit is refused.)
+        store(&db, "Takes", "DimensionCreate('Zone');", &[]);
+        let loses = "DimensionCreate('Zone'); nT = AsyncExecuteProcess('Takes'); WHILE(AsyncExecuteProcessResult(nT) < 0); Sleep(5); END; ProcessCommit;";
+        store(&db, "Loses", loses, &[]);
+        store(&db, "Copies", "nCode = CubeSliceCopy('Plan', 'Plan', '', 'Year', 'Y1', 'Y2');", &[]);
+        store(&db, "Writes", "nT = ExecuteProcess('Puts') + ExecuteProcess('Commits');", &[]);
+        store(&db, "Puts", "CellPutN(9, 'Plan', 'South', 'Y1', 'Budget', 'Load');", &[]);
+        store(&db, "Commits", "ProcessCommit;", &[]);
+        let code = format!("CellPutN(1, 'Plan', 'North', 'Y1', 'Budget', 'Load'); ProcessCommit; {call}");
+        let out = run(&db, dir.path(), &prolog("outer", &code));
+        let log = lines(&out);
+        assert_eq!(out.status, Status::Aborted, "{call}: {log}");
+        assert!(log.contains("already exists") && log.contains("The run ends here"), "{call}: {log}");
+        let copied = number(&db, ["North", "Y2", "Budget", "Load"]);
+        assert_eq!((number(&db, NORTH), number(&db, SOUTH), copied), (1.0, 0.0, 0.0), "{call}: {log}");
+    }
+}
+
 /// Temporary subsets and views of a run that committed in its middle are
 /// gone when it ends, however it ends, and what a temporary subset hid is
 /// back as it was.

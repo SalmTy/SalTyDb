@@ -190,7 +190,7 @@ impl<D: std::ops::Deref<Target = Database> + Sync> RunReads<D> {
             sent: false,
             message: format!(
                 "the cells of cube '{}' are kept on other nodes, and are not read there as the process has them \
-                 here (with its own changes, or all of them as a data source or for ViewZeroOut): run it through a \
+                 here (with its own changes, in a sandbox, or all of them as a data source or for ViewZeroOut): run it through a \
                  node that holds shard {} (saltydb.ClusterStatus says which)",
                 cube.name(),
                 cube.shard()
