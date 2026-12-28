@@ -34,6 +34,18 @@ pub(super) struct WentOn {
     pub(super) not_known: u64,
 }
 
+/// The cluster's nodes once a catalog that has `now` has applied these records:
+/// it refuses one that another change came before.
+pub(super) fn once_applied(
+    now: Option<ClusterMembership>,
+    logged: Vec<ClusterMembership>,
+) -> Option<ClusterMembership> {
+    logged.into_iter().fold(now, |now, next| match next.may_follow(now.as_ref()) {
+        Ok(()) => Some(next),
+        Err(_) => now,
+    })
+}
+
 /// How a group is to go on alone.
 struct Asked<'a> {
     lost: &'a LostNode,
@@ -283,7 +295,8 @@ impl Cluster {
             return Ok(true);
         }
         let committed = now.committed.map_or(0, |l| l.index);
-        Ok(log.nodes_between(db.last_lsn(), committed).map_err(io_err)?.as_ref().is_some_and(has))
+        let logged = log.nodes_between(db.last_lsn(), committed).map_err(io_err)?;
+        Ok(once_applied(db.model().cluster.clone(), logged).as_ref().is_some_and(has))
     }
 
     /// This node's member of a group. (One that was not running is started by

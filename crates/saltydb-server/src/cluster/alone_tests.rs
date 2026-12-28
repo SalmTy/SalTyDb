@@ -157,3 +157,27 @@ fn a_member_alone_gives_the_other_no_vote() {
     assert!(log_of(&cluster).log_id_at(2).unwrap() == Some(own), "its own entry is gone");
     registry.shutdown();
 }
+
+/// A record of a loss that is committed and yet to be applied counts as the
+/// catalog will take it: one that another change of the nodes came before is
+/// refused as it is applied, and says nothing of a node.
+#[test]
+fn a_record_the_catalog_will_refuse_declares_nobody_lost() {
+    let node = |id: u64| MemberNode { id, name: format!("n{id}"), address: format!("x:{id}") };
+    let of = |next, ids: &[u64], lost: &[LostNode]| ClusterMembership {
+        cluster: 9,
+        next,
+        nodes: ids.iter().map(|id| node(*id)).collect(),
+        shards: vec![vec![1]],
+        lost: lost.to_vec(),
+    };
+    let now = of(4, &[1, 2, 3], &[]);
+    let (loss, other) = (of(5, &[1, 3], &[lost_b()]), of(5, &[1, 2], &[]));
+    let then = |logged: &[&ClusterMembership]| {
+        alone::once_applied(Some(now.clone()), logged.iter().map(|m| (*m).clone()).collect()).unwrap()
+    };
+    assert_eq!(then(&[]), now);
+    assert_eq!(then(&[&loss]), loss);
+    assert_eq!(then(&[&loss, &other]), loss);
+    assert_eq!(then(&[&other, &loss]), other, "a record that is refused was taken for made");
+}
