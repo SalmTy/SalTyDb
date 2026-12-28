@@ -202,6 +202,9 @@ fn a_switch_whose_cells_are_not_known_to_be_committed_is_made() {
         lead(&refs, b, None);
         cluster(a).hold_commits(Some(0), true);
         again(|| b.get("P").unwrap().move_cube(&k, 0));
+        // (Whichever is to lead the catalog after has all of its log.)
+        let logged = |n: &Node| cluster(n).catalog_logged("P").unwrap();
+        wait_long("the catalog's log", || refs.iter().all(|n| logged(n) == logged(b)), || said(&refs));
         drop(refs);
         lose(all.remove(1));
         cluster(&all[0]).hold_commits(Some(0), false);
