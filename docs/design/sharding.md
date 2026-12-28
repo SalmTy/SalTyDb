@@ -267,12 +267,21 @@ cubes that exceed one machine.
   that it had, and another transaction may have written the cube between. So the owner keeps where
   the shard's log stood as it was granted the cube (or as its own work wrote it last), and its
   writes name the place: the leader refuses them where the log has changed the cube after it, once
-  the writes prepared there are finished, or where a node was declared lost since. A node
+  the writes prepared there are finished, or where a node was declared lost since. They are refused as
+  well where a move has brought the cube to the shard after that place: what was written while the
+  cube was on another shard is in that one's log. A node
   that comes to lead a shard has applied everything the leaders before it committed there before it
   grants a cube, so the place it names has every write that was acknowledged. A leader that was
   started again, or was given the shard as a snapshot, does not know which cubes the entries before
   that changed, and takes them all for changed: a hold older than that, with other entries after
   it, is refused too.
+  A write that no owner makes waits, at the leader, for older cells of the cube that are yet to go
+  in: those an owner has prepared or on their way, though its hold has run out since (they are made
+  of what it read), and those of a transaction that was decided before the write came (its client
+  may have the answer; the leader brings its catalog up to date to know, and finishes the
+  transaction itself after 250 ms). It does not wait for prepared cells of a transaction without a
+  decision that owns no cube: two of those that each prepared a cube the other writes too would wait
+  for each other.
   An owner gives its cube up at the shard's leader only, so a node that led the shard before
   may still have the ownership in its copy: with what it knows owned, each node tells which of
   its transactions have ended (for two leases), and the new leader takes none of those up and

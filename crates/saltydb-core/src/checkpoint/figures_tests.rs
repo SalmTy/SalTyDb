@@ -277,6 +277,7 @@ fn named_fig(
         meant,
         clear: false,
         closes: false,
+        held: false,
         made_ms: None,
     }
 }

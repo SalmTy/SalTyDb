@@ -618,6 +618,11 @@ pub struct NamedCells {
     /// cube to its new shard: see `Database::move_cube`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub closes: bool,
+    /// The transaction owns the cube: it writes what it read there, so no
+    /// other write of the cube is taken until these are in or given up (see
+    /// `Database::admit_write`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub held: bool,
     /// The cube's creation time, by which it is known where it was made again
     /// under its name since. `None`: a cube the transaction makes itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -634,6 +639,7 @@ impl NamedCells {
             meant: Vec::new(),
             clear: false,
             closes: true,
+            held: false,
             made_ms: Some(made_ms),
         }
     }

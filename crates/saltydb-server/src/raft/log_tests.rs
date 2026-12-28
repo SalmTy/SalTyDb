@@ -1059,6 +1059,7 @@ fn entries_of_prepared_writes_are_found_again_and_cut_anywhere_the_log_opens_wit
             add: false,
             clear: false,
             closes: false,
+            held: false,
             made_ms: None,
             meant: vec![
                 (0..n).map(|i| meant(i, format!("e{i}"), None)).collect(),
@@ -1071,6 +1072,7 @@ fn entries_of_prepared_writes_are_found_again_and_cut_anywhere_the_log_opens_wit
             add: true,
             clear: false,
             closes: false,
+            held: false,
             made_ms: None,
             meant: vec![vec![meant(1, "e1".into(), None)], vec![meant(2, "v".into(), None)]],
         };

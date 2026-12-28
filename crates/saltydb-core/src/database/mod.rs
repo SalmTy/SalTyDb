@@ -249,12 +249,13 @@ impl crate::spread::SpreadSource for DatabaseSource<'_> {
 /// [`Database::prepare_shard`]): held until the write is applied on the
 /// leader, or is known not to be.
 #[derive(Debug, Default)]
-pub struct WritesAccepted(Vec<Arc<Cube>>);
+pub struct WritesAccepted(Vec<(Arc<Cube>, bool)>);
 
 impl Drop for WritesAccepted {
     fn drop(&mut self) {
-        for cube in &self.0 {
-            cube.write_done();
+        // (With each, whether it is its owner's.)
+        for (cube, owners) in &self.0 {
+            cube.write_done(*owners);
         }
     }
 }
@@ -1133,12 +1134,12 @@ impl Database {
                     // (Writes of attribute and control cubes go through the
                     // catalog: these are of data cubes.)
                     self.validate_shard_write(&model, cube, cells, op.adds())?;
-                    let c = self.admit_write(shard, cube, holder, deadline, &mut model, &mut accepted)?;
+                    let c = self.admit_write((shard, None), cube, holder, deadline, &mut model, &mut accepted)?;
                     incarnations.push((c.name().to_string(), c.created_ms()));
                 }
                 Op::ClearCube { cube } => {
                     stage::clearable(&model, cube)?;
-                    let c = self.admit_write(shard, cube, holder, deadline, &mut model, &mut accepted)?;
+                    let c = self.admit_write((shard, None), cube, holder, deadline, &mut model, &mut accepted)?;
                     incarnations.push((c.name().to_string(), c.created_ms()));
                 }
                 // A transaction's writes kept for a two-phase commit: held to
@@ -1147,7 +1148,7 @@ impl Database {
                 // model too, wrote a cube another transaction owned, and
                 // one that had lost its cube had its writes taken.) A cube
                 // the transaction makes is not there yet, or is another.
-                Op::PrepareTx { writes, .. } => {
+                Op::PrepareTx { txid, writes, .. } => {
                     for w in writes {
                         let there = model.cube(&w.cube).ok().map(|c| (c.shard(), c.created_ms()));
                         // (Moved since the transaction looked: it is told, and
@@ -1157,7 +1158,8 @@ impl Database {
                         }
                         let here = there.is_some_and(|(at, _)| at == shard);
                         if here || holder.owns(&w.cube).is_some() {
-                            self.admit_write(shard, &w.cube, holder, deadline, &mut model, &mut accepted)?;
+                            let of = Some(txid.as_str());
+                            self.admit_write((shard, of), &w.cube, holder, deadline, &mut model, &mut accepted)?;
                         }
                     }
                     // (Once no other owner holds them: see `validate_prepared`.)

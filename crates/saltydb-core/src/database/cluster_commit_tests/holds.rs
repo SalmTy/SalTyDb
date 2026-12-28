@@ -212,3 +212,180 @@ fn a_hold_of_before_a_node_was_lost_counts_no_more() {
     one_more(&mut t, &db, "North");
     t.commit().unwrap();
 }
+
+/// What was written to the cube while it was on another shard is in that
+/// shard's log: a hold of before the cube was moved there and back writes
+/// nothing. One taken since goes on. (The hold was taken up with the cube back
+/// where it was, whose log had nothing newer, and 11 went over the 20.)
+#[test]
+fn a_hold_of_before_the_cube_was_moved_away_and_back_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = region_with(dir.path(), true, |c| {
+        c.engine.lock_wait_seconds = 1;
+        c.sharding.shards = 2;
+    });
+    let led = Led::of(&db, false);
+    db.execute(vec![Op::AssignShard { cube: "Sales".into(), shard: 0 }]).unwrap();
+    set(&db, "North", 10.0);
+    let mut t = db.begin();
+    t.lock_cube("Sales").unwrap();
+    one_more(&mut t, &db, "North");
+    hold_lost(&db, t.id());
+    led.leads.store(true, Ordering::Release);
+    db.move_cube("Sales", 1).unwrap();
+    set(&db, "North", 20.0);
+    db.move_cube("Sales", 0).unwrap();
+    led.leads.store(false, Ordering::Release);
+    led_anew(&db, t.id());
+    refused(t.commit());
+    let mut t = db.begin();
+    t.lock_cube("Sales").unwrap();
+    one_more(&mut t, &db, "North");
+    t.commit().unwrap();
+    led.leads.store(true, Ordering::Release);
+    assert_eq!(units(&db, "North"), 21.0);
+}
+
+fn decide(db: &Database, txid: &str) {
+    let op = Op::DecideTx { txid: txid.into(), commit: true, shards: vec![0], uncommitted: false };
+    db.execute(vec![op]).unwrap();
+}
+
+fn to_north(db: &Database, v: f64) -> Vec<CellWrite> {
+    vec![CellWrite { coords: coords(&db.model(), "Sales", &["North", "Units"]), value: CellValue::Number(v) }]
+}
+
+/// What a transaction prepared that is committed, and answered, before the
+/// shard had its commit (its leader was not reached), goes in before a write
+/// that comes after it: a plain one, an increment and one of another commit in
+/// two phases. (They were taken, acknowledged, and written over by the older
+/// 11 as the shard was told of the commit.) So where the shard's leader is
+/// behind the catalog, and hears of the decision only once it asks.
+#[test]
+fn a_write_comes_after_what_was_committed_before_it() {
+    struct Late {
+        led: Arc<Led>,
+        decided: parking_lot::Mutex<Option<String>>,
+    }
+    impl Remote for Late {
+        fn execute_as(&self, d: &str, s: Option<u32>, ops: Vec<Op>, h: &Holder) -> Result<RemoteExecuted> {
+            self.led.execute_as(d, s, ops, h)
+        }
+        fn follow_catalog(&self, _: &str) {
+            if let Some(txid) = self.decided.lock().take() {
+                decide(&self.led.db(), &txid);
+            }
+        }
+        forward!(led: lock_cube unlock_cube renew_cube cube_cells cube_cell_count shard_applied_everywhere read_cells serves_reads leader_committed leaf_cells);
+    }
+    for behind in [false, true] {
+        for (how, then) in [("plain", 20.0), ("increment", 16.0), ("two phases", 20.0)] {
+            let dir = tempfile::tempdir().unwrap();
+            // (Less than the five seconds after which the shard's leader ends
+            // what it finds prepared.)
+            let db = region_with(dir.path(), true, |c| c.engine.lock_wait_seconds = 3);
+            let txid = db.prepare_without_decision("Sales", &to_north(&db, 11.0)).unwrap();
+            if !behind {
+                decide(&db, &txid);
+            }
+            db.set_remote(Arc::new(Late {
+                led: Led::of(&db, true),
+                decided: parking_lot::Mutex::new(behind.then_some(txid)),
+            }));
+            match how {
+                "plain" => set(&db, "North", 20.0),
+                "increment" => {
+                    db.execute(vec![Op::IncrementCells { cube: "Sales".into(), cells: to_north(&db, 5.0) }]).unwrap();
+                }
+                _ => {
+                    db.execute(vec![
+                        add("Region", "Mid"),
+                        Op::WriteCells { cube: "Sales".into(), cells: to_north(&db, 20.0) },
+                    ])
+                    .unwrap();
+                }
+            }
+            assert_eq!((units(&db, "North"), db.prepared_transactions()), (then, 0), "{how}, behind: {behind}");
+        }
+    }
+}
+
+/// A write waits for nothing a transaction has prepared that owns no cube and
+/// is not decided: two that each prepared a cube the other writes too would
+/// wait for each other.
+#[test]
+fn a_write_does_not_wait_for_what_is_not_decided() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = region_with(dir.path(), true, |c| c.engine.lock_wait_seconds = 1);
+    db.prepare_without_decision("Sales", &to_north(&db, 11.0)).unwrap();
+    set(&db, "North", 20.0);
+    db.execute(vec![add("Region", "Mid"), Op::WriteCells { cube: "Sales".into(), cells: to_north(&db, 21.0) }])
+        .unwrap();
+    assert_eq!((units(&db, "North"), db.prepared_transactions()), (21.0, 1));
+}
+
+/// The hold of a transaction runs out between what it prepared and its
+/// commit: a write that comes then waits for the commit, and goes over it.
+/// (It was taken at once, acknowledged, and written over by the 11, made of
+/// the 10 the transaction had read.)
+#[test]
+fn a_write_waits_for_what_an_owner_has_prepared() {
+    struct Between {
+        led: Arc<Led>,
+        writer: parking_lot::Mutex<Option<std::thread::JoinHandle<()>>>,
+    }
+    impl Remote for Between {
+        fn execute_as(&self, d: &str, s: Option<u32>, ops: Vec<Op>, h: &Holder) -> Result<RemoteExecuted> {
+            if ops.iter().any(|o| matches!(o, Op::DecideTx { .. })) {
+                let db = self.led.db();
+                hold_lost(&db, owner_of(&db, "Sales").unwrap());
+                *self.writer.lock() = Some(std::thread::spawn(move || set(&db, "North", 20.0)));
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            self.led.execute_as(d, s, ops, h)
+        }
+        forward!(led: lock_cube unlock_cube renew_cube cube_cells cube_cell_count shard_applied_everywhere read_cells serves_reads leader_committed leaf_cells);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let db = region(dir.path(), true);
+    let led = Led::of(&db, false);
+    set(&db, "North", 10.0);
+    let between = Arc::new(Between { led: led.clone(), writer: Default::default() });
+    db.set_remote(between.clone());
+    let mut t = db.begin();
+    t.lock_cube("Sales").unwrap();
+    t.execute(vec![add("Region", "Mid")]).unwrap();
+    one_more(&mut t, &db, "North");
+    t.commit().unwrap();
+    between.writer.lock().take().unwrap().join().unwrap();
+    led.leads.store(true, Ordering::Release);
+    assert_eq!((units(&db, "North"), db.prepared_transactions()), (20.0, 0));
+}
+
+/// Nor is a write taken while one of an owner is on its way whose hold has run
+/// out since it was taken; and an owner whose prepare is sent again, its answer
+/// lost, does not wait for the first one.
+#[test]
+fn a_write_waits_for_an_owners_on_its_way() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = region_with(dir.path(), true, |c| c.engine.lock_wait_seconds = 1);
+    let sales = db.model().cube("Sales").unwrap().clone();
+    db.own_cube(&sales, 7, Duration::from_secs(1), None).unwrap();
+    let at = db.applied_lsn(Some(0));
+    let holder = Holder { tx: 7, owns: vec![Owned { cube: "Sales".into(), at }], losses: 0 };
+    let write = |v| vec![Op::WriteCells { cube: "Sales".into(), cells: to_north(&db, v) }];
+    let (_, on_its_way) = db.prepare_shard(0, &write(11.0), &holder).unwrap();
+    db.release_cube(&sales, 7);
+    let taken = db.prepare_shard(0, &write(20.0), &Holder::default()).map(|_| ());
+    assert!(matches!(taken, Err(Error::LockTimeout(_))), "{taken:?}");
+    drop(on_its_way);
+    db.prepare_shard(0, &write(20.0), &Holder::default()).unwrap();
+
+    db.own_cube(&sales, 7, Duration::from_secs(1), None).unwrap();
+    let node = OneNode { db: parking_lot::Mutex::new(Arc::downgrade(&db)) };
+    let writes = vec![twophase::named(&db.model(), "Sales", &to_north(&db, 11.0), false).unwrap()];
+    for _ in 0..2 {
+        let prepare = Op::PrepareTx { txid: "D-1-1".into(), shard: 0, writes: writes.clone() };
+        node.execute_as("D", Some(0), vec![prepare], &holder).unwrap();
+    }
+}

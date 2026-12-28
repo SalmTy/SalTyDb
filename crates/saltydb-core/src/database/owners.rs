@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use super::{Database, Model, Op, WritesAccepted, MOVED};
+use crate::checkpoint::PreparedTx;
 use crate::cube::Cube;
 use crate::error::{Error, Result};
 use crate::name::NameKey;
@@ -85,11 +86,13 @@ impl Database {
     /// Takes a write of data cube `cube` of `shard` on the shard's leader
     /// for `holder` (see [`Database::prepare_shard`]): the holder's own
     /// cube only while it owns it here still; another while no other
-    /// transaction owns it, waited for until `deadline`. Counted in
-    /// `accepted` as on its way; `model` is the model it was taken on.
+    /// transaction owns it, waited for until `deadline`, nor has writes of it
+    /// prepared that this one must come after (see [`Self::comes_after`]).
+    /// Counted in `accepted` as on its way; `model` is the model it was taken
+    /// on. `txid`: the transaction in two phases that prepares the write.
     pub(super) fn admit_write(
         &self,
-        shard: u32,
+        (shard, txid): (u32, Option<&str>),
         cube: &str,
         holder: &Holder,
         deadline: Instant,
@@ -111,8 +114,8 @@ impl Database {
                      again"
                 )));
             }
-            accepted.0.push(c.clone());
-            self.unchanged_since(shard, &c, at, holder.losses, deadline)?;
+            accepted.0.push((c.clone(), true));
+            self.unchanged_since((shard, txid), &c, at, holder.losses, deadline)?;
             return Ok(c);
         }
         // Owned: wait in slices, and look the cube up again after every
@@ -123,6 +126,8 @@ impl Database {
         // the shard the cube had left, dropped when it was applied, and
         // acknowledged.)
         let mut c = model.cube(cube)?.clone();
+        let mut before = None;
+        let mut finish_at = Instant::now() + FINISH_DECIDED_AFTER;
         loop {
             let slice = (Instant::now() + Duration::from_millis(200)).min(deadline);
             let released = match c.wait_released_for(holder.tx, slice) {
@@ -145,14 +150,77 @@ impl Database {
                 c = now;
                 continue;
             }
-            // (Taken with the cube still unowned: an owner may have come
-            // between the wait and here.)
-            if released && Arc::ptr_eq(&now, &c) && c.accept(holder.tx, false) {
-                accepted.0.push(c.clone());
-                return Ok(c);
+            // (Asked again once the write is taken: from there on no owner's
+            // writes come to be prepared before it.)
+            if released && Arc::ptr_eq(&now, &c) {
+                let mut waits = self.comes_after(shard, txid, cube, &mut before);
+                // (Taken with the cube still unowned: an owner may have come
+                // between the wait and here.)
+                if !waits && c.accept(holder.tx, false) {
+                    waits = self.comes_after(shard, txid, cube, &mut before);
+                    if !waits {
+                        accepted.0.push((c.clone(), false));
+                        return Ok(c);
+                    }
+                    c.write_done(false);
+                }
+                if waits {
+                    crate::cancel::check()?;
+                    if Instant::now() >= deadline {
+                        return Err(Error::LockTimeout(cube.to_string()));
+                    }
+                    if Instant::now() >= finish_at {
+                        self.finish_decided(cube);
+                        finish_at = Instant::now() + FINISH_DECIDED_AFTER;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
             }
             c = now;
         }
+    }
+
+    /// Whether a write of `cube` that no owner makes has to wait for writes of
+    /// the cube prepared on this node, the leader of `shard`, by another
+    /// transaction than `txid`:
+    ///
+    /// - those of the cube's owner, until they are in or given up. Its hold may
+    ///   have run out since they were taken; they are of what it read.
+    /// - those of a transaction that was committed as this write came
+    ///   (`before`: which these are, looked for the first time). It may have
+    ///   been answered: its coordinator does not wait for a shard whose leader
+    ///   it does not reach.
+    ///
+    /// (Asked of nothing, the write was taken, acknowledged, and written over
+    /// as the older ones were committed at last.) Not others: they are of a
+    /// transaction that goes on beside this write, and two that each prepared a
+    /// cube the other writes too would wait for each other.
+    fn comes_after(&self, shard: u32, txid: Option<&str>, cube: &str, before: &mut Option<Vec<String>>) -> bool {
+        let of = |id: &str, p: &PreparedTx| {
+            p.shard == shard && Some(id) != txid && p.writes.iter().any(|w| !w.closes && names_equal(&w.cube, cube))
+        };
+        let mut model = self.model();
+        if model.prepared.is_empty() {
+            before.get_or_insert_default();
+            return false;
+        }
+        let before = before.get_or_insert_with(|| {
+            // (This node's catalog may be behind the decision.)
+            let mut prepared = model.prepared.iter().filter(|((id, _), p)| of(id, p));
+            if prepared.any(|((id, _), _)| model.decisions.get(id).is_none()) {
+                if let Some(remote) = self.remote.read().clone() {
+                    remote.follow_catalog(self.name());
+                }
+                model = self.model();
+            }
+            let prepared = model.prepared.iter().filter(|((id, _), p)| of(id, p)).map(|((id, _), _)| id);
+            prepared.filter(|id| model.decisions.get(id) == Some(true)).cloned().collect()
+        });
+        model.prepared.iter().filter(|((id, _), p)| of(id, p)).any(|((id, _), p)| {
+            before.contains(id)
+                || (model.decisions.get(id) != Some(false)
+                    && p.writes.iter().any(|w| w.held && names_equal(&w.cube, cube)))
+        })
     }
 
     /// Refuses the write of a cube's owner where the cube may have been
@@ -166,8 +234,17 @@ impl Database {
     /// Asked of the shard's log as this node, its leader, has applied it: all
     /// of it that was committed before the node led (see `settle_shard` of
     /// the server), and since then nobody but the owner has written the cube.
-    /// Writes of the cube still prepared are waited for.
-    fn unchanged_since(&self, shard: u32, c: &Cube, at: u64, losses: usize, deadline: Instant) -> Result<()> {
+    /// Writes of the cube still prepared, by others than `txid`, are waited for.
+    /// What was written while the cube was on another shard is in that one's
+    /// log: a cube that a move brought here since then may have changed there.
+    fn unchanged_since(
+        &self,
+        (shard, txid): (u32, Option<&str>),
+        c: &Cube,
+        at: u64,
+        losses: usize,
+        deadline: Instant,
+    ) -> Result<()> {
         let may_have_changed = || {
             Err(Error::invalid(format!(
                 "cube '{}' may have been written by others since the work that writes it came to hold it (its lease \
@@ -182,7 +259,10 @@ impl Database {
         if at == u64::MAX {
             return Ok(());
         }
-        while self.has_prepared_writes(c.name()) {
+        if c.moved().is_some_and(|m| m.shard == shard && m.pages > at) {
+            return may_have_changed();
+        }
+        while self.has_prepared_writes(c.name(), txid) {
             crate::cancel::check()?;
             if Instant::now() >= deadline {
                 return Err(Error::LockTimeout(c.name().to_string()));
@@ -359,7 +439,7 @@ impl Database {
         }
         let _waiting = crate::cancel::waiting_for(|| format!("the prepared writes to cube '{}'", cube.name()));
         let mut finish_at = Instant::now() + FINISH_DECIDED_AFTER;
-        while self.has_prepared_writes(cube.name()) {
+        while self.has_prepared_writes(cube.name(), None) {
             let cancelled = crate::cancel::check();
             if cancelled.is_err() || Instant::now() >= deadline {
                 cube.release_owner(tx);
@@ -421,11 +501,12 @@ impl Database {
         }
     }
 
-    /// Whether a two-phase transaction's writes to cube `name` are prepared
-    /// on this node and not yet committed or aborted.
-    fn has_prepared_writes(&self, name: &str) -> bool {
+    /// Whether writes to cube `name` of a two-phase transaction other than
+    /// `but` are prepared on this node and not yet committed or aborted.
+    fn has_prepared_writes(&self, name: &str, but: Option<&str>) -> bool {
         let key = NameKey::new(name);
-        self.model().prepared.values().any(|p| p.writes.iter().any(|w| NameKey::new(&w.cube) == key))
+        let of = |p: &PreparedTx| p.writes.iter().any(|w| NameKey::new(&w.cube) == key);
+        self.model().prepared.iter().any(|((id, _), p)| Some(id.as_str()) != but && of(p))
     }
 
     /// Keeps a cube for the transaction that owns it here (see

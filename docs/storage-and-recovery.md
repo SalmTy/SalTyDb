@@ -63,7 +63,8 @@ shards) commits in three steps:
    entry. That entry is the commit point.
 3. **Commit**: each shard group logs a commit record that applies the prepared writes, in that
    shard's log order (a cell of an element that no longer has that name, type and hierarchy is
-   left out).
+   left out). Where a shard's leader is not reached the transaction is answered all the same, and
+   its cells go in once there is one; a later write of the cube waits for them.
 
 A cube a run clears (`CubeClearData`) is cleared the same way: the clear is an entry of its shard's
 log, or part of what is prepared there, at its place among the run's writes to that shard. Every

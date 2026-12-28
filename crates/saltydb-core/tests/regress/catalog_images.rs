@@ -448,6 +448,7 @@ fn named_cells(db: &Db, cube: &str, cells: Vec<(Vec<String>, CellValue)>) -> sal
         meant,
         clear: false,
         closes: false,
+        held: false,
         made_ms: None,
     }
 }
@@ -509,6 +510,7 @@ fn a_prepared_write_is_followed_by_what_its_ids_meant_where_it_was_staged() {
         add: false,
         clear: false,
         closes: false,
+        held: false,
         made_ms: None,
         meant: vec![vec![meant(900, "a"), meant(here[0], "b")], vec![meant(700, "v")]],
     };

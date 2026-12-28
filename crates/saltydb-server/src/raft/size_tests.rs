@@ -49,6 +49,7 @@ fn writes_into_sandboxes_holds_and_prepared_writes_weigh_their_cells() {
             add: false,
             clear: false,
             closes: false,
+            held: false,
             made_ms: None,
             meant: Vec::new(),
         }],

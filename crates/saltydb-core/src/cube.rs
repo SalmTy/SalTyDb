@@ -83,6 +83,11 @@ pub struct Cube {
     /// is taken, and applied once its group has it). Changed under `owner`;
     /// a new owner waits for them (see `accept`).
     accepted: std::sync::atomic::AtomicU64,
+    /// Those of them that are their owner's. Its hold may run out while they
+    /// are on their way: no other write is taken until they are applied, or
+    /// known not to be (it would be written over by them, which are of what
+    /// the owner read before it). Changed under `owner`.
+    accepted_owners: std::sync::atomic::AtomicU64,
     /// Consolidations of a cube with rules (valid for one model generation
     /// and one state of the cubes the rules read).
     rule_cache: Striped<Versioned>,
@@ -741,6 +746,7 @@ impl Cube {
             owner: Mutex::new((0, None)),
             owner_released: parking_lot::Condvar::new(),
             accepted: std::sync::atomic::AtomicU64::new(0),
+            accepted_owners: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -833,7 +839,8 @@ impl Cube {
 
     /// Takes a write of transaction `holder` for the cube, on the leader of
     /// its shard, counted until [`Self::write_done`] (see `accepted`): if
-    /// the cube has no owner other than `holder`, or, where `must_own`
+    /// the cube has no owner other than `holder`, and no write of an owner that
+    /// was is on its way, or, where `must_own`
     /// (`holder` owns the cube), only if `holder` owns it here still (its
     /// lease not run out).
     pub(crate) fn accept(&self, holder: u64, must_own: bool) -> bool {
@@ -843,18 +850,34 @@ impl Cube {
         let live = Self::live_owner(&owner);
         let taken = match must_own {
             true => holder != 0 && live == holder,
-            false => live == 0 || live == holder,
+            false => self.free_for(live, holder),
         };
         if taken {
             self.accepted.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            if must_own {
+                self.accepted_owners.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            }
         }
         drop(owner);
         taken
     }
 
-    /// A write taken with [`Self::accept`] is applied, or will not be.
-    pub(crate) fn write_done(&self) {
+    /// Whether a write of `holder` can be taken for the cube, owned by `live`
+    /// (call with `owner` locked).
+    fn free_for(&self, live: u64, holder: u64) -> bool {
+        match live {
+            0 => self.accepted_owners.load(std::sync::atomic::Ordering::Acquire) == 0,
+            owner => owner == holder,
+        }
+    }
+
+    /// A write taken with [`Self::accept`] (`must_own` as there) is applied,
+    /// or will not be.
+    pub(crate) fn write_done(&self, must_own: bool) {
         let _owner = self.owner.lock();
+        if must_own {
+            self.accepted_owners.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
         self.accepted.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
         self.owner_released.notify_all();
     }
@@ -926,14 +949,15 @@ impl Cube {
         Self::live_owner(&self.owner.lock())
     }
 
-    /// Waits until the cube has no owner other than `holder` (or the deadline
+    /// Waits until the cube has no owner other than `holder`, and no write of
+    /// one that was is on its way (see [`Self::accept`]; or the deadline
     /// passes, or the current work is cancelled).
     pub(crate) fn wait_released_for(&self, holder: u64, deadline: std::time::Instant) -> crate::error::Result<()> {
         let _waiting = crate::cancel::waiting_for(|| format!("cube '{}', owned by a running transaction", self.name));
         let mut owner = self.owner.lock();
         loop {
             let live = Self::live_owner(&owner);
-            if live == 0 || live == holder {
+            if self.free_for(live, holder) {
                 return Ok(());
             }
             crate::cancel::check()?;

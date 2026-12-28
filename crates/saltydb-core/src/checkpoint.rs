@@ -2319,6 +2319,7 @@ mod stored_fields_tests {
             meant: Vec::new(),
             clear: false,
             closes: false,
+            held: false,
             made_ms: None,
         };
         for field in ["cube", "cells", "add", "meant"] {

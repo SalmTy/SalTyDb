@@ -321,6 +321,7 @@ pub(super) fn named(model: &Model, cube: &str, cells: &[CellWrite], add: bool) -
         meant,
         clear: false,
         closes: false,
+        held: false,
         made_ms,
     })
 }
@@ -467,7 +468,8 @@ impl Database {
         // over several groups wrote cubes other transactions owned.) A shard
         // that refuses has prepared nothing, and the others are aborted.
         let holder = CURRENT_HOLDER.with(|h| h.borrow().clone());
-        let prepare = |shard: u32, writes: Vec<NamedCells>| {
+        let prepare = |shard: u32, mut writes: Vec<NamedCells>| {
+            writes.iter_mut().for_each(|w| w.held = holder.owns(&w.cube).is_some());
             let ops = vec![Op::PrepareTx { txid: txid.clone(), shard, writes }];
             remote.execute_as(self.name(), Some(shard), ops, &holder)
         };

@@ -323,6 +323,7 @@ pub(crate) fn samples() -> Vec<Op> {
         add: false,
         clear: false,
         closes: false,
+        held: false,
         made_ms: None,
         meant: vec![
             vec![AddressedElement { id: 1, name: s("a"), element_type: ElementType::Numeric, hierarchy: None }],
