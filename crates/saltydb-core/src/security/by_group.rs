@@ -249,6 +249,14 @@ const LARGE: usize = 256;
 /// one: each question asked every one of them.
 const APART: usize = 4;
 
+/// Of a user in fewer large groups, too, where those beside the largest
+/// have so much together: this many times that is more than the largest
+/// has. (Asked about each cell, two tables of 50,000 rights take nearly
+/// twice as long as one, and four three times. A few thousand rights of a
+/// user's own beside everybody's 200,000 stay apart: put together, each
+/// user would keep a copy of everybody's.)
+const ALIKE: usize = 4;
+
 /// Entries gone over for each request, at most: the small groups' put
 /// together, and those of all tables but the largest to tell whether
 /// anything is hidden. What takes more is kept for the set of groups.
@@ -259,6 +267,11 @@ const AT_ONCE: usize = 1024;
 /// asking in turn find their own, whichever they are: with less room each
 /// would find its own just given up.)
 const SETS_KEPT: usize = 32;
+
+/// The tables of a few large groups are put together only while what is
+/// kept of whole sets comes to no more than so many times the rights
+/// stored: past that they are asked one by one, and push nothing out.
+const SETS_PUT_TOGETHER: usize = 8;
 
 /// Every stored right of a security cube, by group.
 #[derive(Debug, Default)]
@@ -363,11 +376,13 @@ impl ByGroup {
         groups.iter().all(|g| self.range(*g).len() < LARGE || made(g))
     }
 
-    /// The rights of some groups (`groups` names each once).
-    fn rights(&self, groups: &[ElementId]) -> GroupRights {
+    /// The rights of some groups (`groups` names each once), with room for
+    /// so many entries more among the sets kept.
+    fn rights(&self, groups: &[ElementId], room: usize) -> GroupRights {
         let (large, small): (Vec<_>, Vec<_>) =
             groups.iter().map(|g| (*g, self.range(*g))).partition(|(_, r)| r.len() >= LARGE);
-        let together = self.together(groups);
+        let all: usize = large.iter().chain(&small).map(|(_, r)| r.len()).sum();
+        let together = large.len() > APART || self.together(groups) && all <= room;
         let mut tables = Vec::new();
         let mut entries = Entries::default();
         for (_, range) in small.into_iter().chain(large.iter().filter(|_| together).cloned()) {
@@ -387,9 +402,13 @@ impl ByGroup {
         GroupRights { first, others: tables, own, ..GroupRights::default() }
     }
 
-    /// Whether the tables of some groups are put together to one.
+    /// Whether the tables of some groups are put together to one, where
+    /// there is room for it.
     fn together(&self, groups: &[ElementId]) -> bool {
-        groups.iter().filter(|g| self.range(**g).len() >= LARGE).count() > APART
+        let large = || groups.iter().map(|g| self.range(*g).len()).filter(|n| *n >= LARGE);
+        let most = large().max().unwrap_or(0);
+        let rest = large().sum::<usize>() - most;
+        large().count() > APART || rest > AT_ONCE && rest.saturating_mul(ALIKE) > most
     }
 
     /// Whether the rights of some groups are put together, and whether they
@@ -470,6 +489,12 @@ impl Slot {
         Some(rights.clone())
     }
 
+    /// The entries there is room for before tables stay apart (see
+    /// `SETS_PUT_TOGETHER`).
+    fn room(&self, stored: usize) -> usize {
+        stored.saturating_mul(SETS_PUT_TOGETHER).saturating_sub(self.held)
+    }
+
     /// Whether what was gone through would have paid for putting the rights
     /// in order.
     fn earned(&self, stored: usize) -> bool {
@@ -548,7 +573,7 @@ pub(super) fn at_hand(sec: &Cube, groups: &[ElementId]) -> Option<Arc<GroupRight
         by_group
     };
     sec.used();
-    Some(Arc::new(by_group.rights(&set)))
+    Some(Arc::new(by_group.rights(&set, 0)))
 }
 
 /// Whether a request that has asked about `asked` places one by one, for
@@ -660,7 +685,8 @@ pub(super) fn read(sec: &Cube, groups: &[ElementId]) -> Arc<GroupRights> {
         by_group = Some(made);
     }
     if let Some(by_group) = by_group {
-        let rights = Arc::new(by_group.rights(&set));
+        let room = kept.slot.lock().room(stored);
+        let rights = Arc::new(by_group.rights(&set, room));
         if !by_group.at_once(&set) {
             let mut slot = kept.slot.lock();
             if unchanged(&mut slot) {
@@ -899,7 +925,7 @@ mod tests {
         let mut slot = Slot::default();
         let (many, few): (Vec<ElementId>, Vec<ElementId>) = ((0..=APART as ElementId).collect(), vec![0, 1]);
         for set in [&many, &few] {
-            slot.keep(set.clone(), &Arc::new(by_group.rights(set)), 1 << 20);
+            slot.keep(set.clone(), &Arc::new(by_group.rights(set, 0)), 1 << 20);
         }
         slot.publish(&by_group);
         assert!(slot.find(&many).is_some() && slot.find(&few).is_none());
@@ -959,7 +985,7 @@ mod tests {
         // (0 and 2 to 7 close every place, 1 opens all of them.)
         let of_group = |group| if group == 1 { Level::Read } else { Level::None };
         let by_group = alike(8, LARGE as u32, of_group);
-        let of = |groups: &[ElementId]| by_group.rights(groups);
+        let of = |groups: &[ElementId]| by_group.rights(groups, 0);
         for groups in [&[0, 1][..], &[1, 2, 3, 4], &[0, 1, 2, 3, 4, 5, 6, 7]] {
             let (rights, together) = (of(groups), by_group.together(groups));
             assert_eq!(together, groups.len() > APART);
@@ -972,6 +998,69 @@ mod tests {
         // (The largest is its users', the rest is gone over for each.)
         let wide = alike(3, AT_ONCE as u32, of_group);
         assert!(wide.at_once(&[0, 1]) && !wide.at_once(&[0, 1, 2]));
+    }
+
+    /// The tables of two groups with much the same number of rights are put
+    /// together while there is room, one that has few beside the largest's
+    /// is not; the rights are the same either way.
+    #[test]
+    fn a_few_groups_alike_are_put_together_while_there_is_room() {
+        const MOST: u32 = 6000;
+        // (0 has a right at every place, 1 and 2 at some.)
+        let mut by_group = alike(1, MOST, |_| Level::Read);
+        for (group, step) in [(1, 3), (2, 5)] {
+            by_group.groups.push((group, by_group.levels.len()));
+            for place in (0..MOST).step_by(step) {
+                by_group.keys.push(place);
+                by_group.levels.push(if place % 2 == 0 { Level::None } else { Level::Write });
+            }
+        }
+        let tables = |groups: &[ElementId], room| by_group.rights(groups, room).tables().count();
+        assert_eq!([tables(&[0, 1], 8000), tables(&[0, 1], 7999), tables(&[0, 1], 0)], [1, 2, 2]);
+        assert_eq!([tables(&[0, 2], 1 << 20), tables(&[1, 2], 1 << 20)], [2, 1]);
+        let (one, apart) = (by_group.rights(&[0, 1], 1 << 20), by_group.rights(&[0, 1], 0));
+        for place in 0..MOST + 1 {
+            assert_eq!(one.level(&[0], &[place]), apart.level(&[0], &[place]), "{place}");
+        }
+        for need in [Level::Read, Level::Write, Level::Admin] {
+            assert_eq!(one.restricts(need), apart.restricts(need));
+        }
+    }
+
+    /// Room is what is kept of whole sets leaves of some times the rights
+    /// stored: a set put together takes of it, and without any the next
+    /// has its groups' own tables.
+    #[test]
+    fn a_set_put_together_takes_of_the_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = moat(dir.path());
+        const PIERS: usize = 1200;
+        let add = |i| Op::AddElement {
+            dimension: "Pier".into(),
+            hierarchy: String::new(),
+            name: format!("q{i}"),
+            element_type: ElementType::Numeric,
+        };
+        db.execute((0..PIERS).map(add).chain([Op::CreateGroup { name: "Divers".into() }]).collect()).unwrap();
+        let model = db.model();
+        let sec = model.cube("}CellSecurity_Moat").unwrap();
+        let at = |i: usize, group: &str| model.resolve(sec, &[format!("q{i}").as_str().into(), group.into()]).unwrap();
+        let groups = ["Wardens", "Pilots", "Divers"];
+        let cells = (0..PIERS * 3)
+            .map(|n| CellWrite { coords: at(n / 3, groups[n % 3]), value: CellValue::String("READ".into()) });
+        db.execute(vec![Op::WriteCells { cube: "}CellSecurity_Moat".into(), cells: cells.collect() }]).unwrap();
+        let [w, p, d] = groups.map(|g| at(0, g)[1]);
+        read(sec, &[w]);
+        assert_eq!(read(sec, &[w, p]).tables().count(), 1);
+        let room = |held| {
+            let mut slot = sec.kept_rights().slot.lock();
+            assert!(slot.by_group.is_some());
+            slot.held += held;
+            slot.room(3 * PIERS)
+        };
+        assert_eq!(room(0), 8 * 3 * PIERS - (PIERS + 2 + 16));
+        assert_eq!(room(8 * 3 * PIERS), 0);
+        assert_eq!(read(sec, &[w, d]).tables().count(), 2);
     }
 
     /// What is kept is of the newest version it was asked at: one who read
