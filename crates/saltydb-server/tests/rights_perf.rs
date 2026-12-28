@@ -4,7 +4,8 @@
 //! user after another. The same measurements on two models built by one
 //! helper: every user in a group of their own (nothing of a user's rights
 //! is another's too) and the users in ten sets of groups; as many rights
-//! are stored in the one as in the other.
+//! are stored in the one as in the other. (And in a third, each user in
+//! thirty of forty groups, by ten sets.)
 //!
 //! Beside each time is what was counted (`security::work`): passes over a
 //! cube's texts and the texts they went over, rights read one by one, the
@@ -17,7 +18,8 @@
 //! of them signed in), `SALTYDB_RIGHTS_ELEMENTS` (20,000),
 //! `SALTYDB_RIGHTS_EXPANDED` (2: the groups `Groups?$expand=Users` is
 //! asked for; at some 2 s a group when this was written, all 5,000 of the
-//! first model would have taken hours).
+//! first model would have taken hours), `SALTYDB_RIGHTS_WRITES` (40: rights
+//! written, and memberships, with one request after each).
 
 use std::alloc::{GlobalAlloc, Layout};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -25,10 +27,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use saltydb_core::mdx::{self, AllowAll, MdxOptions};
-use saltydb_core::security::{work, ElementFilter, Principal};
+use saltydb_core::security::{work, ElementFilter, Level, Principal};
 use saltydb_core::{CellValue, CellWrite, Database, ElementType, Op};
 use saltydb_server::compat::SCHEMA_ALIAS;
-use saltydb_server::config::SecurityMode;
+use saltydb_server::config::{OAuthConfig, SecurityMode};
 use saltydb_server::testkit::{self, http, Served};
 use serde_json::{json, Value};
 
@@ -37,6 +39,13 @@ use serde_json::{json, Value};
 struct Counting;
 
 static ALLOCATED: AtomicU64 = AtomicU64::new(0);
+/// The bytes given back.
+static FREED: AtomicU64 = AtomicU64::new(0);
+
+/// The bytes held now.
+fn held() -> i64 {
+    ALLOCATED.load(Relaxed) as i64 - FREED.load(Relaxed) as i64
+}
 
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
@@ -45,11 +54,13 @@ unsafe impl GlobalAlloc for Counting {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        FREED.fetch_add(layout.size() as u64, Relaxed);
         mimalloc::MiMalloc.dealloc(ptr, layout)
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         ALLOCATED.fetch_add(new_size.saturating_sub(layout.size()) as u64, Relaxed);
+        FREED.fetch_add(layout.size().saturating_sub(new_size) as u64, Relaxed);
         mimalloc::MiMalloc.realloc(ptr, layout, new_size)
     }
 }
@@ -65,6 +76,8 @@ const SUBSET_NAMES: usize = 20;
 const MONTHS: usize = 12;
 /// Sets of groups in the model that has few.
 const SETS: usize = 10;
+/// Groups in the model whose users are in many, and those each is in.
+const BROAD: (usize, usize) = (40, 30);
 
 fn size(variable: &str, default: usize) -> usize {
     std::env::var(variable).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
@@ -75,6 +88,7 @@ struct Sizes {
     sessions: usize,
     elements: usize,
     expanded: usize,
+    writes: usize,
 }
 
 impl Sizes {
@@ -85,6 +99,7 @@ impl Sizes {
             sessions: size("SALTYDB_RIGHTS_SESSIONS", 500).min(users),
             elements: size("SALTYDB_RIGHTS_ELEMENTS", 20_000).max(1000),
             expanded: size("SALTYDB_RIGHTS_EXPANDED", 2),
+            writes: size("SALTYDB_RIGHTS_WRITES", 40),
         }
     }
 }
@@ -96,6 +111,8 @@ enum Shape {
     Own,
     /// Each in one of ten groups, and in `everyone`.
     Sets,
+    /// Each in thirty groups of forty, and in `everyone`: ten sets.
+    Broad,
 }
 
 impl Shape {
@@ -103,6 +120,15 @@ impl Shape {
         match self {
             Shape::Own => users,
             Shape::Sets => SETS,
+            Shape::Broad => BROAD.0,
+        }
+    }
+
+    /// The groups of a user but `everyone`, of `groups`.
+    fn of(self, user: usize, groups: usize) -> Vec<usize> {
+        match self {
+            Shape::Own | Shape::Sets => vec![user % groups],
+            Shape::Broad => (0..BROAD.1).map(|n| (user % SETS * 3 + n) % groups).collect(),
         }
     }
 }
@@ -188,7 +214,8 @@ fn fill(db: &Database, shape: Shape, s: &Sizes, secured: bool) {
         .iter()
         .enumerate()
         .flat_map(|(u, &id)| {
-            [(vec![id, everyone], "everyone"), (vec![id, groups[u % groups.len()]], names[u % groups.len()].as_str())]
+            let own = shape.of(u, groups.len()).into_iter().map(|g| (vec![id, groups[g]], names[g].as_str()));
+            std::iter::once((vec![id, everyone], "everyone")).chain(own.collect::<Vec<_>>())
         })
         .collect();
     texts(db, "}ClientGroups", memberships);
@@ -287,15 +314,58 @@ fn measure(label: &str, runs: usize, mut f: impl FnMut()) -> work::Work {
 
 fn serve(shape: Shape, s: &Sizes, secured: bool) -> (tempfile::TempDir, Served, Arc<Database>) {
     let dir = tempfile::tempdir().unwrap();
+    let mut jwk: Value = serde_json::from_str(include_str!("data/sso/authority-rsa.jwk.json")).unwrap();
+    jwk["kid"] = json!("sig");
+    jwk["use"] = json!("sig");
+    let keys = dir.path().join("keys.json");
+    std::fs::write(&keys, json!({ "keys": [jwk] }).to_string()).unwrap();
     let served = testkit::serve_database("db", dir.path(), |c| {
-        c.security.mode = SecurityMode::Basic;
+        c.security.mode = SecurityMode::Mixed;
         c.security.admin_password = PASSWORD.into();
+        c.security.oauth = Some(OAuthConfig {
+            issuer: "https://id.example".into(),
+            audience: "cubes".into(),
+            jwks_file: Some(keys),
+            ..Default::default()
+        });
     });
     let db = served.registry.get("db").unwrap().clone();
     let t = Instant::now();
     fill(&db, shape, s, secured);
     eprintln!("(model built in {:?})", t.elapsed());
     (dir, served, db)
+}
+
+/// An identity provider's token of a user.
+fn provider_token(user: &str) -> String {
+    saltydb_server::jwt::install();
+    let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+    header.kid = Some("sig".into());
+    let key = jsonwebtoken::EncodingKey::from_rsa_pem(include_bytes!("data/sso/authority-rsa.pem")).unwrap();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let claims = json!({ "iss": "https://id.example", "aud": "cubes", "sub": user, "iat": now, "exp": now + 7200 });
+    format!("Bearer {}", jsonwebtoken::encode(&header, &claims, &key).unwrap())
+}
+
+/// A request's worth of rights of each of `users`, without the server
+/// around it: whether cells of `Sales` are hidden, the rights on 6,000 of
+/// them and on every element of `Item`.
+fn rights_asked(db: &Database, users: std::ops::Range<usize>) -> usize {
+    let model = db.model();
+    let sales = model.cube("Sales").unwrap();
+    let items: Vec<u32> = model.dimension("Item").unwrap().default_hierarchy().unwrap().members().collect();
+    let months: Vec<u32> = model.dimension("Month").unwrap().default_hierarchy().unwrap().members().collect();
+    let mut seen = 0;
+    for u in users {
+        let p = Principal::for_user(&model, &format!("u{u}")).unwrap();
+        let cells = p.cell_security(&model, sales).unwrap();
+        cells.restricts(Level::Read);
+        for i in &items[..500] {
+            seen += months.iter().filter(|m| cells.allows(&[*i, **m], Level::Read)).count();
+        }
+        seen += items.iter().filter(|i| p.element_allows(&model, "Item", **i, Level::Read)).count();
+    }
+    seen
 }
 
 /// The measurements of rights on one model.
@@ -320,6 +390,13 @@ fn rights_of(shape: Shape) {
         get(&admin, &format!("Groups?$top={}&$expand=Users($select=Name)", s.expanded));
     });
 
+    measure("the users of one group", 1, || {
+        get(&admin, "Groups('g7')/Users?$select=Name");
+    });
+    measure("the access review", 1, || {
+        ask(&admin, "POST", "saltydb.AccessReview", Some(&json!({})));
+    });
+
     // A request with an application token.
     let (secret, token) = saltydb_server::auth::new_api_token("batch", None);
     db.execute(vec![Op::CreateApiToken { user: "u1".into(), token }]).unwrap();
@@ -327,6 +404,35 @@ fn rights_of(shape: Shape) {
     let by_token = || assert_eq!(send(&base, ("Authorization", &bearer), "GET", "Configuration", None).0, 200);
     by_token();
     measure("a request with an application token", 5, by_token);
+    // (A user of a provider's has no password here.)
+    db.execute(vec![
+        Op::CreateUser { name: "sso".into(), friendly_name: None, password_hash: None, enabled: true },
+        Op::SetUserGroups { user: "sso".into(), groups: vec!["everyone".into(), "g2".into()] },
+    ])
+    .unwrap();
+    let provided = provider_token("sso");
+    let by_provider = || assert_eq!(send(&base, ("Authorization", &provided), "GET", "Configuration", None).0, 200);
+    by_provider();
+    measure("a request with a provider's token", 5, by_provider);
+    let hundred = |auth: &str| {
+        for _ in 0..100 {
+            assert_eq!(send(&base, ("Authorization", auth), "GET", "Configuration", None).0, 200);
+        }
+    };
+    measure("a hundred requests with an application token", 3, || hundred(&bearer));
+    measure("a hundred requests with a provider's token", 3, || hundred(&provided));
+    let member = |more: bool| {
+        let own = shape.of(s.users - 2, shape.groups(s.users)).into_iter().map(|g| format!("g{g}"));
+        let more = more.then(|| "OperationsAdmin".to_string());
+        let groups = std::iter::once("everyone".to_string()).chain(own).chain(more).collect();
+        db.execute(vec![Op::SetUserGroups { user: format!("u{}", s.users - 2), groups }]).unwrap();
+    };
+    measure("requests with an application token, a membership written before each", 1, || {
+        for n in 0..s.writes {
+            member(n % 2 == 0);
+            by_token();
+        }
+    });
 
     // Many sessions, and one membership that changes.
     let sessions: Vec<String> = (0..s.sessions).map(|u| session(&base, &format!("u{u}"))).collect();
@@ -387,6 +493,49 @@ fn rights_of(shape: Shape) {
     };
     measure("a grid of secured cells, every session in turn after one right was written", 1, in_turn);
     measure("a grid of secured cells, every session in turn again", 1, in_turn);
+    let mut last = false;
+    measure("a grid of secured cells and a listing of the elements, one right written before each", 1, || {
+        for c in sessions.iter().cycle().take(s.writes) {
+            last = !last;
+            right(if last { "READ" } else { "WRITE" });
+            grid(c, &secured);
+            right(if last { "WRITE" } else { "READ" });
+            get(c, listing);
+        }
+    });
+
+    // Without the server: what is kept is what is held after it that was
+    // not before.
+    right("READ");
+    let each = s.sessions;
+    let before = held();
+    measure("a request's rights, one user after another once a right was written, in process", 1, || {
+        assert!(rights_asked(&db, 0..each) > 0);
+    });
+    println!("rights of those users kept: {:.1} KB", (held() - before) as f64 / 1e3);
+    measure("a request's rights, one user after another again, in process", 3, || {
+        assert!(rights_asked(&db, 0..each) > 0);
+    });
+    measure("a request's rights, one user again and again, in process", 3, || {
+        for _ in 0..each {
+            assert!(rights_asked(&db, 3..4) > 0);
+        }
+    });
+    measure("a request's rights, one right written before each, in process", 3, || {
+        for u in 0..s.writes {
+            last = !last;
+            right(if last { "READ" } else { "WRITE" });
+            assert!(rights_asked(&db, u..u + 1) > 0);
+        }
+    });
+    measure("a request's rights, one right written before every two, in process", 3, || {
+        for u in 0..s.writes {
+            last = !last;
+            right(if last { "READ" } else { "WRITE" });
+            assert!(rights_asked(&db, u..u + 2) > 0);
+        }
+    });
+
     let few = "Dimensions('Item')/Hierarchies('Item')/Elements?$select=Name&$filter=Name eq 'i7'";
     measure("the secured elements filtered, every session in turn", 1, || {
         for c in &sessions {
@@ -454,13 +603,25 @@ fn rights_with_ten_sets_of_groups() {
     rights_of(Shape::Sets);
 }
 
+/// 5,000 users in thirty groups each.
+#[test]
+#[ignore = "performance measurement"]
+fn rights_with_users_of_many_groups() {
+    rights_of(Shape::Broad);
+}
+
 /// Queries of which the first tuples are asked for, in a model without
 /// element security: as an administrator, and as a user of two groups.
 #[test]
 #[ignore = "performance measurement"]
 fn first_tuples_without_element_security() {
-    let s =
-        Sizes { users: SETS, sessions: 0, elements: size("SALTYDB_RIGHTS_ELEMENTS", 20_000).max(1000), expanded: 0 };
+    let s = Sizes {
+        users: SETS,
+        sessions: 0,
+        elements: size("SALTYDB_RIGHTS_ELEMENTS", 20_000).max(1000),
+        expanded: 0,
+        writes: 0,
+    };
     let dir = tempfile::tempdir().unwrap();
     let mut c = saltydb_core::DatabaseConfig::in_dir("open", dir.path());
     c.storage.sync_mode = saltydb_core::config::SyncMode::Never;
