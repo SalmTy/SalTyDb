@@ -472,6 +472,8 @@ impl Database {
             remote.execute_as(self.name(), Some(shard), ops, &holder)
         };
         let together = shards.len() > 1 && !crate::executor::on_worker();
+        let cubes_of = |writes: &[NamedCells]| writes.iter().map(|w| NameKey::new(&w.cube)).collect();
+        let cubes: BTreeMap<u32, Vec<NameKey>> = shards.iter().map(|(s, writes)| (*s, cubes_of(writes))).collect();
         let mut answers: Vec<(u32, Result<RemoteExecuted>)> = Vec::with_capacity(shards.len());
         if together {
             std::thread::scope(|s| {
@@ -560,24 +562,35 @@ impl Database {
             Some(shard),
             vec![Op::CommitTx { txid: txid.clone(), shard }],
         ) {
-            Ok(r) => self.shards.saw(shard, r.lsn),
+            Ok(r) => {
+                self.shards.saw(shard, r.lsn);
+                Some((shard, r.lsn))
+            }
             Err(e) => {
                 // Decided: the shard's leader finishes it.
                 tracing::warn!(%txid, shard, error = %e, "two-phase commit: shard commit deferred");
                 self.shards.saw_unfinished(shard, &txid, prepared_at.get(&shard).copied().unwrap_or(0));
+                None
             }
         };
-        if together {
+        let written: Vec<Option<(u32, u64)>> = if together {
             std::thread::scope(|s| {
-                for shard in prepared {
+                let sent = prepared.into_iter().map(|shard| {
                     let carried = crate::context::Carried::capture();
                     let commit = &commit;
-                    s.spawn(move || carried.run(|| commit(shard)));
-                }
-            });
+                    s.spawn(move || carried.run(|| commit(shard)))
+                });
+                let sent: Vec<_> = sent.collect();
+                sent.into_iter().map(|c| c.join().unwrap_or_else(|why| std::panic::resume_unwind(why))).collect()
+            })
         } else {
-            prepared.into_iter().for_each(commit);
-        }
+            prepared.into_iter().map(commit).collect()
+        };
+        owners::WRITTEN_AT.with_borrow_mut(|w| {
+            for (shard, lsn) in written.into_iter().flatten() {
+                w.extend(cubes[&shard].iter().map(|c| (c.clone(), lsn)));
+            }
+        });
         unseen.map_or(Ok(lsn), Err)
     }
 
@@ -1062,7 +1075,7 @@ mod tests {
         let (_dir, db, _) = with_answers_lost("Refused", true);
         let remote = Arc::new(AnswerLost { refuse: Some(1), ..AnswerLost::new(&db) });
         db.set_remote(remote.clone());
-        let holder = Holder { tx: 9, owns: vec!["Sales".into()] };
+        let holder = Holder { tx: 9, owns: vec![Owned { cube: "Sales".into(), at: 0 }], losses: 0 };
         let _restore = RestoreHolder(CURRENT_HOLDER.with(|h| h.replace(holder)));
         let failed = db.run_two_phase(Vec::new(), shards);
         assert!(matches!(failed, Err(Error::LockTimeout(_))), "{failed:?}");

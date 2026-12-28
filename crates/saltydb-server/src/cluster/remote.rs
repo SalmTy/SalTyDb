@@ -15,8 +15,7 @@ impl Remote for Cluster {
             db: database.into(),
             group: shard,
             ops: ops.clone(),
-            holder: holder.tx,
-            owns: holder.owns.clone(),
+            holder: holder.clone(),
             catalog,
             user: saltydb_core::audit::acting(),
         };

@@ -25,7 +25,8 @@ use super::*;
 /// * 4: the members of a group with the entry that made them so (its
 ///   voters alone before), a group's change of members with the asking
 ///   node's catalog position, the nodes another one knows, a node asked for its number and given one,
-///   the end of a node's log of the catalog with the cubes it knows owned, and in the
+///   the end of a node's log of the catalog with the cubes it knows owned, since
+///   where in its shard's log a write's transaction owns each cube, and in the
 ///   handshake the number of which cluster the connection is for.
 pub(super) const WIRE_VERSION: u32 = 4;
 

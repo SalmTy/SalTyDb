@@ -531,8 +531,7 @@ fn a_write_refused_by_a_member_that_does_not_lead_is_not_one_that_may_be_made() 
         db: "P".into(),
         group: Some(shard),
         ops,
-        holder: 0,
-        owns: Vec::new(),
+        holder: saltydb_core::Holder::default(),
         catalog: db.last_lsn(),
         user: None,
     };

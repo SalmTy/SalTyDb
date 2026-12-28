@@ -98,14 +98,12 @@ enum Msg {
     SnapshotPiece,
     SnapshotOk(SnapshotResponse<TypeConfig>),
     /// A transaction for the group's leader to commit, on behalf of
-    /// transaction `holder` (0: none), which owns the cubes `owns` (see
-    /// `Remote::execute_as`).
+    /// transaction `holder` (see `Remote::execute_as`).
     Execute {
         db: String,
         group: Group,
         ops: Vec<Op>,
-        holder: u64,
-        owns: Vec<String>,
+        holder: saltydb_core::Holder,
         /// Who made the change (logged with it where it is applied).
         user: Option<String>,
         /// The catalog position of the node asking: the node answering
@@ -2261,6 +2259,8 @@ mod copies_tests;
 mod election_tests;
 #[cfg(test)]
 mod founding_tests;
+#[cfg(test)]
+mod holds_tests;
 #[cfg(test)]
 mod lost_back_tests;
 #[cfg(test)]

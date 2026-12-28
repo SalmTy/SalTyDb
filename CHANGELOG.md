@@ -89,23 +89,26 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 - Clusters: a node removed while it was down or cut off shuts its members of the consensus groups down once it is back and reaches the others, and says so in its event log, with what is to be done before its folders are emptied. It called elections for good, which nobody answered.
 - Tests: a failed test of a cluster says what each node was at (state, leader, term and positions of each consensus group, the time votes took to be saved) and what it went through before: its terms, the votes it asked for and gave, its connections, and the time each took.
 - Tests: a wait for the nodes of a cluster that runs out says what is missing and where each node's consensus groups are; the refusal of `AddNode` and `RemoveNode` says how far each member got.
+- Clusters: a process run, or a transaction, that owns a cube and writes what it read there no longer writes over what another one wrote meanwhile. Where its node lost touch with the leader of the cube's shard for longer than `Engine.LockLeaseSeconds`, that leader let the next writer have the cube; if another node then came to lead the shard, it took the first one's ownership up again, and an acknowledged write between was gone. The run is refused as it commits (its last part, where it had committed in its middle), with nothing of it written and a message that says to do it again. That can happen without such a write too, where the new leader cannot tell: it was started again since, or a node was declared lost.
+- Clusters: a node that has just come to lead a shard grants a cube to a run only once it has applied everything that was committed there before. It could grant it a moment earlier, and the run read the cube without the last write and wrote over it.
 - Clusters: a transaction over several shards that was aborted, as its node had stood still, and is then told to commit by that node is refused however many others were committed meanwhile. After more than 100,000 of them the abort was forgotten: the transaction's changes of the model were made without its cells, and it was answered as committed. The catalog keeps the latest 100,000 aborts beside the latest 100,000 commits.
-
-### Faster
 - Tests: a node of a test that is started on a port somebody still has waits for it, for up to half a minute.
 - Tests: the memory a request's body takes is measured with a body of 17 MB: what the connection holds beside it is the same for any body, and was more than the test's margin for one of 9 MB on a busy machine.
+
+### Faster
 
 - Queries with large axes (crossjoins, zero-suppressed rows) no longer work out `DisplayInfo` and `DisplayInfoAbove` of every member: each is worked out for a request that shows it, once a cellset, and is that of the query. Since 0.9.0-beta.26 both were worked out for every axis, which made such queries 10 to 35% slower. Where they are shown, runs of leaves and an inner set repeated under every outer member take less work. (A query answered by another node of a cluster still works both out, to send them with the axes.)
 - Queries through a sandbox that show values alone no longer look for the cells changed there: the first reader of `Updateable` does, and is told what the sandbox had changed when the query ran, whatever was written, published or discarded since. Since 0.9.0-beta.26 every query through a sandbox went through all its changed cells of the cube (repeated totals took 4.6 ms where they took 0.3). What is kept for that reader is which cells came to be changed or stopped being since the query, however often they were written; it counts against `Server.CellsetMemoryMb` with the cellsets, the oldest of which go when the limit is passed.
 
+- Clusters: a commit over several shards, or of a model change with cells, takes the same time however many came before it. The catalog's list of decisions was copied whole for each: beside the 100,000 it keeps, a commit took 9.9 ms where the first ones took 0.6 (a node alone, without waiting for the disk).
+
 ### Less memory
 
+- An answer that is written as it is sent (a large cellset, a listing) is held in pieces of 64 KB while the client is slower than the server. Most pieces took 128 KB, half of it unused. For a request of 1M cells whose client reads slowly, client and server of a test together held 2.1 MB and hold 1.2.
 - A sandbox that had been read stayed in memory once it was discarded, published, shared or deleted (or its cube, its owner or the whole database went), until the server stopped: its cells, the cells of the cube under it and all of the model as it was read through it. A process that read and wrote in a sandbox by turns left as much behind at every write, with a copy of all the sandbox's cells. All of it is freed now, and such a process writes the sandbox's cells in place.
 
-- Clusters: a commit over several shards, or of a model change with cells, takes the same time however many came before it. The catalog's list of decisions was copied whole for each: beside the 100,000 it keeps, a commit took 9.9 ms where the first ones took 0.6 (a node alone, without waiting for the disk).
 ## 0.9.0-beta.27
 
-- An answer that is written as it is sent (a large cellset, a listing) is held in pieces of 64 KB while the client is slower than the server. Most pieces took 128 KB, half of it unused. For a request of 1M cells whose client reads slowly, client and server of a test together held 2.1 MB and hold 1.2.
 **Before upgrading:** a data folder made by 0.9.0-beta.26 or earlier does not open with this version (checkpoint format 15, log version 7). Make the data folder again with this version.
 
 **Before upgrading:** the nodes of a cluster tell each other a wire version (3) first on every connection, and a node of 0.9.0-beta.26 or earlier tells none: it and a node of this version refuse each other. Stop every node of a cluster, install this version on each, and start them (a cluster is upgraded all at once).

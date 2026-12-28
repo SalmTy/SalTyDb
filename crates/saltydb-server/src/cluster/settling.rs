@@ -11,7 +11,8 @@
 //! be gone, with the others not told yet. But each is in the logs of a
 //! majority of the catalog's voters, so the furthest log of any majority has
 //! them all. The new leader asks for the end of the others' logs, not for what
-//! they have applied, and waits until it has applied that far itself.
+//! they have applied, and waits until it has applied that far itself. Of the
+//! shard's own log it waits until it has applied an entry of its own term.
 //!
 //! Fewer than a majority that answer show nothing: the shard is not settled,
 //! and the nodes are asked again.
@@ -88,10 +89,34 @@ impl Cluster {
         caught_up?;
         let named = db.moves_end(shard).max(db.applied_lsn(Some(shard)));
         self.log_is_past(database, Some(shard), named, most)?;
+        self.has_what_was_before(&raft, database, shard, term, most)?;
         if let Some(log) = log.filter(|_| unheld) {
             log.forget_unheld();
         }
         self.settled.lock().insert(key, term);
+        Ok(())
+    }
+
+    /// Waits, for `most` at most, until this node has applied what was
+    /// committed in a shard's log before it came to lead it in `term`: it has
+    /// once it applied an entry of its own term, the first of which it logs as
+    /// it is elected. A cube is granted, and an owner's write is held against
+    /// what others wrote (see `Database::prepare_shard`), at the place this node
+    /// has come to. (Granted before, the owner was told a place before a write
+    /// the last leader had acknowledged, and wrote over it.)
+    fn has_what_was_before(&self, raft: &Raft, db: &str, shard: u32, term: u64, most: Duration) -> Result<()> {
+        let name = group_name(db, Some(shard));
+        let _waiting =
+            saltydb_core::cancel::waiting_for(|| format!("{name}: what was written before this node led it"));
+        let deadline = Instant::now() + most;
+        while raft.metrics().borrow_watched().last_applied.is_none_or(|at| at.leader_id.term < term) {
+            if Instant::now() >= deadline || self.stop.load(Ordering::Acquire) {
+                return Err(unsent(io_err(format!(
+                    "{name}: this node leads it since a moment ago, and has yet to apply what was written before"
+                ))));
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
         Ok(())
     }
 

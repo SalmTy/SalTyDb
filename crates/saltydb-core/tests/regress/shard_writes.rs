@@ -108,7 +108,7 @@ fn only_the_owner_writes_a_cube_that_is_owned() {
         Err(saltydb_core::Error::LockTimeout(_))
     ));
     assert!(began.elapsed() >= Duration::from_millis(900), "{:?}", began.elapsed());
-    let (write, accepted) = db.prepare_shard(0, &ops, &saltydb_core::Holder { tx: 7, owns: vec![] }).unwrap();
+    let (write, accepted) = db.prepare_shard(0, &ops, &saltydb_core::Holder { tx: 7, ..Default::default() }).unwrap();
     apply(&db, &write, &ops).unwrap();
     drop(accepted);
     assert_eq!(num(&db, "C", &["a", "v"]), 5.0);

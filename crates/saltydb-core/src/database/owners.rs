@@ -3,6 +3,7 @@
 //! up of it (see [`super::Remote::settle_owners`]).
 
 use crate::name::names_equal;
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use super::{Database, Model, Op, WritesAccepted, MOVED};
@@ -15,6 +16,13 @@ use std::sync::Arc;
 /// before it finishes them itself (see [`Database::own_settled`]): their
 /// coordinator sends the decision at once, and is given the time to.
 const FINISH_DECIDED_AFTER: Duration = Duration::from_millis(250);
+
+thread_local! {
+    /// Where in its shard's log each cube was written that this thread wrote
+    /// through the cluster since this was last taken (see
+    /// `Transaction::commit_and_continue`).
+    pub(super) static WRITTEN_AT: std::cell::RefCell<HashMap<NameKey, u64>> = Default::default();
+}
 
 /// `d` in whole milliseconds, as a lease is told.
 fn ms(d: Duration) -> u64 {
@@ -42,15 +50,35 @@ pub struct Holder {
     /// still. (One that had lost a cube, its lease run out or the leader
     /// not told of it, had its write taken on top of what it read before
     /// another writer changed the cube.)
-    pub owns: Vec<String>,
+    pub owns: Vec<Owned>,
+    /// How many nodes had been declared lost as it came to own the first of
+    /// them, as its node knew: a shard that goes on without a lost node may
+    /// lack what the transaction read, and the places of its log are others.
+    pub losses: usize,
+}
+
+/// A cube a transaction owns.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Owned {
+    pub cube: String,
+    /// How far the log of the cube's shard was as the transaction came to
+    /// own it, or wrote it last: nothing after has changed the cube, if the
+    /// transaction has owned it all along (`u64::MAX`: it is no shard's).
+    pub at: u64,
 }
 
 impl Holder {
-    /// Whether the transaction owns `cube` (and a write of it must find
-    /// it owned by the transaction at the leader).
-    pub(super) fn owns(&self, cube: &str) -> bool {
-        self.tx != 0 && self.owns.iter().any(|c| names_equal(c, cube))
+    /// Since where in the log of its shard the transaction owns `cube`, if it
+    /// does (and a write of it must find it owned by the transaction at the
+    /// leader).
+    pub(super) fn owns(&self, cube: &str) -> Option<u64> {
+        self.owns.iter().find(|o| self.tx != 0 && names_equal(&o.cube, cube)).map(|o| o.at)
     }
+}
+
+/// How many nodes a model has recorded as declared lost.
+pub(super) fn losses(model: &Model) -> usize {
+    model.cluster.as_ref().map_or(0, |m| m.lost.len())
 }
 
 impl Database {
@@ -68,7 +96,7 @@ impl Database {
         model: &mut Arc<Model>,
         accepted: &mut WritesAccepted,
     ) -> Result<Arc<Cube>> {
-        if holder.owns(cube) {
+        if let Some(at) = holder.owns(cube) {
             // The holder's own cube: taken only while it owns it here still
             // (nobody else wrote it since it was read).
             *model = self.model();
@@ -84,6 +112,7 @@ impl Database {
                 )));
             }
             accepted.0.push(c.clone());
+            self.unchanged_since(shard, &c, at, holder.losses, deadline)?;
             return Ok(c);
         }
         // Owned: wait in slices, and look the cube up again after every
@@ -123,6 +152,46 @@ impl Database {
                 return Ok(c);
             }
             c = now;
+        }
+    }
+
+    /// Refuses the write of a cube's owner where the cube may have been
+    /// written since the owner came to own it, at `at` in the shard's log: it
+    /// owns the cube here, and may not have all along. (Its lease ran out at
+    /// a leader that had lost touch with it, which took another's write; the
+    /// next leader was told of the hold by the owner's node, which knew of
+    /// nothing, and took it up. The owner's write, on what it had read, went
+    /// over the other one, which was acknowledged.)
+    ///
+    /// Asked of the shard's log as this node, its leader, has applied it: all
+    /// of it that was committed before the node led (see `settle_shard` of
+    /// the server), and since then nobody but the owner has written the cube.
+    /// Writes of the cube still prepared are waited for.
+    fn unchanged_since(&self, shard: u32, c: &Cube, at: u64, losses: usize, deadline: Instant) -> Result<()> {
+        let may_have_changed = || {
+            Err(Error::invalid(format!(
+                "cube '{}' may have been written by others since the work that writes it came to hold it (its lease \
+                 ran out meanwhile, or the cube's shard went on without a node that was lost); nothing of the work \
+                 is written: do it again",
+                c.name()
+            )))
+        };
+        if self::losses(&self.model()) > losses {
+            return may_have_changed();
+        }
+        if at == u64::MAX {
+            return Ok(());
+        }
+        while self.has_prepared_writes(c.name()) {
+            crate::cancel::check()?;
+            if Instant::now() >= deadline {
+                return Err(Error::LockTimeout(c.name().to_string()));
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        match self.shards.last_written(shard, c.name(), self.applied_lsn(Some(shard))) <= at {
+            true => Ok(()),
+            false => may_have_changed(),
         }
     }
 

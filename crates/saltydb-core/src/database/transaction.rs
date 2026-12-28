@@ -21,6 +21,11 @@ pub struct Transaction<'a> {
     pub(super) owned: Vec<Arc<Cube>>,
     /// Cubes owned at the leader of their shard on another node.
     pub(super) owned_remote: Vec<Arc<Cube>>,
+    /// On a cluster: how far the log of its shard was as each of them came to
+    /// be owned, or was written by this transaction's work last, and how many
+    /// nodes had been declared lost before the first (see [`Holder`]).
+    pub(super) owned_at: HashMap<NameKey, u64>,
+    pub(super) losses: Option<usize>,
     /// Named locks held (see [`Self::lock_name`]).
     pub(super) named: Vec<NameKey>,
     pub(super) base_generation: u64,
@@ -245,6 +250,10 @@ impl Transaction<'_> {
         let c = committed.as_ref().unwrap_or(c);
         let wait = self.db.config.engine.lock_wait();
         let remote = self.db.remote.read().clone();
+        if remote.is_some() {
+            // (Before it is asked for.)
+            self.losses.get_or_insert_with(|| owners::losses(&self.db.model()));
+        }
         match remote {
             Some(r) if committed.is_some() && !c.is_control() && !r.serves_reads(self.db.name(), c.shard()) => {
                 let lease = self.db.config.engine.lock_lease();
@@ -253,6 +262,7 @@ impl Transaction<'_> {
                 // Renewed from here on, for as long as the transaction lives.
                 self.db.owned_elsewhere.lock().push((self.id, c.name().to_string(), c.shard()));
                 self.db.shards.saw(c.shard(), lsn);
+                self.owned_at.insert(NameKey::new(c.name()), lsn);
                 // This node's copy of the shard catches up with what the
                 // leader had applied when it granted the lock; other writers
                 // of the cube are held off from here on, so the copy then
@@ -283,6 +293,7 @@ impl Transaction<'_> {
                 // the shard's leader once another node leads it (see
                 // `spawn_lease_renewal`).
                 if remote.is_some() && committed.is_some() && !c.is_control() {
+                    self.owned_at.insert(NameKey::new(c.name()), self.db.applied_lsn(Some(c.shard())));
                     self.db.owned_here.lock().push((self.id, c.name().to_string(), c.shard()));
                 }
             }
@@ -729,9 +740,16 @@ impl Transaction<'_> {
         let (refuse, refused, security_closed) = (self.refuse, self.refused, self.security_closed);
         let kept: Vec<Arc<Cube>> =
             self.owned.iter().filter(|c| locked.contains(&NameKey::new(c.name()))).cloned().collect();
+        let (mut owned_at, losses) = (self.owned_at.clone(), self.losses);
+        owners::WRITTEN_AT.take();
         let done = std::mem::replace(self, stand_in).commit();
         let mut next = self.db.begin();
         next.id = id;
+        // (What it wrote of them itself is no change by others. Where a
+        // shard's leader did not say where in its log, it may be taken for
+        // one, and the next commit that writes the cube is refused.)
+        owned_at.extend(owners::WRITTEN_AT.take());
+        (next.owned_at, next.losses) = (owned_at, losses);
         self.reads_of.goes_on_from(next.base.clone());
         next.reads_of = self.reads_of.clone();
         next.named = named;
@@ -749,6 +767,10 @@ impl Transaction<'_> {
                     held.release_owner(id);
                     if now.acquire_owner(id, wait, None, Some(&self.db.waits)).is_err() {
                         continue;
+                    }
+                    if !now.is_control() {
+                        let at = self.db.applied_lsn(Some(now.shard()));
+                        next.owned_at.insert(NameKey::new(now.name()), at);
                     }
                     now
                 }
@@ -839,9 +861,13 @@ impl Transaction<'_> {
                 .iter()
                 .chain(&self.owned_remote)
                 .filter(|c| committed.cube(c.name()).is_ok())
-                .map(|c| c.name().to_string())
+                .map(|c| Owned {
+                    cube: c.name().to_string(),
+                    at: self.owned_at.get(&NameKey::new(c.name())).copied().unwrap_or(u64::MAX),
+                })
                 .collect();
-            return db.commit_staged_on_cluster(&model, ops, Holder { tx: self.id, owns });
+            let losses = self.losses.unwrap_or(usize::MAX);
+            return db.commit_staged_on_cluster(&model, ops, Holder { tx: self.id, owns, losses });
         }
         // Only cell writes and no model change since the transaction began:
         // the model stays as it is, so model changes are only held off

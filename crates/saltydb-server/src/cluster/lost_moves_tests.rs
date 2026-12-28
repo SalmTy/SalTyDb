@@ -11,7 +11,7 @@ use saltydb_core::ops::NamedCells;
 use std::sync::atomic::AtomicU64;
 
 /// Has `node` lead a group it has a member of.
-fn lead(all: &[&Node], node: &Node, group: Group) {
+pub(super) fn lead(all: &[&Node], node: &Node, group: Group) {
     let leads = |n: &Node| cluster(n).leading("P", group).is_ok();
     let to = cluster(node).me();
     let ask = || {
@@ -25,7 +25,7 @@ fn lead(all: &[&Node], node: &Node, group: Group) {
     wait_long(&format!("node {to} to lead {group:?}"), ask, || said(all));
 }
 
-fn shard_of(node: &Node, cube: &str) -> u32 {
+pub(super) fn shard_of(node: &Node, cube: &str) -> u32 {
     node.get("P").unwrap().model().cube(cube).unwrap().shard()
 }
 
@@ -42,7 +42,9 @@ fn closed_for_a_move(mover: &Node, cube: &str, to: u32) -> Vec<Op> {
     let db = mover.get("P").unwrap();
     let from = shard_of(mover, cube);
     let staged = format!("{}{cube}", saltydb_core::database::MOVING_PREFIX);
-    let holder = saltydb_core::Holder { tx: (cluster(mover).me() << 48) + 77, owns: vec![cube.to_string()] };
+    let owns = vec![saltydb_core::Owned { cube: cube.to_string(), at: u64::MAX }];
+    let losses = cluster(mover).membership().lost.len();
+    let holder = saltydb_core::Holder { tx: (cluster(mover).me() << 48) + 77, owns, losses };
     let long = Duration::from_secs(10);
     let asks: &dyn Remote = &**cluster(mover);
     again(|| asks.lock_cube("P", from, cube, holder.tx, long, long));

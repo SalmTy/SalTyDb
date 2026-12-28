@@ -894,7 +894,7 @@ pub(super) fn answer(cluster: &Cluster, msg: Msg, to: NodeId) -> Result<Msg> {
             let raft = consensus(cluster, &db, group, to)?;
             cluster.receive_piece(&db, group, raft, id, offset, data.0, end)?
         }
-        Msg::Execute { db, group, ops, holder, owns, catalog, user } => {
+        Msg::Execute { db, group, ops, holder, catalog, user } => {
             let db = cluster.database(&db)?;
             // (A shard's write: the catalog's own changes are proposed
             // where they are applied.)
@@ -908,9 +908,7 @@ pub(super) fn answer(cluster: &Cluster, msg: Msg, to: NodeId) -> Result<Msg> {
                 }
                 db.await_catalog(catalog)?;
             }
-            saltydb_core::audit::acting_as(user, || {
-                cluster.write_local(&db, group, ops, &saltydb_core::Holder { tx: holder, owns })
-            })?
+            saltydb_core::audit::acting_as(user, || cluster.write_local(&db, group, ops, &holder))?
         }
         Msg::AppliedHere { db, shard, index } => Msg::Applied(cluster.applied_here(&db, shard, index)),
         Msg::GroupMembers { db, group } => Msg::MembersAt(cluster.committed_members(&db, group)),

@@ -263,6 +263,16 @@ cubes that exceed one machine.
   what is left of their leases, so the next writer waits for the owner as it did at the old
   leader. This is done as soon as the node leads; a grant, a write or a cube given up
   that comes first waits for it.
+  A hold that had lapsed at the old leader is so taken up again, as the owner's node does not know
+  that it had, and another transaction may have written the cube between. So the owner keeps where
+  the shard's log stood as it was granted the cube (or as its own work wrote it last), and its
+  writes name the place: the leader refuses them where the log has changed the cube after it, once
+  the writes prepared there are finished, or where a node was declared lost since. A node
+  that comes to lead a shard has applied everything the leaders before it committed there before it
+  grants a cube, so the place it names has every write that was acknowledged. A leader that was
+  started again, or was given the shard as a snapshot, does not know which cubes the entries before
+  that changed, and takes them all for changed: a hold older than that, with other entries after
+  it, is refused too.
   An owner gives its cube up at the shard's leader only, so a node that led the shard before
   may still have the ownership in its copy: with what it knows owned, each node tells which of
   its transactions have ended (for two leases), and the new leader takes none of those up and

@@ -216,8 +216,8 @@ pub use config::{
 };
 pub use cube::{CellKind, Cube};
 pub use database::{
-    staging_of, CubeMove, Database, DatabaseSource, Holder, LoggedChange, ReadPin, Remote, RemoteExecuted, ShardInfo,
-    ShardOwners, ShardWrite, Transaction, WritesAccepted, MOVING_PREFIX,
+    staging_of, CubeMove, Database, DatabaseSource, Holder, LoggedChange, Owned, ReadPin, Remote, RemoteExecuted,
+    ShardInfo, ShardOwners, ShardWrite, Transaction, WritesAccepted, MOVING_PREFIX,
 };
 pub use dimension::{AttrValue, AttributeKind, Dimension, ElementId, ElementType, Hierarchy};
 pub use error::{Denial, Error, Result};

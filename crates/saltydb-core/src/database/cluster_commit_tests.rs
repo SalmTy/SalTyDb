@@ -377,7 +377,7 @@ fn a_write_of_an_element_deleted_meanwhile_is_left_out() {
             cells.extend(south);
             t.execute(vec![w]).unwrap();
             db.execute(vec![delete("Region", "South")]).unwrap();
-            let seven = Holder { tx: 7, owns: vec!["Sales".into()] };
+            let seven = Holder { tx: 7, owns: vec![Owned { cube: "Sales".into(), at: 0 }], losses: 0 };
             CURRENT_HOLDER.with(|h| *h.borrow_mut() = seven.clone());
             t.commit().unwrap();
             assert_eq!(CURRENT_HOLDER.with(|h| h.borrow().clone()), seven);
@@ -1127,7 +1127,7 @@ impl Remote for Led {
         let db = self.db();
         let c = db.model().cube(cube)?.clone();
         db.own_cube(&c, holder, wait, Some(lease))?;
-        Ok(0)
+        Ok(db.applied_lsn(Some(c.shard())))
     }
     fn unlock_cube(&self, _: &str, _: u32, cube: &str, holder: u64) -> Result<()> {
         let db = self.db();
@@ -2397,6 +2397,7 @@ fn a_shard_the_checkpoint_knows_is_kept_without_its_logs_folder() {
 }
 
 mod decisions;
+mod holds;
 mod moved_snapshots;
 mod moves;
 mod orders;

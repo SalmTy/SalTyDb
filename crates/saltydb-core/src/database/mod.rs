@@ -384,7 +384,7 @@ pub use moves::staging_of;
 mod owners;
 mod remote_noted;
 mod run_reads;
-pub use owners::{Holder, ShardOwners};
+pub use owners::{Holder, Owned, ShardOwners};
 mod shards;
 mod snapshots;
 pub use shards::*;
@@ -1089,6 +1089,8 @@ impl Database {
         // (The shard the write went to: what this node's reads of the cube
         // then wait for. It was the shard the first try was sent to.)
         self.shards.saw(shard, lsn);
+        let cubes = ops.iter().filter_map(Op::cells_of).map(|c| (NameKey::new(c), lsn));
+        owners::WRITTEN_AT.with_borrow_mut(|w| w.extend(cubes));
         Ok(lsn)
     }
 
@@ -1154,7 +1156,7 @@ impl Database {
                             return Err(Error::invalid(format!("cube '{}' {MOVED}", w.cube)));
                         }
                         let here = there.is_some_and(|(at, _)| at == shard);
-                        if here || holder.owns(&w.cube) {
+                        if here || holder.owns(&w.cube).is_some() {
                             self.admit_write(shard, &w.cube, holder, deadline, &mut model, &mut accepted)?;
                         }
                     }
@@ -2094,6 +2096,8 @@ impl Database {
             id: self.next_transaction_id(),
             owned: Vec::new(),
             owned_remote: Vec::new(),
+            owned_at: HashMap::new(),
+            losses: None,
             named: Vec::new(),
             base_generation: base.generation,
             sandbox_writes,
