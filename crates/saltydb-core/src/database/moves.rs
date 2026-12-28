@@ -66,15 +66,25 @@ const STAGING_ENDS: usize = 17;
 /// The longest name a cube can have.
 const LONGEST_NAME: usize = 255;
 
-/// What the names of the staging cubes of a cube begin with.
+/// What the names of the staging cubes of a cube begin with. Where the cube's
+/// name is too long for them, the end of it is told by a number made of the
+/// whole, the same on every node. (It was cut off: of two cubes whose names
+/// begin alike, the move of one took away the staging cube of the other's.)
 fn staging_stem(cube: &str) -> String {
     let mut stem = format!("{MOVING_PREFIX}{cube}");
-    let mut most = stem.len().min(LONGEST_NAME - STAGING_ENDS);
+    let room = LONGEST_NAME - STAGING_ENDS;
+    if stem.len() <= room {
+        return stem;
+    }
+    // (FNV-1a, of the name as names are compared.)
+    let fnv = |h: u64, b: &u8| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3);
+    let whole = NameKey::new(cube).as_str().as_bytes().iter().fold(0xcbf2_9ce4_8422_2325, fnv);
+    let mut most = room - STAGING_ENDS;
     while !stem.is_char_boundary(most) {
         most -= 1;
     }
     stem.truncate(most);
-    stem
+    format!("{stem}~{whole:016x}")
 }
 
 /// A name for the staging cube of a move, which no other move's has: a page or

@@ -94,7 +94,8 @@ Rebalancing moves whole cubes between shards (`POST Cubes('c')/saltydb.MoveToSha
 {"Shard": n}`, admin). The cube stays readable throughout; writers wait (the mover owns the
 cube at the leader of its shard, as a read-modify-write does) and then write to the new shard:
 
-1. A staging cube is created on the target shard, `Moving_~<cube>~` and a number of the move's own (no
+1. A staging cube is created on the target shard, `Moving_~<cube>~` and a number of the move's own (of
+   a name too long for that, the end is a number made of the whole name; no
    other move writes into it, however late what it sent arrives), and the cube's cells are
    copied into it in pages of 100K through the target shard's own log, so every replica of
    that shard gets them in order. The pages are all of one scan, by the node that leads the cube's

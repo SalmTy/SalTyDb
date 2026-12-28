@@ -586,6 +586,32 @@ fn staging_cubes_are_known_by_their_cube() {
     }
 }
 
+/// Two cubes whose long names begin alike are moved at the same time, neither
+/// taking the other's staging cube away. (The second deleted the first one's,
+/// whose move then failed.)
+#[test]
+fn moves_of_cubes_whose_long_names_begin_alike_leave_each_other_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = leader(dir.path());
+    let [one, other] = ["a", "b"].map(|end| format!("{}{end}", "é".repeat(126)));
+    for name in [&one, &other] {
+        db.execute(vec![
+            Op::CreateCube { name: name.clone(), dimensions: vec!["Region".into(), "Measure".into()] },
+            Op::AssignShard { cube: name.clone(), shard: 0 },
+        ])
+        .unwrap();
+    }
+    let then = other.clone();
+    at_step("copied", move |db| {
+        assert!(staging_of(&db.model(), &then).is_empty());
+        db.move_cube(&then, 1).unwrap();
+    });
+    db.move_cube(&one, 1).unwrap();
+    let model = db.model();
+    assert_eq!([&one, &other].map(|c| model.cube(c).unwrap().shard()), [1, 1]);
+    assert!(model.cubes().all(|c| !c.name().starts_with(MOVING_PREFIX)));
+}
+
 /// A node given a snapshot of the shard from while the cube was closed has it
 /// closed too, applies what follows, and ends as the others.
 #[test]
