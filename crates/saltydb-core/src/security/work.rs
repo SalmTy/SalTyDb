@@ -78,7 +78,7 @@ impl Drop for Asked {
 /// (What a principal knows of a cell security cube goes with it.)
 impl Drop for super::CellRights {
     fn drop(&mut self) {
-        CELLS.fetch_add(self.asked as u64, Relaxed);
+        CELLS.fetch_add(self.asked.places() as u64, Relaxed);
     }
 }
 

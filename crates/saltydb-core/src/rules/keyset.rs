@@ -969,6 +969,10 @@ impl IdBits {
         self.0[word] |= 1 << (e % 64);
     }
 
+    pub(crate) fn bytes(&self) -> usize {
+        self.0.capacity() * 8
+    }
+
     #[inline]
     pub(crate) fn holds(&self, e: ElementId) -> bool {
         self.0.get(e as usize / 64).is_some_and(|w| w & (1 << (e % 64)) != 0)

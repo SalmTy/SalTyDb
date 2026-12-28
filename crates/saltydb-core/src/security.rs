@@ -44,10 +44,13 @@ use crate::model::Model;
 use crate::name::NameKey;
 use crate::value::CellValue;
 
+mod by_group;
 mod memberships;
 mod passwords;
 mod shape;
 pub mod work;
+pub(crate) use by_group::KeptRights;
+use by_group::{GroupRights, OneByOne};
 pub(crate) use memberships::KeptMemberships;
 pub use memberships::Memberships;
 pub use passwords::common_password;
@@ -514,14 +517,12 @@ pub enum Level {
 
 impl Level {
     pub fn parse(s: &str) -> Level {
-        match s.trim().to_ascii_uppercase().as_str() {
-            "READ" => Level::Read,
-            "WRITE" => Level::Write,
-            "RESERVE" => Level::Reserve,
-            "LOCK" => Level::Lock,
-            "ADMIN" => Level::Admin,
-            _ => Level::None,
-        }
+        let s = s.trim();
+        let named = |l: &Level| l.name().is_some_and(|n| s.eq_ignore_ascii_case(n));
+        [Level::Read, Level::Write, Level::Reserve, Level::Lock, Level::Admin]
+            .into_iter()
+            .find(named)
+            .unwrap_or(Level::None)
     }
 
     /// The level's name as `parse` reads it; `None` for no right.
@@ -809,14 +810,14 @@ struct ElementRights {
     /// (see `Principal::themselves_alone`).
     own: Option<Option<ElementId>>,
     /// Elements asked about cell by cell so far.
-    asked: usize,
+    asked: OneByOne,
     /// How often any was asked about (for the test).
     #[cfg(test)]
     checked: usize,
-    /// Every element's level, from one pass over the security cube's stored
-    /// cells (once many elements are asked about, and the cube has no
-    /// rules); an element without an entry has `NONE`.
-    table: Option<rustc_hash::FxHashMap<ElementId, Level>>,
+    /// Every element's level: where they are kept with the security cube,
+    /// or once many elements are asked about; an element without an entry
+    /// has `NONE`.
+    table: Option<std::sync::Arc<GroupRights>>,
     /// Levels read cell by cell: the level, and whether it is exact (a check
     /// stops at the first group that gives what it needs: then the level is
     /// only known to be at least that).
@@ -1256,8 +1257,8 @@ impl Principal {
                 version,
                 stored,
                 untold,
-                table: if stored { shared_table(&sec, version, &groups) } else { None },
-                asked: 0,
+                table: if stored { by_group::at_hand(&sec, &groups) } else { None },
+                asked: Default::default(),
                 seen: Default::default(),
                 last: None,
                 key: Vec::new(),
@@ -1488,18 +1489,23 @@ impl Principal {
                 _ => Level::Write,
             };
         };
+        if rights.asked.places() == 0 && rights.table.is_none() && !model.calculates(&cube) {
+            rights.table = by_group::at_hand(&cube, &self.group_ids(model));
+        }
+        let in_table = |table: &GroupRights| table.level(&[0], &[element]).unwrap_or(Level::None);
         if let Some(table) = &rights.table {
-            return table.get(&element).copied().unwrap_or(Level::None);
+            return in_table(table);
         }
         match rights.known.get(&element) {
             Some((l, true)) => return *l,
             Some((l, false)) if *l >= enough => return *l,
             _ => {}
         }
-        rights.asked += 1;
-        let read = rights.asked.saturating_mul(self.groups.len().max(1));
+        rights.asked.one_more(&cube, self.groups.len());
+        let asked = rights.asked.places();
+        let read = asked.saturating_mul(self.groups.len().max(1));
         let elements = model.dimension(dim).map_or(usize::MAX, |d| d.id_capacity());
-        if rights.asked > ELEMENT_SCAN_AFTER
+        if asked > ELEMENT_SCAN_AFTER
             && !rights.one_by_one
             && read.saturating_mul(8) >= elements
             && model.calculates(&cube)
@@ -1508,31 +1514,19 @@ impl Principal {
             // at a time (an element out once a group gives it ADMIN).
             let groups = self.group_ids(model);
             if let Some(table) = self.routed_together(|| rule_rights(model, &cube, &groups)) {
-                let level = table.get(&element).copied().unwrap_or(Level::None);
-                rights.table = Some(table);
+                let level = in_table(&table);
+                rights.table = Some(std::sync::Arc::new(table));
                 rights.known = Default::default();
                 return level;
             }
             rights.one_by_one = true;
         }
-        if rights.asked > ELEMENT_SCAN_AFTER
-            && read.saturating_mul(8) >= cube.stored_cells().1
-            && !model.calculates(&cube)
-        {
-            // Many elements asked about: every element's level from one
-            // pass over the stored rights (only the user's groups count).
-            let groups: rustc_hash::FxHashSet<ElementId> = self.group_ids(model).iter().copied().collect();
-            let mut table: rustc_hash::FxHashMap<ElementId, Level> = rustc_hash::FxHashMap::default();
-            cube.with_store(|store| {
-                store.for_each_text(|k, v| {
-                    if k.len() == 2 && groups.contains(&k[1]) {
-                        let l = Level::parse(v);
-                        let e = table.entry(k[0]).or_insert(Level::None);
-                        *e = (*e).max(l);
-                    }
-                });
-            });
-            let level = table.get(&element).copied().unwrap_or(Level::None);
+        if by_group::due(&cube, asked, ELEMENT_SCAN_AFTER, self.groups.len()) && !model.calculates(&cube) {
+            // Many elements asked about: the rights of the user's groups on
+            // all of them.
+            let table = by_group::read(&cube, &self.group_ids(model));
+            let level = in_table(&table);
+            rights.asked.read_together();
             rights.table = Some(table);
             rights.known = Default::default();
             return level;
@@ -1563,10 +1557,10 @@ impl Principal {
 
 /// Every element's level in an element security cube whose rights rules
 /// give, for some groups: the groups no statement names from the stored
-/// rights in one pass, the others read in batches, a group at a time.
+/// rights (see `by_group`), the others read in batches, a group at a time.
 /// (Where some of a batch cannot be told, which it does not say, each of
 /// its rights is asked by itself.)
-fn rule_rights(model: &Model, cube: &Cube, groups: &[ElementId]) -> Option<rustc_hash::FxHashMap<ElementId, Level>> {
+fn rule_rights(model: &Model, cube: &Cube, groups: &[ElementId]) -> Option<GroupRights> {
     let dims = model.cube_dims(cube).ok()?;
     let d = dims.first()?;
     let ruled: Option<Vec<ElementId>> =
@@ -1575,20 +1569,13 @@ fn rule_rights(model: &Model, cube: &Cube, groups: &[ElementId]) -> Option<rustc
         Some(named) => groups.iter().partition(|g| named.binary_search(g).is_ok()),
         None => (groups.to_vec(), Vec::new()),
     };
+    let stored = match stored.is_empty() {
+        true => std::sync::Arc::default(),
+        false => by_group::read(cube, &stored),
+    };
     let mut table: rustc_hash::FxHashMap<ElementId, Level> = rustc_hash::FxHashMap::default();
-    if !stored.is_empty() {
-        let stored: rustc_hash::FxHashSet<ElementId> = stored.into_iter().collect();
-        cube.with_store(|store| {
-            store.for_each_text(|k, v| {
-                if k.len() == 2 && stored.contains(&k[1]) {
-                    let at = table.entry(k[0]).or_insert(Level::None);
-                    *at = (*at).max(Level::parse(v));
-                }
-            });
-        });
-    }
     let mut open: Vec<ElementId> = (0..d.id_capacity() as ElementId)
-        .filter(|e| d.element(*e).is_some() && table.get(e).is_none_or(|l| *l < Level::Admin))
+        .filter(|e| d.element(*e).is_some() && stored.level(&[0], &[*e]) < Some(Level::Admin))
         .collect();
     for &g in &calculated {
         for part in open.chunks(1 << 16) {
@@ -1607,7 +1594,7 @@ fn rule_rights(model: &Model, cube: &Cube, groups: &[ElementId]) -> Option<rustc
             break;
         }
     }
-    Some(table)
+    Some(stored.with(table.into_iter()))
 }
 
 /// What is known of one user's rights in one cell security cube.
@@ -1620,11 +1607,11 @@ struct CellRights {
     /// The security cube has rules that do not compile: every cell is
     /// `NONE`.
     untold: bool,
-    /// Every entry of the user's groups, from one pass over the stored
-    /// rights (once many cells are asked about; shared between requests).
-    table: Option<std::sync::Arc<RightsTable>>,
+    /// Every entry of the user's groups: where they are kept with the
+    /// security cube, or once many cells are asked about.
+    table: Option<std::sync::Arc<GroupRights>>,
     /// Cells asked about one by one so far.
-    asked: usize,
+    asked: OneByOne,
     /// Levels read cell by cell: the level, and whether it is exact (a
     /// check stops at the first group that gives what it needs: then the
     /// level is only known to be at least that).
@@ -1634,105 +1621,6 @@ struct CellRights {
     last: Option<(Box<[ElementId]>, Option<Level>)>,
     /// The entry being asked about (kept for its allocation).
     key: Vec<ElementId>,
-}
-
-/// The entries of some groups in a cell security cube without rules: the
-/// most permissive level at each combination of elements that has one.
-#[derive(Debug, Default)]
-pub struct RightsTable {
-    levels: rustc_hash::FxHashMap<Box<[ElementId]>, Level>,
-    /// Per dimension of the security cube (but `}Groups`), the elements
-    /// some entry is at, as bits by element id: a cell with an element at
-    /// none has no entry, which is most cells of most cubes.
-    present: Vec<crate::rules::IdBits>,
-    /// The lowest level any entry gives.
-    lowest: Option<Level>,
-}
-
-impl RightsTable {
-    fn read(sec: &Cube, groups: &[ElementId]) -> RightsTable {
-        let picked = sec.dimensions().len().saturating_sub(1);
-        let mut table = RightsTable { present: vec![Default::default(); picked], ..Default::default() };
-        sec.with_store(|store| {
-            store.for_each_text(|k, v| {
-                if k.len() != picked + 1 || !groups.contains(&k[picked]) || v.trim().is_empty() {
-                    return;
-                }
-                let level = Level::parse(v);
-                match table.levels.get_mut(&k[..picked]) {
-                    Some(at) => *at = (*at).max(level),
-                    None => {
-                        table.levels.insert(k[..picked].into(), level);
-                    }
-                }
-            });
-        });
-        for (key, level) in &table.levels {
-            table.lowest = Some(table.lowest.map_or(*level, |l| l.min(*level)));
-            for (bits, &e) in table.present.iter_mut().zip(key.iter()) {
-                bits.insert(e);
-            }
-        }
-        table
-    }
-
-    /// Whether the cell at `coords` may have an entry: an entry is at each
-    /// of its elements at the security cube's dimensions (`positions`).
-    #[inline]
-    fn may_hold(&self, positions: &[usize], coords: &[ElementId]) -> bool {
-        self.present.iter().zip(positions).all(|(bits, p)| coords.get(*p).is_some_and(|e| bits.holds(*e)))
-    }
-
-    /// The level at an entry (`None`: there is none).
-    #[inline]
-    fn level(&self, key: &[ElementId]) -> Option<Level> {
-        self.levels.get(key).copied()
-    }
-}
-
-/// Tables read lately, for the requests that come next (most requests of a
-/// user ask about the same security cube, unchanged): by the security
-/// cube (held weakly: its address is its own while it is kept here), its
-/// version and the groups.
-type SharedTables = Vec<(std::sync::Weak<Cube>, u64, std::sync::Arc<[ElementId]>, std::sync::Arc<RightsTable>)>;
-static TABLES: parking_lot::Mutex<SharedTables> = parking_lot::Mutex::new(Vec::new());
-
-/// The most tables kept, and the most entries of a table that is.
-const TABLES_KEPT: usize = 32;
-const TABLE_ENTRIES_KEPT: usize = 1 << 20;
-
-fn shared_table(sec: &std::sync::Arc<Cube>, version: u64, groups: &[ElementId]) -> Option<std::sync::Arc<RightsTable>> {
-    let at = std::sync::Arc::as_ptr(sec);
-    let tables = TABLES.lock();
-    tables.iter().find(|(k, v, g, _)| k.as_ptr() == at && *v == version && **g == *groups).map(|t| t.3.clone())
-}
-
-fn share_table(
-    sec: &std::sync::Arc<Cube>,
-    version: u64,
-    groups: &std::sync::Arc<[ElementId]>,
-    table: &std::sync::Arc<RightsTable>,
-) {
-    // (A private copy's rights, a transaction's or a sandbox's, are its
-    // own: nobody else asks about them. Nor is a table kept that is not
-    // the cube's of now, as `version` was: one written meanwhile may be in
-    // it, and keeping it would throw out the tables of the cube as it is.)
-    if table.levels.len() > TABLE_ENTRIES_KEPT
-        || sec.is_private()
-        || version != sec.data_version()
-        || version != sec.read_version()
-    {
-        return;
-    }
-    let at = std::sync::Arc::as_ptr(sec);
-    let mut tables = TABLES.lock();
-    // (Another version of the cube replaces what is kept of it; what is
-    // kept of a cube that is gone goes.)
-    tables.retain(|(k, v, g, _)| k.strong_count() > 0 && !(k.as_ptr() == at && (*v != version || **g == **groups)));
-    if tables.len() >= TABLES_KEPT {
-        tables.remove(0);
-    }
-    tables.push((std::sync::Arc::downgrade(sec), version, groups.clone(), table.clone()));
 }
 
 /// Cells asked about one by one before the security cube's stored rights
@@ -1787,17 +1675,16 @@ impl CellSecurity<'_> {
     }
 
     /// Whether any cell may be below `need` for the user. Where the stored
-    /// rights are few they are read to tell (see `CELL_SCAN_AT_ONCE`).
+    /// rights are few (see `CELL_SCAN_AT_ONCE`), or kept, they are read to
+    /// tell.
     pub fn restricts(&self, need: Level) -> bool {
         let mut slot = self.rights.borrow_mut();
         let rights = slot.as_mut().expect("rights");
-        if rights.table.is_none() && rights.stored && self.sec.stored_cells().1 <= CELL_SCAN_AT_ONCE {
+        let few = || self.sec.stored_cells().1 <= CELL_SCAN_AT_ONCE;
+        if rights.table.is_none() && rights.stored && (few() || by_group::worth_reading(&self.sec)) {
             self.read_table(rights);
         }
-        match &rights.table {
-            Some(table) => table.lowest.is_some_and(|l| l < need),
-            None => true,
-        }
+        rights.table.as_ref().is_none_or(|table| table.restricts(need))
     }
 
     /// Whether a right at a cell may take a round trip to another node: many
@@ -1845,9 +1732,8 @@ impl CellSecurity<'_> {
     }
 
     fn read_table(&self, rights: &mut CellRights) {
-        let table = std::sync::Arc::new(RightsTable::read(&self.sec, &self.groups));
-        share_table(&self.sec, rights.version, &self.groups, &table);
-        rights.table = Some(table);
+        rights.table = Some(by_group::read(&self.sec, &self.groups));
+        rights.asked.read_together();
         rights.seen = Default::default();
         rights.last = None;
     }
@@ -1857,10 +1743,8 @@ impl CellSecurity<'_> {
     fn ask(&self, coords: &[ElementId], enough: Level) -> Option<Level> {
         let mut slot = self.rights.borrow_mut();
         let rights = &mut **slot.as_mut().expect("rights");
-        // (Most cells of most cubes have no entry: told from the cell's
-        // elements alone, before anything is put together.)
-        if rights.table.as_ref().is_some_and(|t| !t.may_hold(&self.positions, coords)) {
-            return None;
+        if let Some(table) = &rights.table {
+            return table.level(&self.positions, coords);
         }
         let mut key = std::mem::take(&mut rights.key);
         key.clear();
@@ -1882,9 +1766,6 @@ impl CellSecurity<'_> {
         if rights.untold {
             return Some(Level::None);
         }
-        if let Some(table) = &rights.table {
-            return table.level(key);
-        }
         if let Some((last, level)) = &rights.last {
             if **last == **key {
                 return *level;
@@ -1895,17 +1776,14 @@ impl CellSecurity<'_> {
             Some((Some(l), false)) if *l >= enough => return Some(*l),
             _ => {}
         }
-        rights.asked += 1;
-        // Many cells asked about: every entry of the user's groups from one
-        // pass over the stored rights.
-        if rights.stored
-            && rights.asked > CELL_SCAN_AFTER
-            && rights.asked.saturating_mul(self.groups.len().max(1)).saturating_mul(8) >= self.sec.stored_cells().1
-        {
-            self.read_table(rights);
-            return rights.table.as_ref().and_then(|t| t.level(key));
-        }
+        rights.asked.one_more(&self.sec, self.groups.len());
         let picked = key.len();
+        // Many cells asked about: every entry of the user's groups.
+        if rights.stored && by_group::due(&self.sec, rights.asked.places(), CELL_SCAN_AFTER, self.groups.len()) {
+            self.read_table(rights);
+            let all: Vec<usize> = (0..picked).collect();
+            return rights.table.as_ref().and_then(|t| t.level(&all, key));
+        }
         let mut best: Option<Level> = None;
         let mut exact = true;
         key.push(0);
@@ -2256,90 +2134,5 @@ mod gate_tests {
             assert!(!is_security_cube(other) && !touches_security(&Op::DeleteCube { name: other.into() }), "{other}");
         }
         assert!(!touches_security(&Op::DeleteDimension { name: "Clients".into() }));
-    }
-}
-
-#[cfg(test)]
-mod shared_table_tests {
-    use super::*;
-    use crate::{CellWrite, Database, DatabaseConfig, ElementType, Op};
-    use std::sync::Arc;
-
-    /// Moat over Pier (p0, p1) and Gauge, a group Wardens, and Moat's cell
-    /// security over Pier.
-    fn moat(dir: &std::path::Path) -> Arc<Database> {
-        let mut c = DatabaseConfig::in_dir("H", dir);
-        c.storage.sync_mode = crate::config::SyncMode::Never;
-        let db = Database::open(c).unwrap();
-        let mut ops = vec![Op::CreateDimension { name: "Pier".into() }, Op::CreateDimension { name: "Gauge".into() }];
-        for (dimension, name) in [("Pier", "p0"), ("Pier", "p1"), ("Gauge", "Depth")] {
-            ops.push(Op::AddElement {
-                dimension: dimension.into(),
-                hierarchy: String::new(),
-                name: name.into(),
-                element_type: ElementType::Numeric,
-            });
-        }
-        ops.push(Op::CreateCube { name: "Moat".into(), dimensions: vec!["Pier".into(), "Gauge".into()] });
-        ops.push(Op::CreateGroup { name: "Wardens".into() });
-        ops.push(Op::CreateCube { name: "}CellSecurity_Moat".into(), dimensions: vec!["Pier".into(), GROUPS.into()] });
-        db.execute(ops).unwrap();
-        db
-    }
-
-    fn right(model: &Model, pier: &str, level: &str) -> Op {
-        let sec = model.cube("}CellSecurity_Moat").unwrap();
-        let coords = model.resolve(sec, &[pier.into(), "Wardens".into()]).unwrap();
-        Op::WriteCells {
-            cube: "}CellSecurity_Moat".into(),
-            cells: vec![CellWrite { coords, value: CellValue::String(level.into()) }],
-        }
-    }
-
-    fn warden() -> Principal {
-        Principal::new("kim".into(), vec!["Wardens".into()], false)
-    }
-
-    /// The versions of the tables kept of a cube.
-    fn kept(sec: &Arc<Cube>) -> Vec<u64> {
-        TABLES.lock().iter().filter(|(k, ..)| k.as_ptr() == Arc::as_ptr(sec)).map(|(_, v, ..)| *v).collect()
-    }
-
-    /// A right written between a request's first question about a cube's
-    /// cell security and its pass over the stored rights: the table is not
-    /// filed under the version before the write, and does not throw out the
-    /// table of the cube as it is, which another request filed meanwhile.
-    #[test]
-    fn a_table_is_kept_only_of_the_cube_as_it_is() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = moat(dir.path());
-        let model = db.model();
-        db.execute(vec![right(&model, "p0", "READ")]).unwrap();
-        let (moat, sec) = (model.cube("Moat").unwrap(), model.cube("}CellSecurity_Moat").unwrap());
-        let (first, second, late) = (warden(), warden(), warden());
-        let first = first.cell_security(&model, moat).unwrap();
-        let second = second.cell_security(&model, moat).unwrap();
-        db.execute(vec![right(&model, "p0", "NONE")]).unwrap();
-        assert!(first.restricts(Level::Read), "the request's own table is of the rights as they are");
-        assert_eq!(kept(sec), Vec::<u64>::new(), "filed under the version before the write");
-        assert!(late.cell_security(&model, moat).unwrap().restricts(Level::Read));
-        assert_eq!(kept(sec), [sec.data_version()]);
-        assert!(second.restricts(Level::Read));
-        assert_eq!(kept(sec), [sec.data_version()], "the table of the cube as it is went");
-    }
-
-    /// A transaction's own copy of the rights is asked about by nobody
-    /// else: its table takes no place among those kept.
-    #[test]
-    fn no_table_of_a_private_copy_is_kept() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = moat(dir.path());
-        let mut tx = db.begin();
-        tx.execute(vec![right(&db.model(), "p1", "NONE")]).unwrap();
-        let model = tx.model();
-        let sec = model.cube("}CellSecurity_Moat").unwrap();
-        assert!(sec.is_private());
-        assert!(warden().cell_security(&model, model.cube("Moat").unwrap()).unwrap().restricts(Level::Read));
-        assert_eq!(kept(sec), Vec::<u64>::new());
     }
 }

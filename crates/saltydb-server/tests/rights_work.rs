@@ -161,3 +161,51 @@ fn listings_and_tokens_go_through_the_memberships_once() {
     });
     assert_eq!(each, 6 + 6);
 }
+
+/// Users each in a group of their own read the same secured grid and list
+/// the same secured elements once a right was written: the rights of each
+/// security cube are gone through twice, whatever the users, and each is
+/// shown what their own groups have.
+#[test]
+fn users_in_groups_of_their_own_share_the_rights_gone_through() {
+    let s = site();
+    const ASKING: usize = 40;
+    let tokens: Vec<String> = (0..ASKING).map(|u| s.token(u)).collect();
+    let mdx = json!({ "MDX": "SELECT {[Kind].[Kind].[k0]} ON 0, {[Item].[Item].Members} ON 1 FROM [Stock]" });
+    let stored = {
+        let model = s.db.model();
+        let cells = |i: usize| {
+            let at = [format!("i{i}").as_str().into(), "k0".into()];
+            CellWrite {
+                coords: model.resolve(model.cube("Stock").unwrap(), &at).unwrap(),
+                value: CellValue::Number(i as f64 + 1.0),
+            }
+        };
+        (0..ITEMS).map(cells).collect()
+    };
+    s.db.execute(vec![Op::WriteCells { cube: "Stock".into(), cells: stored }]).unwrap();
+    let expected = |u: usize| -> Vec<(usize, bool)> {
+        let own: Vec<usize> = (u * 3..u * 3 + 3).map(|n| n * 7 % ITEMS).collect();
+        (0..ITEMS).filter(|i| i % 10 != 9 || own.contains(i)).map(|i| (i, i % USERS == u)).collect()
+    };
+    let ask = |u: usize| {
+        let want = expected(u);
+        let grid = s.send(&tokens[u], "POST", "ExecuteMDX?$expand=Cells($select=Value)", Some(mdx.clone()));
+        let cells: Vec<Value> = grid["Cells"].as_array().unwrap().iter().map(|c| c["Value"].clone()).collect();
+        let shown = |(i, hidden): &(usize, bool)| if *hidden { Value::Null } else { json!(i + 1) };
+        let same = |a: &Value, b: &Value| a.as_f64() == b.as_f64();
+        assert_eq!(cells.len(), want.len(), "u{u}");
+        assert!(cells.iter().zip(want.iter().map(shown)).all(|(a, b)| same(a, &b)), "u{u}: {cells:?}");
+        let listed = s.send(&tokens[u], "GET", "Dimensions('Item')/Hierarchies('Item')/Elements?$select=Name", None);
+        assert_eq!(listed["value"].as_array().unwrap().len(), want.len(), "u{u}");
+    };
+    // (Of the memberships nothing changes from here on.)
+    ask(0);
+    ask(1);
+    for text in ["READ", "WRITE"] {
+        texts(&s.db, "}ElementSecurity_Item", [(vec!["i0".into(), "all".into()], text.into())].into_iter());
+        texts(&s.db, "}CellSecurity_Stock", [(vec!["i0".into(), "k1".into(), "all".into()], text.into())].into_iter());
+        assert_eq!(passes(|| (0..ASKING).for_each(ask)), 2 * 2);
+        assert_eq!(passes(|| (0..ASKING).for_each(ask)), 0);
+    }
+}

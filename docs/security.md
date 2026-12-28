@@ -586,6 +586,15 @@ question after a change on. It holds the ids of users and groups alone: who is a
 name (`Security.AdminUser`) and the groups a provider's token names are added at each request, and
 are kept for nobody.
 
+The rights stored in `}ElementSecurity_<dim>` and `}CellSecurity_<cube>` are kept the same way, with
+the security cube, by group and never by user: a request that asks about many elements or cells goes
+through them for its own user's groups, and once a request of other groups does too they are put in
+order by group, for everybody. So what is kept is some bytes for each right stored however many users
+there are, also where each has a group of their own, and a user moved to another group reads what is
+kept of that group. A transaction's or a sandbox's own rights are kept for nobody else, and what the
+rules of a security cube give is worked out for each request. All of it counts against
+`Server.CacheMemoryMb` with the cubes' other caches.
+
 ## Requests from web pages
 
 A browser sends a page's requests with its visitor's session, and reaches a server on the

@@ -445,7 +445,8 @@ sets the format of the cells it calculates.
 * **Cell security** costs a query nothing where the user's groups are given `READ` or more
   wherever they are given anything: no cell is then asked about. A cellset is
   marked by the rights read in one pass over the security cube (kept for the next requests
-  while the security cube does not change), not cell by cell.
+  while the security cube does not change, by group: see [security](security.md#object-security)),
+  not cell by cell.
 
 ## Functions
 

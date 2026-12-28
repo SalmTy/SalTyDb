@@ -130,6 +130,8 @@ pub struct Cube {
     kept_cost_ns: AtomicU64,
     /// Of the cube of memberships: who is in which group.
     memberships: crate::security::KeptMemberships,
+    /// Of an element or a cell security cube: what the groups have.
+    rights: crate::security::KeptRights,
 }
 
 /// Cells read under one hold of a cube's cells' lock by
@@ -704,6 +706,7 @@ impl Cube {
             used_tick: AtomicU64::new(0),
             kept_cost_ns: AtomicU64::new(0),
             memberships: Default::default(),
+            rights: Default::default(),
             shard: AtomicU32::new(0),
             commit: Mutex::new(()),
             owner: Mutex::new((0, None)),
@@ -1944,6 +1947,11 @@ impl Cube {
         &self.memberships
     }
 
+    /// The groups' stored rights, kept with a security cube.
+    pub(crate) fn kept_rights(&self) -> &crate::security::KeptRights {
+        &self.rights
+    }
+
     /// The cube's caches were used now (see `used_tick`).
     pub(crate) fn used(&self) {
         let now = CACHE_TICK.load(Ordering::Relaxed);
@@ -1979,14 +1987,15 @@ impl Cube {
     /// About how many bytes the cube's caches hold: consolidations and rule
     /// totals kept (as last computed, to bring up to date, and by state),
     /// slices, what rule kernels left (memory audit 1, 2, 8), and of the
-    /// cube of memberships who is in which group.
+    /// cube of memberships who is in which group, of a security cube what the
+    /// groups have.
     pub fn kept_bytes(&self) -> usize {
         self.kept_parts().iter().map(|(_, b)| b).sum()
     }
 
     /// What each kind of the cube's caches holds, in bytes (measurements).
     #[doc(hidden)]
-    pub fn kept_parts(&self) -> [(&'static str, usize); 9] {
+    pub fn kept_parts(&self) -> [(&'static str, usize); 10] {
         // (Worked out from the maps' capacities and the cube's arity, each
         // key a cell's coordinates: no entry is visited. A flat 90 bytes an
         // entry said 1.2 to 3.2 times what the caches held.)
@@ -2002,6 +2011,7 @@ impl Cube {
             ("kernel cells", crate::rules::kept_cells_bytes(&self.kernel_cells.lock(), arity)),
             ("rule leaves", crate::rules::kept_leaves_bytes(self.instance)),
             ("memberships", self.memberships.bytes()),
+            ("rights by group", self.rights.bytes()),
         ]
     }
 
@@ -2020,6 +2030,7 @@ impl Cube {
         *self.kernel_cells.lock() = None;
         crate::rules::drop_kept_leaves(self.instance);
         self.memberships.clear();
+        self.rights.clear();
         self.kept_cost_ns.store(0, Ordering::Relaxed);
     }
 

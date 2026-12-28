@@ -273,10 +273,11 @@ fn a_membership_taken_away_is_gone_with_the_write() {
                         let g = format!("g{}", n % 7);
                         db.execute(vec![groups_are(&name, &[&g])]).unwrap();
                         let model = db.model();
-                        assert_eq!(Principal::for_user(&model, &name).unwrap().groups, [g.clone()]);
+                        let want = [g];
+                        assert_eq!(Principal::for_user(&model, &name).unwrap().groups, want);
                         let all = Memberships::of(&model);
-                        assert_eq!(Principal::among(&model, &name, &all).unwrap().groups, [g.clone()]);
-                        assert_eq!(Principal::for_user(&model, &name).unwrap().groups, [g]);
+                        assert_eq!(Principal::among(&model, &name, &all).unwrap().groups, want);
+                        assert_eq!(Principal::for_user(&model, &name).unwrap().groups, want);
                     }
                 })
             })
