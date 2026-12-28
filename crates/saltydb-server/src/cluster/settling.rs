@@ -68,12 +68,23 @@ impl Cluster {
         }
         let db = self.database(database)?;
         let mut caught_up = Ok(());
-        self.take_up_owners(&db, shard, || {
-            let told = self.ask_owners(database, shard);
-            caught_up = self.has_the_catalog(database, &told, most);
-            told.into_iter().map(|t| t.owners).collect()
-        });
+        // (Nobody owns a cube of a copy that may lack changes: what the owner
+        // read, or a move copied, may be what the copy lacks, and where the
+        // cube was written last is told by positions of a log that went another
+        // way from there. Its writes and the end of a move are refused, and it
+        // is done again.)
+        if self.unheld.lock().contains(&key) {
+            db.release_owners_of_shard(shard);
+            caught_up = self.has_the_catalog(database, &self.ask_owners(database, shard), most);
+        } else {
+            self.take_up_owners(&db, shard, || {
+                let told = self.ask_owners(database, shard);
+                caught_up = self.has_the_catalog(database, &told, most);
+                told.into_iter().map(|t| t.owners).collect()
+            });
+        }
         caught_up?;
+        self.unheld.lock().remove(&key);
         self.settled.lock().insert(key, term);
         Ok(())
     }

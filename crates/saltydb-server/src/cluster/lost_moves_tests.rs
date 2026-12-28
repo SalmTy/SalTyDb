@@ -302,6 +302,44 @@ fn a_copy_that_lacks_what_another_group_waits_for_goes_on() {
     }
 }
 
+/// A transaction owns a cube at the leader that is lost, and the shard goes on
+/// with a copy that lacks the last writes of the cube: what the transaction
+/// read of it is gone, and its write is refused. So is the end of a move that
+/// copied the cube before. Nobody waits for them. (They were taken up by the
+/// copy as if it had all they had read.)
+#[test]
+fn what_was_owned_before_a_copy_lost_writes_is_owned_no_more() {
+    let (nodes, mut all) = cluster_of(&["a", "b", "c"], 2, &["P"]);
+    let list = ["a", "b", "c"];
+    let refs: Vec<&Node> = all.iter().collect();
+    let k = (0..3).map(|k| format!("K{k}")).find(|k| shard_of(refs[0], k) == 0).unwrap();
+    lead(&refs, refs[1], Some(0));
+    let before = kept(&nodes, "a", "before");
+    write(refs[1], "P", &k, 8.0);
+    drop(refs);
+    let c = all.pop().unwrap();
+    let db = c.get("P").unwrap().clone();
+    let mut t = db.begin();
+    let nine = saltydb_core::CellWrite { coords: vec![0, 0], value: CellValue::Number(9.0) };
+    t.execute(vec![Op::WriteCells { cube: k.clone(), cells: vec![nine] }]).unwrap();
+    let (b, a) = (all.pop().unwrap(), all.pop().unwrap());
+    assert!(!db.owned_at_leader(0).is_empty(), "the cube is not owned");
+    stopped(a);
+    lose(b);
+    put_back(&nodes, "a", &before, &before, &[]);
+    let a = begin(&nodes, "a", &list, &["P"]);
+    let catalog = || [&a, &c].iter().any(|n| cluster(n).leading("P", None).is_ok());
+    wait_long("a leader of the catalog", catalog, || said(&[&a, &c]));
+    again(|| declare(&c, 2, LONGER).map_err(|e| io_err(e.message)));
+    let e = t.commit().unwrap_err().to_string();
+    assert!(e.contains("no longer held"), "{e}");
+    let began = Instant::now();
+    write(&c, "P", &k, 10.0);
+    assert!(began.elapsed() < Duration::from_secs(8), "a write waited for the owner: {:?}", began.elapsed());
+    drop(db);
+    [a, c].into_iter().for_each(stopped);
+}
+
 /// The node that moves a cube is there, and the one that led both shards and
 /// the catalog is lost as the move copies the cells, closes the cube or asks for
 /// the switch: what the lost node had not made certain is made or is not, the

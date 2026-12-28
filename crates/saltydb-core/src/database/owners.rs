@@ -399,6 +399,15 @@ impl Database {
         cube.release_owner(holder);
     }
 
+    /// Lets go, here, of every cube of `shard` that a transaction owns.
+    pub fn release_owners_of_shard(&self, shard: u32) {
+        for c in self.model().cubes().filter(|c| c.shard() == shard) {
+            if let Some((tx, _)) = c.owner_lease() {
+                c.release_owner(tx);
+            }
+        }
+    }
+
     /// Lets go, here (the leader of `shard`), of the cubes of the shard
     /// that transactions begun on cluster node `node` own for a lease: the
     /// node is cut off from this leader, and its transactions can neither

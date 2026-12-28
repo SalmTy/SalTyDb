@@ -752,6 +752,9 @@ pub struct Cluster {
     /// Per shard this node leads, the term in which it took up the cube
     /// ownerships granted before it led (see `settle_owners`).
     settled: Mutex<HashMap<(String, u32), u64>>,
+    /// Shards that went on alone with a copy that may lack changes, until this
+    /// node has settled them (see `settle_shard`).
+    unheld: Mutex<BTreeSet<(String, u32)>>,
     /// Held while a shard's are taken up.
     settling: Mutex<HashMap<(String, u32), Arc<Mutex<()>>>>,
     /// Per database, how far its catalog's leader had committed as it was
@@ -910,6 +913,7 @@ impl Cluster {
             retire_held: AtomicBool::new(false),
             retiring: Mutex::new(HashMap::new()),
             settled: Mutex::new(HashMap::new()),
+            unheld: Mutex::default(),
             settling: Mutex::new(HashMap::new()),
             turned: Turned::default(),
             catalogs_led: Mutex::new(HashMap::new()),

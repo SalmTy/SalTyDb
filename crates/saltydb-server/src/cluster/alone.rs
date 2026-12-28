@@ -125,6 +125,9 @@ impl Cluster {
                 }
                 self.bar(lost)?;
             }
+            if let (Some(shard), Some(_)) = (group, self.doubt_of(db, group)) {
+                self.unheld.lock().insert((db.to_string(), shard));
+            }
             self.before(LossStep::Write)?;
             let members = openraft::EntryPayload::Membership(crate::raft::members(&[self.me()]).into());
             let index = now.last.map_or(0, |l| l.index + 1);

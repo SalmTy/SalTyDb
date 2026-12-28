@@ -785,6 +785,10 @@ would ever come to those places, as writes wait for the catalog and the catalog 
 such a group fills its log up with empty entries as far as is waited for (`cluster/gaps.rs`; a
 warning in the event log says so). What was at those places is what the confirmation said may be missing.
 
+Nor does such a shard take up who owned its cubes: a transaction may have read, or a move copied, what the
+copy lacks, and "where was this cube last written" compares places of two logs that parted. Their
+writes, and the end of the move, are refused, and nobody waits for them.
+
 **The bar.** `ClusterMembership.lost` lists the nodes declared lost, each with who, when and a random
 mark, and only grows: the catalog refuses a membership that forgets one or has its number among the
 nodes. Before a catalog without a majority can record it, the bar is in `raft/node` of S's folders. A
