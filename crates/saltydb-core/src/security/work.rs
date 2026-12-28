@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 static ELEMENTS: AtomicU64 = AtomicU64::new(0);
 static READS: AtomicU64 = AtomicU64::new(0);
 static CELLS: AtomicU64 = AtomicU64::new(0);
+static GATHERED: AtomicU64 = AtomicU64::new(0);
 
 /// Counts since the process started (see [`taken`]), or between two of
 /// them ([`Work::since`]).
@@ -30,6 +31,9 @@ pub struct Work {
     /// Entries of cell security cubes read one by one, all the user's
     /// groups together.
     pub cells: u64,
+    /// Entries of what is kept by group that were put together for a set of
+    /// groups, or gone over to tell whether it hides anything.
+    pub gathered: u64,
 }
 
 impl Work {
@@ -41,14 +45,23 @@ impl Work {
             reads: self.reads - before.reads,
             elements: self.elements - before.elements,
             cells: self.cells - before.cells,
+            gathered: self.gathered - before.gathered,
         }
+    }
+}
+
+/// Counts entries gathered for a set of groups (once a request, or less).
+pub(super) fn gathered(entries: usize) {
+    if entries > 0 {
+        GATHERED.fetch_add(entries as u64, Relaxed);
     }
 }
 
 /// The counts now. A principal still alive has not added its own.
 pub fn taken() -> Work {
     let (passes, entries) = saltydb_store::store::text_passes();
-    Work { passes, entries, reads: READS.load(Relaxed), elements: ELEMENTS.load(Relaxed), cells: CELLS.load(Relaxed) }
+    let [reads, elements, cells, gathered] = [&READS, &ELEMENTS, &CELLS, &GATHERED].map(|n| n.load(Relaxed));
+    Work { passes, entries, reads, elements, cells, gathered }
 }
 
 /// One principal's counts, added to the process's when it is dropped.

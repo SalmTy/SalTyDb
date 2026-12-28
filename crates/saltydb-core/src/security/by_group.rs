@@ -13,15 +13,18 @@
 //! through for the request alone.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use rustc_hash::FxHashMap;
 
 use super::memberships::current;
-use super::Level;
+use super::{work, Level};
 use crate::cube::Cube;
 use crate::dimension::ElementId;
 use crate::rules::IdBits;
+
+/// How many places have each level, the lowest first.
+type Counts = [usize; Level::Admin as usize + 1];
 
 /// The level at each place (the elements of the security cube's dimensions
 /// but `}Groups`) that has an entry: of a group, or the highest of some.
@@ -39,8 +42,7 @@ pub(super) struct Table {
     /// Per dimension, the elements some entry is at: a cell with an element
     /// at none has no entry, which is most cells of most cubes.
     present: Vec<IdBits>,
-    /// The lowest level of an entry.
-    lowest: Option<Level>,
+    counts: Counts,
 }
 
 /// Entries gathered for a table: places one after another, and levels.
@@ -74,7 +76,7 @@ impl Table {
                 let at = &mut table.dense[*e as usize];
                 *at = (*at).max(Some(*level));
             }
-            table.lowest = table.dense.iter().flatten().min().copied();
+            table.dense.iter().flatten().for_each(|l| table.counts[*l as usize] += 1);
             return table;
         }
         table.slots = vec![0; (levels.len() * 2).next_power_of_two().max(2)];
@@ -94,7 +96,7 @@ impl Table {
                 }
             }
         }
-        table.lowest = table.levels.iter().min().copied();
+        table.levels.iter().for_each(|l| table.counts[*l as usize] += 1);
         table
     }
 
@@ -145,6 +147,11 @@ impl Table {
         }
     }
 
+    /// The places that have an entry.
+    fn len(&self) -> usize {
+        self.counts.iter().sum()
+    }
+
     fn bytes(&self) -> usize {
         self.dense.capacity()
             + self.keys.capacity() * 4
@@ -161,11 +168,18 @@ pub(super) struct GroupRights {
     /// (By itself: most users have one, and it is asked for every cell.)
     first: Arc<Table>,
     others: Vec<Arc<Table>>,
+    /// How many places have each level as the highest among the tables,
+    /// once asked for (one table says so itself).
+    highest: OnceLock<Counts>,
+    /// The entries of the table that is of these groups alone and not one
+    /// group's, and its bytes.
+    own: (usize, usize),
 }
 
 impl GroupRights {
     fn of(picked: usize, entries: Entries) -> GroupRights {
-        GroupRights { first: Arc::new(Table::of(picked, entries)), others: Vec::new() }
+        let first = Arc::new(Table::of(picked, entries));
+        GroupRights { own: (first.len(), first.bytes()), first, ..GroupRights::default() }
     }
 
     /// The same with the levels rules give elements for other groups.
@@ -174,7 +188,7 @@ impl GroupRights {
         ruled.for_each(|(e, level)| entries.add(&[e], level));
         let mut others = self.others.clone();
         others.push(Arc::new(Table::of(1, entries)));
-        GroupRights { first: self.first.clone(), others }
+        GroupRights { first: self.first.clone(), others, ..GroupRights::default() }
     }
 
     /// The highest level of an entry at the place a cell has at `positions`
@@ -194,19 +208,36 @@ impl GroupRights {
 
     /// Whether some place's right is below `need`.
     pub(super) fn restricts(&self, need: Level) -> bool {
-        let below = |t: &Arc<Table>| t.lowest.is_some_and(|l| l < need);
+        self.highest()[..need as usize].iter().any(|n| *n > 0)
+    }
+
+    /// How many places have each level as the highest: those of the largest
+    /// table, put right by the entries of the others (what everybody's group
+    /// has is not gone over for each of its users).
+    fn highest(&self) -> Counts {
         if self.others.is_empty() {
-            return below(&self.first);
+            return self.first.counts;
         }
-        // (One group's is made up for by another's at the same place.)
-        self.tables().filter(|t| below(t)).any(|t| {
-            let all: Vec<usize> = (0..t.present.len().max(1)).collect();
-            let mut found = false;
-            t.for_each(|key, level| {
-                found = found || level < need && self.level(&all, key).is_some_and(|l| l < need);
+        if let Some(counts) = self.highest.get() {
+            return *counts;
+        }
+        let mut tables: Vec<&Table> = self.tables().map(|t| &**t).collect();
+        tables.sort_by_key(|t| std::cmp::Reverse(t.len()));
+        let all: Vec<usize> = (0..tables.iter().map(|t| t.present.len()).max().unwrap_or(0).max(1)).collect();
+        let mut counts = tables[0].counts;
+        for (n, table) in tables.iter().enumerate().skip(1) {
+            work::gathered(table.len());
+            table.for_each(|key, level| {
+                let before = tables[..n].iter().filter_map(|t| t.level(&all, key)).max();
+                if before < Some(level) {
+                    before.into_iter().for_each(|l| counts[l as usize] -= 1);
+                    counts[level as usize] += 1;
+                }
             });
-            found
-        })
+        }
+        // (Another may have been as quick: it is the same.)
+        let _ = self.highest.set(counts);
+        counts
     }
 }
 
@@ -218,9 +249,16 @@ const LARGE: usize = 256;
 /// one: each question asked every one of them.
 const APART: usize = 4;
 
-/// Entries of small groups put together, and tables, for a request that has
-/// asked nothing yet (one that asks about a few cells reads them).
+/// Entries gone over for each request, at most: the small groups' put
+/// together, and those of all tables but the largest to tell whether
+/// anything is hidden. What takes more is kept for the set of groups.
 const AT_ONCE: usize = 1024;
+
+/// The entries of whole sets of groups that are kept, at most, as times
+/// the rights stored. (Sets of many groups in common have much the same
+/// rights, each set its own copy: ten sets asking in turn need several
+/// times the rights stored, or each finds its own just given up.)
+const SETS_KEPT: usize = 8;
 
 /// Every stored right of a security cube, by group.
 #[derive(Debug, Default)]
@@ -316,12 +354,11 @@ impl ByGroup {
         self.tables.lock().entry(group).or_insert(made).clone()
     }
 
-    /// The rights of some groups (`groups` names each once), and whether
-    /// tables of large groups were put together for it.
-    fn rights(&self, groups: &[ElementId]) -> (GroupRights, bool) {
+    /// The rights of some groups (`groups` names each once).
+    fn rights(&self, groups: &[ElementId]) -> GroupRights {
         let (large, small): (Vec<_>, Vec<_>) =
             groups.iter().map(|g| (*g, self.range(*g))).partition(|(_, r)| r.len() >= LARGE);
-        let together = large.len() > APART;
+        let together = self.together(groups);
         let mut tables = Vec::new();
         let mut entries = Entries::default();
         for (_, range) in small.into_iter().chain(large.iter().filter(|_| together).cloned()) {
@@ -330,18 +367,28 @@ impl ByGroup {
         if !together {
             tables.extend(large.into_iter().map(|(g, range)| self.table(g, range)));
         }
+        let mut own = (0, 0);
         if !entries.levels.is_empty() || tables.is_empty() {
-            tables.push(Arc::new(Table::of(self.picked, entries)));
+            work::gathered(entries.levels.len());
+            let table = Table::of(self.picked, entries);
+            own = (table.len(), table.bytes());
+            tables.push(Arc::new(table));
         }
         let first = tables.remove(0);
-        (GroupRights { first, others: tables }, together)
+        GroupRights { first, others: tables, own, ..GroupRights::default() }
     }
 
-    /// Whether the rights of some groups are put together at little cost.
+    /// Whether the tables of some groups are put together to one.
+    fn together(&self, groups: &[ElementId]) -> bool {
+        groups.iter().filter(|g| self.range(**g).len() >= LARGE).count() > APART
+    }
+
+    /// Whether the rights of some groups are put together, and whether they
+    /// hide anything is told, at little cost.
     fn at_once(&self, groups: &[ElementId]) -> bool {
         let sizes = groups.iter().map(|g| self.range(*g).len());
-        let large = sizes.clone().filter(|n| *n >= LARGE).count();
-        large <= APART && sizes.filter(|n| *n < LARGE).sum::<usize>() <= AT_ONCE
+        let shared = sizes.clone().filter(|n| *n >= LARGE).max().unwrap_or(0);
+        !self.together(groups) && sizes.sum::<usize>() - shared <= AT_ONCE
     }
 
     fn bytes(&self) -> usize {
@@ -357,11 +404,11 @@ impl ByGroup {
 ///
 /// The first who needs a pass at a version reads the rights of their own
 /// groups, which the next of the same groups finds; a pass more, and the
-/// rights are put in order by group (or once as much was read one by one:
-/// a request that asks little never needs a pass). A right written between
-/// any two requests, no more is done than a pass for each. Where what was
-/// put in order was let go before another used it, twice as much is waited
-/// for the next time.
+/// rights are put in order by group (or once as much was read one by one).
+/// A request that asks about a few cells of a cube of many rights reads
+/// those, whatever others do. A right written between any two requests, no
+/// more is done than a pass for each. Where what was put in order was let
+/// go before another used it, twice as much is waited for the next time.
 #[derive(Debug, Default)]
 pub(crate) struct KeptRights {
     slot: parking_lot::Mutex<Slot>,
@@ -373,9 +420,13 @@ pub(crate) struct KeptRights {
 struct Slot {
     version: Option<u64>,
     by_group: Option<Arc<ByGroup>>,
-    /// The rights of whole sets of groups (in order of their ids), the one
-    /// asked for last at the end.
-    sets: Vec<(Vec<ElementId>, Arc<GroupRights>)>,
+    /// The rights of whole sets of groups (in order of their ids), each
+    /// with when it was asked for last.
+    sets: FxHashMap<Vec<ElementId>, (Arc<GroupRights>, u64)>,
+    /// What the sets come to (see `weight`), and the last time one was
+    /// asked for.
+    held: usize,
+    asked: u64,
     /// Rights gone through at this version, by those who found nothing.
     read: usize,
     /// Times `by_group` was used, whoever made it included.
@@ -404,10 +455,10 @@ impl Slot {
     }
 
     fn find(&mut self, set: &[ElementId]) -> Option<Arc<GroupRights>> {
-        let at = self.sets.iter().rposition(|(s, _)| s == set)?;
-        let found = self.sets.remove(at);
-        self.sets.push(found);
-        self.sets.last().map(|s| s.1.clone())
+        let (rights, asked) = self.sets.get_mut(set)?;
+        self.asked += 1;
+        *asked = self.asked;
+        Some(rights.clone())
     }
 
     /// Whether what was gone through would have paid for putting the rights
@@ -416,16 +467,38 @@ impl Slot {
         self.read >= stored << self.patience
     }
 
-    /// Keeps the rights of a set of groups: no more of them than the rights
-    /// stored come to, those asked for longest ago given up first.
+    /// What a set kept takes, in entries: its own, and as much as some for
+    /// itself.
+    fn weight(set: &[ElementId], rights: &GroupRights) -> usize {
+        rights.own.0 + set.len() + 16
+    }
+
+    /// Keeps the rights of a set of groups: no more of them than some times
+    /// the rights stored, those asked for longest ago given up first.
     fn keep(&mut self, set: Vec<ElementId>, rights: &Arc<GroupRights>, stored: usize) {
-        self.sets.retain(|(s, _)| *s != set);
-        self.sets.push((set, rights.clone()));
-        let entries = |r: &GroupRights| r.tables().map(|t| t.levels.len() + t.dense.len()).sum::<usize>();
-        let mut held: usize = self.sets.iter().map(|(_, r)| entries(r)).sum();
-        while held > stored && self.sets.len() > 1 {
-            held -= entries(&self.sets.remove(0).1);
+        self.give_up(&set);
+        self.held += Self::weight(&set, rights);
+        self.asked += 1;
+        self.sets.insert(set, (rights.clone(), self.asked));
+        while self.held > stored.saturating_mul(SETS_KEPT) && self.sets.len() > 1 {
+            let Some(oldest) = self.sets.iter().min_by_key(|(_, s)| s.1).map(|(set, _)| set.clone()) else { break };
+            self.give_up(&oldest);
         }
+    }
+
+    fn give_up(&mut self, set: &[ElementId]) {
+        if let Some((rights, _)) = self.sets.remove(set) {
+            self.held -= Self::weight(set, &rights);
+        }
+    }
+
+    /// The rights in order by group, made at this version: they serve all
+    /// sets but those whose tables would be put together again.
+    fn publish(&mut self, made: &Arc<ByGroup>) {
+        self.by_group = Some(made.clone());
+        self.sets.retain(|set, _| made.together(set));
+        self.held = self.sets.iter().map(|(set, s)| Self::weight(set, &s.0)).sum();
+        self.used = 1;
     }
 }
 
@@ -465,7 +538,7 @@ pub(super) fn at_hand(sec: &Cube, groups: &[ElementId]) -> Option<Arc<GroupRight
         by_group
     };
     sec.used();
-    Some(Arc::new(by_group.rights(&set).0))
+    Some(Arc::new(by_group.rights(&set)))
 }
 
 /// Whether a request that has asked about `asked` places one by one, for
@@ -567,16 +640,13 @@ pub(super) fn read(sec: &Cube, groups: &[ElementId]) -> Arc<GroupRights> {
         };
         let mut slot = kept.slot.lock();
         if unchanged(&mut slot) {
-            slot.by_group = Some(made.clone());
-            slot.sets = Vec::new();
-            slot.used = 1;
+            slot.publish(&made);
         }
         by_group = Some(made);
     }
     if let Some(by_group) = by_group {
-        let (rights, together) = by_group.rights(&set);
-        let rights = Arc::new(rights);
-        if together {
+        let rights = Arc::new(by_group.rights(&set));
+        if !by_group.at_once(&set) {
             let mut slot = kept.slot.lock();
             if unchanged(&mut slot) {
                 slot.keep(set, &rights, stored);
@@ -607,9 +677,12 @@ pub(super) fn read(sec: &Cube, groups: &[ElementId]) -> Arc<GroupRights> {
 impl KeptRights {
     pub(crate) fn bytes(&self) -> usize {
         let slot = self.slot.lock();
-        let of = |r: &GroupRights| r.tables().map(|t| t.bytes()).sum::<usize>();
+        // (One group's tables are `by_group`'s.)
+        let each =
+            std::mem::size_of::<(Vec<ElementId>, (Arc<GroupRights>, u64))>() + std::mem::size_of::<GroupRights>();
+        let of = |r: &GroupRights| each + r.others.capacity() * std::mem::size_of::<Arc<Table>>() + r.own.1;
         slot.by_group.as_ref().map_or(0, |b| b.bytes())
-            + slot.sets.iter().map(|(s, r)| s.capacity() * 4 + of(r)).sum::<usize>()
+            + slot.sets.iter().map(|(s, (r, _))| s.capacity() * 4 + of(r)).sum::<usize>()
     }
 
     pub(crate) fn clear(&self) {
@@ -774,8 +847,8 @@ mod tests {
     }
 
     /// The rights of whole sets of groups that are kept come to no more
-    /// than the rights stored, the one asked for longest ago given up
-    /// first; the order of the groups makes no other set.
+    /// than some times the rights stored, the one asked for longest ago
+    /// given up first; the order of the groups makes no other set.
     #[test]
     fn sets_kept_are_bounded_by_the_rights_stored() {
         let mut slot = Slot::default();
@@ -783,15 +856,48 @@ mod tests {
             let entries = Entries { keys: (0..n as u32).collect(), levels: vec![Level::Read; n] };
             Arc::new(GroupRights::of(1, entries))
         };
+        // (Room for 4,000: each takes 900 and some.)
         for g in 0..4 {
-            slot.keep(named(&[g, 9]), &rights(10), 40);
+            slot.keep(named(&[g, 9]), &rights(900), 500);
+            slot.keep(named(&[g, 9]), &rights(900), 500);
         }
         assert!(slot.find(&named(&[9, 0])).is_some());
-        slot.keep(vec![7], &rights(10), 40);
-        let held: Vec<ElementId> = slot.sets.iter().map(|(s, _)| s[0]).collect();
-        assert_eq!(held, [2, 3, 0, 7]);
-        slot.keep(vec![8], &rights(100), 40);
-        assert_eq!(slot.sets.len(), 1);
+        slot.keep(vec![7], &rights(900), 500);
+        let held = |slot: &Slot| {
+            let mut held: Vec<ElementId> = slot.sets.keys().map(|s| s[0]).collect();
+            held.sort_unstable();
+            held
+        };
+        assert_eq!(held(&slot), [0, 2, 3, 7]);
+        assert_eq!(slot.held, 4 * 916 + 3 * 2 + 1);
+        slot.keep(vec![8], &rights(5000), 500);
+        assert_eq!((held(&slot), slot.held), (vec![8], 5017));
+    }
+
+    /// Once the rights are in order by group, the sets kept until then go,
+    /// but for those whose tables would be put together again.
+    #[test]
+    fn sets_the_order_serves_are_let_go() {
+        let by_group = Arc::new(alike(1 + APART as ElementId, LARGE as u32, |_| Level::Read));
+        let mut slot = Slot::default();
+        let (many, few): (Vec<ElementId>, Vec<ElementId>) = ((0..=APART as ElementId).collect(), vec![0, 1]);
+        for set in [&many, &few] {
+            slot.keep(set.clone(), &Arc::new(by_group.rights(set)), 1 << 20);
+        }
+        slot.publish(&by_group);
+        assert!(slot.find(&many).is_some() && slot.find(&few).is_none());
+        assert_eq!(slot.held, LARGE + many.len() + 16);
+    }
+
+    /// Groups that each have the level `of` says at every one of `places`.
+    fn alike(groups: ElementId, places: u32, of: impl Fn(ElementId) -> Level) -> ByGroup {
+        let mut by_group = ByGroup { picked: 1, ..ByGroup::default() };
+        for group in 0..groups {
+            by_group.groups.push((group, by_group.levels.len()));
+            by_group.keys.extend(0..places);
+            by_group.levels.extend((0..places).map(|_| of(group)));
+        }
+        by_group
     }
 
     /// Requests that each ask about a few places find nothing kept and go
@@ -829,25 +935,22 @@ mod tests {
     /// before, from tables of each group and from those put together.
     #[test]
     fn what_one_large_group_closes_another_opens() {
-        const PLACES: u32 = 2 * LARGE as u32;
-        let mut by_group = ByGroup { picked: 1, ..ByGroup::default() };
-        for group in 0..8 {
-            by_group.groups.push((group, by_group.levels.len()));
-            by_group.keys.extend(0..PLACES);
-            // (0 and 2 to 7 close every place, 1 opens all of them.)
-            let level = if group == 1 { Level::Read } else { Level::None };
-            by_group.levels.extend((0..PLACES).map(|_| level));
-        }
+        // (0 and 2 to 7 close every place, 1 opens all of them.)
+        let of_group = |group| if group == 1 { Level::Read } else { Level::None };
+        let by_group = alike(8, LARGE as u32, of_group);
         let of = |groups: &[ElementId]| by_group.rights(groups);
         for groups in [&[0, 1][..], &[1, 2, 3, 4], &[0, 1, 2, 3, 4, 5, 6, 7]] {
-            let (rights, together) = of(groups);
+            let (rights, together) = (of(groups), by_group.together(groups));
             assert_eq!(together, groups.len() > APART);
             assert_eq!(rights.tables().count(), if together { 1 } else { groups.len() });
             assert!(!rights.restricts(Level::Read) && rights.restricts(Level::Write), "{groups:?}");
         }
-        assert!(of(&[0]).0.restricts(Level::Read) && of(&[0, 2]).0.restricts(Level::Read));
+        assert!(of(&[0]).restricts(Level::Read) && of(&[0, 2]).restricts(Level::Read));
         assert!(by_group.at_once(&[0, 1, 2, 3]) && !by_group.at_once(&[0, 1, 2, 3, 4]));
-        assert!(!of(&[]).0.restricts(Level::Admin));
+        assert!(!of(&[]).restricts(Level::Admin));
+        // (The largest is its users', the rest is gone over for each.)
+        let wide = alike(3, AT_ONCE as u32, of_group);
+        assert!(wide.at_once(&[0, 1]) && !wide.at_once(&[0, 1, 2]));
     }
 
     /// What is kept is of the newest version it was asked at: one who read

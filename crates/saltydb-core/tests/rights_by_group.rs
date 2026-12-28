@@ -378,6 +378,94 @@ fn a_right_taken_away_is_gone_with_the_write() {
     });
 }
 
+/// `groups` groups with a right each at some places of `Stock`, those `at`
+/// says, by item and kind.
+fn stocked(db: &Database, groups: std::ops::Range<usize>, at: impl Fn(usize) -> Vec<(usize, usize, &'static str)>) {
+    let new = groups.flat_map(|g| {
+        at(g).into_iter().map(move |(i, k, text)| {
+            let place = vec![format!("k{k}"), format!("i{i}")];
+            (("}CellSecurity_Stock".to_string(), place, format!("g{g}")), text.to_string())
+        })
+    });
+    write(db, &mut Rights::new(), new.collect());
+}
+
+/// The rights of `groups` on the cells of `Stock`, as a request asks: does
+/// it hide anything, and may the first `cells` be read.
+fn asks(db: &Database, groups: &[String], cells: usize) -> (bool, usize) {
+    let model = db.model();
+    let p = someone(groups);
+    let s = p.cell_security(&model, model.cube("Stock").unwrap()).unwrap();
+    let ids = |d: &str| -> Vec<u32> { model.dimension(d).unwrap().default_hierarchy().unwrap().members().collect() };
+    let hides = s.restricts(Level::Read);
+    let (items, kinds) = (ids("Item"), ids("Kind"));
+    let places = items.iter().flat_map(|i| kinds.iter().map(move |k| [*i, *k]));
+    (hides, places.take(cells).filter(|at| s.allows(at, Level::Read)).count())
+}
+
+fn done(f: impl FnOnce()) -> work::Work {
+    let before = work::taken();
+    f();
+    work::taken().since(before)
+}
+
+/// Users in one group of many rights and a small one of their own: whether
+/// anything is hidden from them is told without going over what the large
+/// one has, for each of them.
+#[test]
+fn what_everybody_has_is_not_gone_over_for_each_user() {
+    let _turn = turn();
+    const USERS: usize = 50;
+    let dir = tempfile::tempdir().unwrap();
+    let db = made(dir.path(), USERS + 1);
+    // (Closed to everybody at three places, which half the users' own
+    // groups open.)
+    let all = |i: usize, k: usize| if k == 0 && i % 200 == 5 && i < 600 { "NONE" } else { "READ" };
+    stocked(&db, 0..USERS, |u| {
+        let own = if u % 2 == 0 { 3 } else { 2 };
+        (0..own).map(|n| (n * 200 + 5, 0, "WRITE")).chain([(9, 1, "READ")]).collect()
+    });
+    stocked(&db, USERS..USERS + 1, |_| (0..ITEMS).flat_map(|i| (0..KINDS).map(move |k| (i, k, all(i, k)))).collect());
+    let everybody = || {
+        for u in 0..USERS {
+            let (hides, open) = asks(&db, &[format!("g{u}"), format!("g{USERS}")], ITEMS * KINDS);
+            assert_eq!((hides, open), (u % 2 == 1, ITEMS * KINDS - u % 2), "u{u}");
+        }
+    };
+    everybody();
+    let again = done(everybody);
+    // (Each user's own three or four, twice: put together, and compared.)
+    assert_eq!((again.passes, again.gathered), (0, 2 * 7 * USERS as u64 / 2), "{again:?}");
+}
+
+/// Users in ten sets of many groups each ask in turn: what a set has is put
+/// together for the first of them, of large groups as of small ones, and of
+/// two large ones what they hide together is told once.
+#[test]
+fn what_takes_long_to_put_together_is_kept_for_the_set() {
+    let _turn = turn();
+    const SETS: usize = 10;
+    // The rights of each group, and the groups of each set.
+    for (rights, groups, of) in [(300, 40, 30), (150, 40, 30), (1500, 11, 2)] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = made(dir.path(), groups);
+        stocked(&db, 0..groups, |g| {
+            let place = |n: usize| (n * 7 + g * 31) % (ITEMS * KINDS);
+            (0..rights).map(|n| (place(n) / KINDS, place(n) % KINDS, "NONE")).collect()
+        });
+        let in_turn = || {
+            for s in 0..SETS {
+                let set: Vec<String> = (0..of).map(|n| format!("g{}", (s + n) % groups)).collect();
+                assert!(asks(&db, &set, ITEMS * KINDS).0);
+            }
+        };
+        in_turn();
+        in_turn();
+        let again = done(in_turn);
+        assert_eq!((again.passes, again.gathered), (0, 0), "{of} groups of {rights} rights: {again:?}");
+    }
+}
+
 /// Five hundred users in five hundred sets of groups ask about every
 /// element and every cell once one right was written: the rights are gone
 /// through for the first, once more to be put in order by group, and by
