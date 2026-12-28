@@ -16,6 +16,11 @@ struct Provided {
 }
 
 fn provided() -> Provided {
+    provided_with(false)
+}
+
+/// (`administers`: the administrator groups a token names count.)
+fn provided_with(administers: bool) -> Provided {
     let keys = tempfile::tempdir().unwrap();
     let file = keys.path().join("keys.json");
     let mut jwk: Value = serde_json::from_str(include_str!("../data/sso/authority-rsa.jwk.json")).unwrap();
@@ -28,6 +33,7 @@ fn provided() -> Provided {
             audience: "cubes".into(),
             jwks_file: Some(file.clone()),
             auto_create_users: true,
+            administrator_groups_from_token: administers,
             ..Default::default()
         });
     });
@@ -38,13 +44,16 @@ fn provided() -> Provided {
 impl Provided {
     /// A request with a token of the provider's for `sub`, in `groups`.
     fn by_token(&self, sub: &str, groups: &[&str], path: &str) -> Answer {
+        self.s.plain("db", &[("Authorization", &self.token(sub, groups))], "GET", path, b"")
+    }
+
+    fn token(&self, sub: &str, groups: &[&str]) -> String {
         saltydb_server::jwt::install();
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
         let claims = json!({ "iss": ISSUER, "aud": "cubes", "exp": now + 3600, "sub": sub, "groups": groups });
         let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
         header.kid = Some("k1".into());
-        let token = format!("Bearer {}", jsonwebtoken::encode(&header, &claims, &self.key).unwrap());
-        self.s.plain("db", &[("Authorization", &token)], "GET", path, b"")
+        format!("Bearer {}", jsonwebtoken::encode(&header, &claims, &self.key).unwrap())
     }
 
     /// Whether a token in `groups` reads cube `C`.
@@ -146,6 +155,44 @@ fn a_providers_token_gives_no_administrators_group_however_it_is_spelled() {
     p.by_token("kim", &spelled, "Users('u1')").refused(404, "278");
     p.s.rights("}CubeSecurity", "G1", "C:READ");
     assert!(p.reads("kim", &spelled));
+}
+
+/// Who acts as a user by a token that names their administrators' group
+/// goes on by the session's cookie, and changes what is the user's, as one
+/// the database has in the group does; and as nobody more.
+#[test]
+fn an_administrator_by_a_providers_token_goes_on_acting() {
+    let p = provided_with(true);
+    p.s.user("sa", &["SecurityAdmin"]);
+    p.s.group("Finance");
+    let ask = |more: &[(&str, &str)], method: &str, path: &str, body: Value| {
+        let body = if body.is_null() { String::new() } else { body.to_string() };
+        p.s.plain("db", more, method, path, body.as_bytes())
+    };
+    for group in ["DataAdmin", "ADMIN"] {
+        let token = p.token("dana", &[group, "Finance"]);
+        let act = [("Authorization", &*token), (saltydb_server::compat::IMPERSONATE_HEADER, "u1")];
+        let r = ask(&act, "GET", "ActiveUser", Value::Null);
+        assert_eq!(r.ok().body["Name"], "u1");
+        let cookie = cookie_of(&r);
+        assert_eq!(p.s.with(&cookie, "GET", "ActiveUser", Value::Null).ok().body["Name"], "u1", "{group}");
+        // (Of the user, not of the token.)
+        assert_eq!(names(&p.s.with(&cookie, "GET", "ActiveUser/Groups", Value::Null).body["value"]), ["G1"]);
+        let name = json!({ "FriendlyName": format!("by {group}") });
+        ask(&act, "PATCH", "ActiveUser", name).ok();
+        assert_eq!(p.s.get(ADMIN, "Users('u1')").body["FriendlyName"], format!("by {group}"));
+        p.s.with(&cookie, "PATCH", "ActiveUser", json!({ "FriendlyName": "by the cookie" })).ok();
+        // As a security administrator an administrator alone acts.
+        let as_sa = [act[0], (saltydb_server::compat::IMPERSONATE_HEADER, "sa")];
+        assert_eq!(ask(&as_sa, "GET", "ActiveUser", Value::Null).status, if group == "ADMIN" { 200 } else { 403 });
+        // The user one nobody may act as: the session is over.
+        p.s.admin("PATCH", "Users('u1')", json!({ "Groups@odata.bind": ["Groups('ADMIN')"] }));
+        assert_eq!(p.s.with(&cookie, "GET", "ActiveUser", Value::Null).status, 401);
+        p.s.admin("PATCH", "Users('u1')", json!({ "Groups@odata.bind": ["Groups('G1')"] }));
+    }
+    let token = p.token("dana", &["OperationsAdmin", "Finance"]);
+    let act = [("Authorization", &*token), (saltydb_server::compat::IMPERSONATE_HEADER, "u1")];
+    assert_eq!(ask(&act, "GET", "ActiveUser", Value::Null).status, 403);
 }
 
 #[test]

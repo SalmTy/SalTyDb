@@ -1573,6 +1573,7 @@ const TOKEN_LEEWAY: u64 = 60;
 fn principal_with(model: &saltydb_core::Model, user: &str, groups: &[String], administers: bool) -> Option<Principal> {
     use saltydb_core::security::{group_named, is_builtin_group};
     let mut principal = principal_of(model, user)?;
+    let mut given = Vec::new();
     for g in groups {
         // (A group given as a path, `/name`, as some providers give theirs:
         // by its name. By an alias none is found: see `group_named`.)
@@ -1580,11 +1581,17 @@ fn principal_with(model: &saltydb_core::Model, user: &str, groups: &[String], ad
         let Some(name) = found.filter(|n| administers || !is_builtin_group(n)) else { continue };
         if !principal.in_group(name) {
             principal.groups.push(name.to_string());
-            principal.given.push(name.to_string());
+            given.push(name.to_string());
         }
     }
-    // (The configured administrator is one already.)
-    principal.admin = principal.admin || principal.in_group(ADMIN);
+    if given.is_empty() {
+        return Some(principal);
+    }
+    // (Made anew, as what a member of a group may is worked out then. The
+    // configured administrator is one already.)
+    let admin = principal.admin || principal.in_group(ADMIN);
+    let mut principal = Principal::new(principal.user, principal.groups, admin);
+    principal.given = given;
     Some(principal)
 }
 
