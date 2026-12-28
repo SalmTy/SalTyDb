@@ -451,6 +451,25 @@ fn a_request_let_in_before_who_acts_is_disabled_changes_no_users_after() {
     assert_eq!((r[0].0, r[1].0, signs_in(&s, &theirs)), (201, 204, false), "{r:?}");
 }
 
+/// The user disabled, instead of who acts: also where the request asked
+/// before, and was told that it may.
+#[test]
+fn a_request_let_in_before_the_user_acted_as_is_disabled_changes_no_users_after() {
+    let s = started();
+    s.user("sub", &["ADMIN"]);
+    let code = "CellPutN(1, '}ClientProperties', 'u1', 'IsDisabled');";
+    s.admin("POST", "Processes", json!({ "Name": "Off", "PrologProcedure": code, "HasSecurityAccess": true }));
+    s.rights("}ProcessSecurity", "G1", "Off:READ");
+    let off = act("Processes('Off')", "ExecuteWithReturn");
+    let token = |name: &str| ("POST", MAKE, json!({ "Name": name }));
+    let (theirs, _) = made(&s.by("u1", "POST", MAKE, json!({ "Name": "theirs" })));
+    let revoke = ("POST", "ActiveUser/saltydb.RevokeApiToken", json!({ "ID": id_of(&s, "u1", "theirs") }));
+    let r = signed_out_first(&s, "sub", "u1", &[token("a"), ("POST", &off, json!({})), token("b"), revoke]);
+    assert_eq!((r[0].0, r[2].0, r[3].0, enabled(&s, "u1")), (201, 401, 401, json!(false)), "{r:?}");
+    s.admin("PATCH", "Users('u1')", json!({ "Enabled": true }));
+    assert!(signs_in(&s, &theirs));
+}
+
 #[test]
 fn a_request_let_in_before_its_token_is_revoked_makes_no_way_in_after() {
     let s = started();

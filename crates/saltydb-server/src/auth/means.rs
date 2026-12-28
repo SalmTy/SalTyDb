@@ -120,7 +120,9 @@ impl Means {
     pub fn holds(&self, model: &saltydb_core::Model, user: &str) -> bool {
         self.lasts(model)
             && (!self.acting
-                || self.found.0.lock().as_ref().is_some_and(|at| Some(at) == Stamp::of(model).as_ref())
+                // (Disabled, a user's groups are as they were.)
+                || may_be_let_in(model, user)
+                    && self.found.0.lock().as_ref().is_some_and(|at| Some(at) == Stamp::of(model).as_ref())
                 || self.acted(model, user).is_some())
     }
 
