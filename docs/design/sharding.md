@@ -788,9 +788,16 @@ would ever come to those places, as writes wait for the catalog and the catalog 
 such a group fills its log up with empty entries as far as is waited for (`cluster/gaps.rs`; a
 warning in the event log says so). What was at those places is what the confirmation said may be missing.
 
+Where S has applied the switch already and lost the end of the shard's log only (each log is a file of
+its own), nothing waits, and writes at the places up to the one the switch names would be taken for
+those of an earlier stay of the cube, and left out. So would every entry up to where S's database has
+applied the group's log, were that further than the log itself. So whoever comes to lead a shard fills
+its log up past both before the first write, and the leader of the catalog does so for the catalog.
+
 Nor does such a shard take up who owned its cubes: a transaction may have read, or a move copied, what the
 copy lacks, and "where was this cube last written" compares places of two logs that parted. Their
-writes, and the end of the move, are refused, and nobody waits for them.
+writes, and the end of the move, are refused, and nobody waits for them. (A file in the group's folder,
+`unheld`, says so until S has led the shard and let go of them, also where S is started again before.)
 
 **The bar.** `ClusterMembership.lost` lists the nodes declared lost, each with who, when and a random
 mark, and only grows: the catalog refuses a membership that forgets one or has its number among the

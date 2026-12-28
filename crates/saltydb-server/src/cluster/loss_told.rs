@@ -143,14 +143,28 @@ impl Cluster {
 
     /// Refuses where a group cannot go on, or where every one can without it.
     pub(super) fn can_go_on(&self, lost: &Lost, m: &ClusterMembership, plans: &[Plan]) -> Done<()> {
+        if let Some((group, why)) = plans.iter().find_map(|p| self.cannot(lost, p)) {
+            return refused(409, format!("{group} cannot go on: {why}"));
+        }
+        if plans.iter().all(|p| p.then == Then::WithTheOthers) && m.node(lost.id).is_some() {
+            let name = &lost.name;
+            return refused(
+                409,
+                format!("Every group still has a majority without node {name}: remove it with RemoveNode."),
+            );
+        }
+        Ok(())
+    }
+
+    /// Why a group cannot go on, if it cannot, and what is to be done.
+    pub(super) fn cannot(&self, lost: &Lost, p: &Plan) -> Option<(String, String)> {
+        let Then::Not(why, on) = &p.then else { return None };
         let restore = format!(
             "Start node {} if that is possible at all. Else restore the whole cluster from copies of its data folders (a cluster has no other backup; see Storage and recovery).",
             lost.name
         );
-        for p in plans {
-            let Then::Not(why, on) = &p.then else { continue };
-            let on = on.map_or(String::new(), |n| self.spoken_of(n));
-            let why = match why {
+        let on = on.map_or(String::new(), |n| self.spoken_of(n));
+        let why = match why {
                 Why::OnlyCopy => format!("node {} had its only copy. {restore}", lost.name),
                 Why::MostGone(n) => format!(
                     "it had {n} copies and most of them are gone. The copy on node {on} may lack changes that were acknowledged. {restore}"
@@ -169,16 +183,7 @@ impl Cluster {
                     "the copy on node {on} has stopped ({e}). Mend the disk, start node {on} again and send the request again."
                 ),
             };
-            return refused(409, format!("{} cannot go on: {why}", group_name(&p.db, p.group)));
-        }
-        if plans.iter().all(|p| p.then == Then::WithTheOthers) && m.node(lost.id).is_some() {
-            let name = &lost.name;
-            return refused(
-                409,
-                format!("Every group still has a majority without node {name}: remove it with RemoveNode."),
-            );
-        }
-        Ok(())
+        Some((group_name(&p.db, p.group), why))
     }
 
     /// Refuses a sentence that is not the one asked for: the longer one where
@@ -281,6 +286,11 @@ impl Cluster {
                     out.push(format!("{}: {}", group_name(&p.db, p.group), self.doubtful(lost, on, doubt)));
                 }
             }
+        }
+        if before {
+            // (Refused, where the number is not barred yet.)
+            let cannot = plans.iter().filter_map(|p| self.cannot(lost, p));
+            out.extend(cannot.map(|(group, why)| format!("{group} cannot go on: {why}")));
         }
         if !before {
             let lacking = self.may_lack(plans).into_iter();

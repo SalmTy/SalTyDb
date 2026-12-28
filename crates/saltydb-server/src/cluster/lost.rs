@@ -135,6 +135,8 @@ pub(super) struct Left {
     /// Those that stand still for other nodes, which do not answer: nothing
     /// that is done for this one helps them.
     pub(super) stand: Vec<(String, Vec<NodeId>)>,
+    /// The nodes that do not answer and are to have a copy of one of `open`.
+    pub(super) silent: BTreeSet<NodeId>,
 }
 
 /// What came of the steps of a declaration.
@@ -285,7 +287,7 @@ impl Cluster {
         // (What counts is what became of the groups: one that waits for its
         // second copy only is done.)
         let m = self.membership();
-        let Left { mut open, second, stand } = self.not_done(lost, &m);
+        let Left { mut open, second, stand, silent } = self.not_done(lost, &m);
         for (group, why) in &failed {
             match open.iter_mut().find(|(g, _)| g == group) {
                 Some(o) => o.1.clone_from(why),
@@ -293,12 +295,25 @@ impl Cluster {
                 None => {}
             }
         }
+        // (Nothing was asked of a group that cannot go on: what keeps it from it
+        // is to be mended, and the request alone finishes nothing.)
+        let mut mend = !silent.is_empty();
+        for (group, why) in plans.iter().filter_map(|p| self.cannot(lost, p)) {
+            if let Some(o) = open.iter_mut().find(|(g, _)| *g == group) {
+                (o.1, mend) = (why.trim_end_matches('.').to_string(), true);
+            }
+        }
         if !open.is_empty() {
             let groups: Vec<String> = open.iter().map(|(g, why)| format!("{g} ({why})")).collect();
             let groups = groups.join("; ");
             said("not finished", &format!(": {groups}"));
+            let first = match silent.is_empty() {
+                true => String::new(),
+                false => format!(" Start {} first.", self.nodes_named(&silent)),
+            };
+            let then = if mend { "Once that is mended, send" } else { "Send" };
             let message = format!(
-                "Node {lost} is declared lost and barred for good, but these groups are not done: {groups}. Send the same request again to finish.{}",
+                "Node {lost} is declared lost and barred for good, but these groups are not done: {groups}.{first} {then} the same request again to finish.{}",
                 self.standing(&stand).iter().map(|s| format!(" {s}")).collect::<String>()
             );
             return Err(NotDone { status: 503, message });
@@ -329,6 +344,11 @@ impl Cluster {
             }
             std::thread::sleep(Duration::from_millis(100));
         }
+    }
+
+    fn nodes_named(&self, nodes: &BTreeSet<NodeId>) -> String {
+        let named: Vec<String> = nodes.iter().map(|n| format!("node {} (number {n})", self.spoken_of(*n))).collect();
+        named.join(" and ")
     }
 
     /// What is said of the groups that stand still for other nodes.
@@ -481,19 +501,36 @@ impl Cluster {
                 for group in std::iter::once(None).chain((0..m.shards.len() as u32).map(Some)) {
                     let name = group_name(db.name(), group);
                     let placed = group.map_or(m.nodes.len(), |s| m.shards[s as usize].len());
-                    match best.get(&(db.name().to_string(), group)) {
-                        None => left.open.push((name, "no copy of it was found".into())),
-                        Some((_, c)) if counts(c, lost.id) => {
+                    let copy = best.get(&(db.name().to_string(), group));
+                    // (One that is only being made has no members yet.)
+                    let Some((_, c)) = copy.filter(|(_, c)| c.voters.iter().any(|set| !set.is_empty())) else {
+                        let on: Vec<NodeId> = match group {
+                            Some(s) => m.shards[s as usize].clone(),
+                            None => m.nodes.iter().map(|n| n.id).collect(),
+                        };
+                        let away = on.into_iter().filter(|n| *n != lost.id && !told.contains_key(n));
+                        let silent: BTreeSet<NodeId> = away.collect();
+                        let why = match silent.is_empty() {
+                            true if copy.is_none() => "no copy of it was found".to_string(),
+                            true => "nobody leads it yet".to_string(),
+                            false => format!("its copy is on {}, which does not answer", self.nodes_named(&silent)),
+                        };
+                        left.silent.extend(silent);
+                        left.open.push((name, why));
+                        continue;
+                    };
+                    match c {
+                        c if counts(c, lost.id) => {
                             left.open.push((name, format!("it counts node {} still", lost.name)));
                         }
-                        Some((_, c)) if !c.leads => match silent_most(c, &told) {
+                        c if !c.leads => match silent_most(c, &told) {
                             silent if silent.is_empty() => left.open.push((name, "nobody leads it yet".into())),
                             silent => left.stand.push((name, silent)),
                         },
-                        Some((_, c)) if c.voters.len() > 1 || c.voters.iter().any(|v| v.len() < placed) => {
+                        c if c.voters.len() > 1 || c.voters.iter().any(|v| v.len() < placed) => {
                             left.second.push(name);
                         }
-                        Some(_) => {}
+                        _ => {}
                     }
                 }
             }

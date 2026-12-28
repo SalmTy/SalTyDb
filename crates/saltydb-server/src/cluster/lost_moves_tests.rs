@@ -305,13 +305,80 @@ fn a_copy_that_lacks_what_another_group_waits_for_goes_on() {
     }
 }
 
+/// The node left lost its power as well, and each of its files the end of its
+/// own: the catalog has the move of a cube, and further changes, and the log of
+/// the shard the cube went to ends before the place the move names; or a
+/// group's log ends before what the database has applied of it, a shard's or the
+/// catalog's. Nothing waits for anything there, and what is written once the
+/// group goes on is there, also after another start. (It was answered as made
+/// and left out, until the log had come to that place.)
+#[test]
+fn a_copy_whose_log_ends_before_what_the_node_has_loses_no_new_write() {
+    let (nodes, mut all) = cluster_of(&["a", "b"], 2, &["P"]);
+    let list = ["a", "b"];
+    let refs: Vec<&Node> = all.iter().collect();
+    let k = (0..3).map(|k| format!("K{k}")).find(|k| shard_of(refs[0], k) != 0).unwrap();
+    let own = (0..3).map(|k| format!("K{k}")).find(|k| shard_of(refs[0], k) == 0).unwrap();
+    let made = |name: &str| vec![Op::CreateDimension { name: name.into() }];
+    let make = |node: &Node, name: &str| {
+        again(|| match node.get("P").unwrap().execute(made(name)) {
+            Err(Error::AlreadyExists { .. }) => Ok(0),
+            done => done,
+        });
+    };
+    let before = kept(&nodes, "a", "before");
+    (0..20).for_each(|i| write(refs[0], "P", &own, 10.0 + f64::from(i)));
+    again(|| refs[0].get("P").unwrap().move_cube(&k, 0));
+    (0..5).for_each(|i| make(refs[0], &format!("Late{i}")));
+    write(refs[0], "P", &k, 41.0);
+    wait_long("the last cells", || cell(refs[0], "P", &k) == Some(CellValue::Number(41.0)), || said(&refs));
+    let after = kept(&nodes, "a", "after");
+    drop(refs);
+    stopped(all.pop().unwrap());
+    stopped(all.pop().unwrap());
+    // (The shard's log and what was applied of it; the log alone; the catalog's.)
+    for (group, applied_too) in [("shard-0", true), ("shard-0", false), ("catalog", false)] {
+        let what = format!("{group}, {applied_too}");
+        put_back(&nodes, "a", &after, &before, &[group]);
+        if applied_too {
+            let shards = nodes.folder("a", "P").join("shards");
+            std::fs::remove_dir_all(&shards).unwrap();
+            adding_tests::copied(&before.join("shards"), &shards);
+        }
+        let a = begin(&nodes, "a", &list, &["P"]);
+        assert_eq!(shard_of(&a, &k), 0, "{what}: the node does not have the move");
+        declare(&a, 2, LONGER).unwrap_or_else(|e| panic!("{what}: {}\n{}", e.message, said(&[&a])));
+        write(&a, "P", &k, 51.0);
+        write(&a, "P", &own, 52.0);
+        make(&a, "New");
+        let has = |a: &Node, when: &str| {
+            for (cube, value) in [(&k, 51.0), (&own, 52.0)] {
+                assert_eq!(cell(a, "P", cube), Some(CellValue::Number(value)), "{what}, {when}: {cube}");
+            }
+            assert!(a.get("P").unwrap().model().dimension("New").is_ok(), "{what}, {when}: a new dimension is gone");
+        };
+        has(&a, "written");
+        stopped(a);
+        let a = begin(&nodes, "a", &list, &["P"]);
+        wait_served(&[&a], &["P"]);
+        has(&a, "started again");
+        stopped(a);
+    }
+}
+
 /// A transaction owns a cube at the leader that is lost, and the shard goes on
 /// with a copy that lacks the last writes of the cube: what the transaction
 /// read of it is gone, and its write is refused. So is the end of a move that
 /// copied the cube before. Nobody waits for them. (They were taken up by the
-/// copy as if it had all they had read.)
+/// copy as if it had all they had read.) So it is where the node with the copy
+/// is started again once the shard goes on alone, before it has led it. (It knew
+/// no more by then what the copy lacks.)
 #[test]
 fn what_was_owned_before_a_copy_lost_writes_is_owned_no_more() {
+    [false, true].into_iter().for_each(owned_before_writes_were_lost);
+}
+
+fn owned_before_writes_were_lost(started_again: bool) {
     let (nodes, mut all) = cluster_of(&["a", "b", "c"], 2, &["P"]);
     let list = ["a", "b", "c"];
     let refs: Vec<&Node> = all.iter().collect();
@@ -333,6 +400,19 @@ fn what_was_owned_before_a_copy_lost_writes_is_owned_no_more() {
     let a = begin(&nodes, "a", &list, &["P"]);
     let catalog = || [&a, &c].iter().any(|n| cluster(n).leading("P", None).is_ok());
     wait_long("a leader of the catalog", catalog, || said(&[&a, &c]));
+    let a = if started_again {
+        // (It does not come to lead the shard until then.)
+        cluster(&a).hold("P", Some(0), true).unwrap();
+        cluster(&a).stop_before(Some(LossStep::Lead));
+        let e = declare(&c, 2, LONGER).unwrap_err().message;
+        assert!(e.contains("barred for good"), "{e}");
+        let alone = cluster(&a).copies_here().copies.into_iter().find(|c| c.group == Some(0)).unwrap();
+        assert_eq!(alone.voters, [BTreeSet::from([1])], "the shard has not gone on alone");
+        stopped(a);
+        begin(&nodes, "a", &list, &["P"])
+    } else {
+        a
+    };
     again(|| declare(&c, 2, LONGER).map_err(|e| io_err(e.message)));
     let e = t.commit().unwrap_err().to_string();
     assert!(e.contains("no longer held"), "{e}");

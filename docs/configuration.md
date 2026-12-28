@@ -380,6 +380,9 @@ is a voter still.)
 A request that ends in `503`, or whose answer never came (a proxy or a client gave up), is sent again
 as it was, through any node: it passes over what is done. Once the number of node b is barred, which
 the answer says, the node can never come back with what it has, and finishing is the only way on.
+Where a group cannot go on by then (the node with the copy that is left does not answer, or its copy
+stopped with an error), the answer says why, and which node to start or mend before the request is sent
+again.
 The answer may also say that it is not known whether the number was barred, as the catalog's leader
 did not confirm it in time. Take it as barred: do not start node b, and send the request again. Only
 "Nothing was changed" leaves node b as it was. A copy that came into doubt after the number was barred

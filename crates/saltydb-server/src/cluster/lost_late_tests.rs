@@ -137,6 +137,46 @@ fn what_may_be_missing_is_said_though_the_number_is_barred() {
     [a, c].into_iter().for_each(stopped);
 }
 
+/// The number is barred, and then the node with the only copy left of a shard
+/// is stopped, or that copy stops with an error: the same request again says
+/// which node is to be started, and finishes once it is. (It said each time that
+/// no copy was found, or that the shard counted the lost node still, and to send
+/// it again to finish.)
+#[test]
+fn what_keeps_a_group_from_going_on_is_said_though_the_number_is_barred() {
+    let (nodes, mut all) = cluster_of(&["a", "b", "c", "d"], 2, &["P"]);
+    lose(all.remove(1));
+    let (d, c, a) = (all.pop().unwrap(), all.pop().unwrap(), all.pop().unwrap());
+    cluster(&a).stop_before(Some(LossStep::Shards));
+    let e = declare(&a, 2, SENTENCE).unwrap_err();
+    assert!(e.message.contains("barred for good"), "{}", e.message);
+    cluster(&a).stop_before(None);
+    // (Of the shard on nodes b and c.)
+    let shard = cluster(&c)
+        .copies_here()
+        .copies
+        .into_iter()
+        .find(|k| k.voters.iter().any(|v| v.contains(&2)) && k.group.is_some())
+        .and_then(|k| k.group)
+        .unwrap();
+    let raft = cluster(&c).raft("P", Some(shard)).unwrap();
+    cluster(&c).run(async move { raft.shutdown().await }).unwrap().unwrap();
+    let asked = || declare(&a, 2, SENTENCE).expect_err("a shard that cannot go on").message;
+    let e = asked();
+    let name = format!("P/shard {shard}");
+    assert!(e.contains(&format!("{name} (the copy on node c has stopped")) && e.contains("start node c again"), "{e}");
+    assert!(e.contains("Once that is mended, send the same request again"), "{e}");
+    let told = preview(&a, "b").unwrap()["Warnings"].to_string();
+    assert!(told.contains(&format!("{name} cannot go on: the copy on node c has stopped")), "{told}");
+    stopped(c);
+    let e = asked();
+    assert!(e.contains(&name) && e.contains("Start node c (number 3) first. Once that is mended"), "{e}");
+    let c = begin(&nodes, "c", &["a", "b", "c", "d"], &["P"]);
+    again(|| declare(&a, 2, SENTENCE).map_err(|e| io_err(e.message)));
+    wait_cells(&[&a, &c, &d], "P", 7.0);
+    [a, c, d].into_iter().for_each(stopped);
+}
+
 /// A node left with one of two copies of many groups it led: none is shown as
 /// led, by it or by the node that is gone, and it tells of all its copies in
 /// the time one of them takes. One that answers and is late with that is not

@@ -14,6 +14,10 @@ const CUT_FILE: &str = "cut";
 /// disk (`SyncMode: Never`). It is there before the first of them, and stays
 /// whatever the mode is later: what a power cut took is gone then too.
 const UNSYNCED_FILE: &str = "unsynced";
+/// Notes that a shard goes on alone with this copy, which may lack changes, and
+/// that nobody who owned a cube of it before does any more. It goes once the
+/// node leads the shard and has let go of them.
+const UNHELD_FILE: &str = "unheld";
 /// How many entries are looked at for the last change (the others at a log's
 /// end are of elections and members).
 const LOOKED_AT: u64 = 200;
@@ -38,7 +42,7 @@ pub(super) fn note_sync(dir: &Path, sync: bool, log: &File) -> std::io::Result<b
 fn removed(dir: &Path, name: &str) {
     if let Err(e) = std::fs::remove_file(dir.join(name)) {
         if e.kind() != std::io::ErrorKind::NotFound {
-            tracing::warn!(dir = %dir.display(), file = name, error = %e, "the note that the copy may lack what it acknowledged is not removed");
+            tracing::warn!(dir = %dir.display(), file = name, error = %e, "a note on the copy of a consensus group is not removed");
         }
     }
 }
@@ -119,6 +123,19 @@ impl LogStore {
         if self.inner.lock().sync {
             removed(&self.dir, UNSYNCED_FILE);
         }
+    }
+
+    /// See `UNHELD_FILE`.
+    pub fn note_unheld(&self) -> std::io::Result<()> {
+        write_atomic(&self.dir, UNHELD_FILE, b"the shard goes on alone with a copy that may lack changes\n")
+    }
+
+    pub fn is_unheld(&self) -> bool {
+        self.dir.join(UNHELD_FILE).exists()
+    }
+
+    pub fn forget_unheld(&self) {
+        removed(&self.dir, UNHELD_FILE);
     }
 
     /// Whether a snapshot is being installed, or what follows one is held.

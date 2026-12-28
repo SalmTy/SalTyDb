@@ -73,7 +73,9 @@ impl Cluster {
         // cube was written last is told by positions of a log that went another
         // way from there. Its writes and the end of a move are refused, and it
         // is done again.)
-        if self.unheld.lock().contains(&key) {
+        let log = self.logs.lock().get(&(database.to_string(), Some(shard))).cloned();
+        let unheld = log.as_ref().is_some_and(LogStore::is_unheld);
+        if unheld {
             db.release_owners_of_shard(shard);
             caught_up = self.has_the_catalog(database, &self.ask_owners(database, shard), most);
         } else {
@@ -84,7 +86,11 @@ impl Cluster {
             });
         }
         caught_up?;
-        self.unheld.lock().remove(&key);
+        let named = db.moves_end(shard).max(db.applied_lsn(Some(shard)));
+        self.log_is_past(database, Some(shard), named, most)?;
+        if let Some(log) = log.filter(|_| unheld) {
+            log.forget_unheld();
+        }
         self.settled.lock().insert(key, term);
         Ok(())
     }

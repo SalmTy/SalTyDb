@@ -752,9 +752,6 @@ pub struct Cluster {
     /// Per shard this node leads, the term in which it took up the cube
     /// ownerships granted before it led (see `settle_owners`).
     settled: Mutex<HashMap<(String, u32), u64>>,
-    /// Shards that went on alone with a copy that may lack changes, until this
-    /// node has settled them (see `settle_shard`).
-    unheld: Mutex<BTreeSet<(String, u32)>>,
     /// Held while a shard's are taken up.
     settling: Mutex<HashMap<(String, u32), Arc<Mutex<()>>>>,
     /// Per database, how far its catalog's leader had committed as it was
@@ -913,7 +910,6 @@ impl Cluster {
             retire_held: AtomicBool::new(false),
             retiring: Mutex::new(HashMap::new()),
             settled: Mutex::new(HashMap::new()),
-            unheld: Mutex::default(),
             settling: Mutex::new(HashMap::new()),
             turned: Turned::default(),
             catalogs_led: Mutex::new(HashMap::new()),
@@ -1771,7 +1767,10 @@ impl Cluster {
         // where it says that another node, asked for a cell a rule reads, did
         // not answer.)
         let (ops, shard, accepted) = match group {
-            None => (db.prepare_catalog(ops).map_err(unsent)?, None, None),
+            None => {
+                self.log_is_past(db.name(), None, db.applied_lsn(None), CATALOG_ASK)?;
+                (db.prepare_catalog(ops).map_err(unsent)?, None, None)
+            }
             Some(shard) => {
                 self.settle_shard(db.name(), shard, CATALOG_ASK)?;
                 let (w, accepted) = db.prepare_shard(shard, &ops, holder).map_err(unsent)?;

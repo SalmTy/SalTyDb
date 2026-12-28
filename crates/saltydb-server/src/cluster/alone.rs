@@ -137,8 +137,10 @@ impl Cluster {
                 }
                 self.bar(lost)?;
             }
-            if let (Some(shard), Some(_)) = (group, self.doubt_of(db, group)) {
-                self.unheld.lock().insert((db.to_string(), shard));
+            if group.is_some() && self.doubt_of(db, group).is_some() {
+                // (On disk: the node may stop before it has settled the shard.)
+                let log = self.logs.lock().get(&(db.to_string(), group)).cloned();
+                log.map_or(Ok(()), |log| log.note_unheld()).map_err(io_err)?;
             }
             self.before(LossStep::Write)?;
             let members = openraft::EntryPayload::Membership(crate::raft::members(&[self.me()]).into());

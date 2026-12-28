@@ -517,6 +517,15 @@ impl Database {
         Ok(())
     }
 
+    /// The last position of a shard's log that a move of a cube to the shard
+    /// names as the end of its copy: a write of the cube up to there is taken
+    /// for one of an earlier stay (see [`crate::cube::Moved`]).
+    pub fn moves_end(&self, shard: u32) -> u64 {
+        let model = self.model();
+        let ends = model.cubes().filter_map(|c| c.moved()).filter(|m| m.shard == shard).map(|m| m.pages);
+        ends.max().unwrap_or(0)
+    }
+
     pub fn rebalance_plan(&self) -> Vec<CubeMove> {
         let model = self.model();
         let shards = self.shard_count() as usize;
