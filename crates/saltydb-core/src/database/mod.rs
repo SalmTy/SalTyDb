@@ -110,9 +110,25 @@ pub trait Remote: Send + Sync {
         let _ = (database, shard, from, to, lease);
         Err(Error::invalid(format!("cube '{cube}' cannot be passed on at the leader of its shard")))
     }
-    /// A page of a cube's stored cells from the leader of its shard (see
-    /// [`Cube::stored_cells_page`]).
-    fn cube_cells(&self, database: &str, shard: u32, cube: &str, start: usize, limit: usize) -> Result<Vec<CellWrite>>;
+    /// The page from `start` on, of `limit` cells, of scan `scan` of a cube's
+    /// stored cells, from the leader of its shard; `None` where the scan was
+    /// begun at another node (see [`Cube::cells_page_of`]).
+    fn cube_cells(
+        &self,
+        database: &str,
+        shard: u32,
+        cube: &str,
+        scan: u64,
+        page: (usize, usize),
+    ) -> Result<Option<Vec<CellWrite>>>;
+    /// The position in the shard's log after which no entry has changed the
+    /// cells of a cube, from the leader of the shard, which has applied the
+    /// log to `at` at least. It may be further than the last that did, where
+    /// that leader does not know it.
+    fn cube_written(&self, database: &str, shard: u32, cube: &str, at: u64) -> Result<u64> {
+        let _ = (database, shard, at);
+        Err(Error::Cluster { sent: false, message: format!("where cube '{cube}' was written last is not known") })
+    }
     /// Stored cells of a cube (numeric and text), from the leader of its shard.
     fn cube_cell_count(&self, database: &str, shard: u32, cube: &str) -> Result<u64>;
     /// Whether every replica of a shard has applied its log up to `index`
@@ -363,6 +379,8 @@ mod apply;
 mod changes;
 mod moves;
 mod owners;
+mod remote_noted;
+mod run_reads;
 pub use owners::{Holder, ShardOwners};
 mod shards;
 mod snapshots;
@@ -485,6 +503,7 @@ impl std::fmt::Debug for Database {
 }
 
 mod twophase;
+pub use run_reads::RunReads;
 
 /// The `SetHierarchyProperties` op taking a dimension's default hierarchy
 /// properties from `}HierarchyProperties` (`hierarchy0`), when it changes
@@ -998,10 +1017,11 @@ impl Database {
         self.refuse_if_broken()?;
         // (Attribute and control cube writes go through the catalog: control
         // cubes such as security are kept by every node.)
-        let cells_only = ops.iter().all(twophase::is_data);
         if self.config.sharding.role.is_some() {
+            let cells_only = ops.iter().all(twophase::is_shards);
             return self.execute_on_cluster(ops, cells_only);
         }
+        let cells_only = ops.iter().all(twophase::is_data);
         if ops.iter().all(|op| matches!(op, Op::SandboxWrite { .. })) {
             return self.execute_sandbox_writes(ops, None);
         }
@@ -1019,9 +1039,8 @@ impl Database {
     fn execute_clustered(&self, ops: Vec<Op>, cells_only: bool) -> Result<u64> {
         let remote = self.remote.read().clone().ok_or_else(|| Error::invalid("cluster peers are not connected"))?;
         if !cells_only {
-            if ops.iter().any(twophase::is_data) {
-                let model = self.model();
-                return self.commit_two_phase(&model, ops);
+            if ops.iter().any(twophase::is_shards) {
+                return self.commit_two_phase(ops);
             }
             let r = remote.execute(self.name(), None, ops)?;
             self.wait_made(r.catalog_lsn, CATALOG_WAIT)?;
@@ -1030,12 +1049,12 @@ impl Database {
         let model = self.model();
         let mut shards = BTreeSet::new();
         for op in &ops {
-            if let Some((cube, _)) = op.cell_writes() {
+            if let Some(cube) = op.cells_of() {
                 shards.insert(model.cube(cube)?.shard());
             }
         }
         if shards.len() > 1 {
-            return self.commit_two_phase(&model, ops);
+            return self.commit_two_phase(ops);
         }
         let mut shard = *shards.iter().next().expect("at least one shard");
         // The cube moved to another shard while the write waited, or as it
@@ -1054,8 +1073,7 @@ impl Database {
                     }
                     let now = |db: &Database| {
                         let model = db.model();
-                        ops.iter()
-                            .find_map(|o| o.cell_writes().and_then(|(c, _)| model.cube(c).ok().map(|c| c.shard())))
+                        ops.iter().find_map(|o| o.cells_of().and_then(|c| model.cube(c).ok().map(|c| c.shard())))
                     };
                     if now(self) == Some(shard) {
                         self.wait_for_catalog_after(self.wal.last_lsn(), Duration::from_millis(100));
@@ -1076,7 +1094,7 @@ impl Database {
     /// Leader side of a catalog transaction: places new cubes. The result is
     /// what gets proposed to the catalog group.
     pub fn prepare_catalog(&self, ops: Vec<Op>) -> Result<Vec<Op>> {
-        if ops.iter().any(twophase::is_data) {
+        if ops.iter().any(twophase::is_shards) {
             return Err(Error::invalid("a transaction cannot mix model changes and cell writes on a cluster yet"));
         }
         let model = self.model();
@@ -1113,6 +1131,11 @@ impl Database {
                     let c = self.admit_write(shard, cube, holder, deadline, &mut model, &mut accepted)?;
                     incarnations.push((c.name().to_string(), c.created_ms()));
                 }
+                Op::ClearCube { cube } => {
+                    stage::clearable(&model, cube)?;
+                    let c = self.admit_write(shard, cube, holder, deadline, &mut model, &mut accepted)?;
+                    incarnations.push((c.name().to_string(), c.created_ms()));
+                }
                 // A transaction's writes kept for a two-phase commit: held to
                 // the cubes' owners as the writes of one shard are. (Asked
                 // nothing, a transaction that wrote several shards, or the
@@ -1121,7 +1144,13 @@ impl Database {
                 // the transaction makes is not there yet, or is another.
                 Op::PrepareTx { writes, .. } => {
                     for w in writes {
-                        let here = model.cube(&w.cube).is_ok_and(|c| c.shard() == shard);
+                        let there = model.cube(&w.cube).ok().map(|c| (c.shard(), c.created_ms()));
+                        // (Moved since the transaction looked: it is told, and
+                        // prepares its writes where the cube is.)
+                        if there.is_some_and(|(at, made)| at != shard && w.made_ms == Some(made)) {
+                            return Err(Error::invalid(format!("cube '{}' {MOVED}", w.cube)));
+                        }
+                        let here = there.is_some_and(|(at, _)| at == shard);
                         if here || holder.owns(&w.cube) {
                             self.admit_write(shard, &w.cube, holder, deadline, &mut model, &mut accepted)?;
                         }
@@ -1178,7 +1207,7 @@ impl Database {
 
     /// Connects this database to the other nodes of its cluster.
     pub fn set_remote(&self, remote: Arc<dyn Remote>) {
-        *self.remote.write() = Some(remote);
+        *self.remote.write() = Some(Arc::new(remote_noted::Noted(remote)));
     }
 
     /// Reads cells of a cube, from another node when this node does not
@@ -1345,12 +1374,12 @@ impl Database {
         if self.shards.unfinished_of(shard).is_empty() {
             return Ok(());
         }
-        Err(Error::Cluster {
+        crate::unreached::noted(Err(Error::Cluster {
             sent: false,
             message: format!(
                 "a transaction this node committed is not yet finished on shard {shard} (its commit there got no answer); try again in a moment"
             ),
-        })
+        }))
     }
 
     /// Whether the reads of a cube are served here by the leader of its
@@ -1944,7 +1973,7 @@ impl Database {
         if let Some(lsn) = self.commit_staged_two_phase(staged, &ops)? {
             return Ok(lsn);
         }
-        let (cells, catalog): (Vec<Op>, Vec<Op>) = ops.into_iter().partition(twophase::is_data);
+        let (cells, catalog): (Vec<Op>, Vec<Op>) = ops.into_iter().partition(twophase::is_shards);
         let mut lsn = self.last_lsn();
         if !catalog.is_empty() {
             lsn = self.execute(catalog)?;
@@ -1958,8 +1987,7 @@ impl Database {
         // whole.)
         let (catalog_at, model) = (self.visible_catalog(), self.model());
         for (_, group) in Self::cells_on(staged, &model, &cells) {
-            let cubes: Vec<NameKey> =
-                group.iter().filter_map(|o| o.cell_writes().map(|(c, _)| NameKey::new(c))).collect();
+            let cubes: Vec<NameKey> = group.iter().filter_map(|o| o.cells_of().map(NameKey::new)).collect();
             lsn = match self.execute(group) {
                 Ok(at) => at,
                 // Refused for what the cells meant on a model this node had
@@ -1978,7 +2006,7 @@ impl Database {
                     }
                     let refused: Vec<Op> = cells
                         .iter()
-                        .filter(|o| o.cell_writes().is_some_and(|(c, _)| cubes.contains(&NameKey::new(c))))
+                        .filter(|o| o.cells_of().is_some_and(|c| cubes.contains(&NameKey::new(c))))
                         .cloned()
                         .collect();
                     let mut at = lsn;
@@ -1998,6 +2026,9 @@ impl Database {
     fn cells_on(staged: &Model, model: &Model, cells: &[Op]) -> BTreeMap<u32, Vec<Op>> {
         let mut by_shard: BTreeMap<u32, Vec<Op>> = BTreeMap::new();
         for op in cells {
+            if let Some(c) = op.cells_of().filter(|_| op.cell_writes().is_none()).and_then(|c| model.cube(c).ok()) {
+                by_shard.entry(c.shard()).or_default().push(Op::ClearCube { cube: c.name().to_string() });
+            }
             let Some((cube, cells)) = op.cell_writes() else { continue };
             let (Ok(old), Ok(new)) = (staged.cube(cube), model.cube(cube)) else { continue };
             let (Ok(old_dims), Ok(new_dims)) = (staged.cube_dimensions(old), model.cube_dimensions(new)) else {
@@ -2054,6 +2085,7 @@ impl Database {
             base_generation: base.generation,
             sandbox_writes,
             model: (*base).clone(),
+            reads_of: run_reads::ReadsOf::new(base.clone()),
             base,
             effects: Vec::new(),
             keep_effects: false,
@@ -2175,9 +2207,6 @@ type MoveStep<'a, T> = dyn Fn(&Database) -> Result<T> + Sync + 'a;
 /// How long a move asks for the catalog's switch again while it is not
 /// known to be made.
 const MOVE_SWITCH_FOR: Duration = Duration::from_secs(300);
-/// How long a move keeps its cube for the leader of the cube's old shard to
-/// have the switch.
-const MOVE_SEEN_FOR: Duration = Duration::from_secs(60);
 
 /// A move's hold on its cube (see `Database::move_cube_copied`).
 struct MoveHold {
@@ -2188,23 +2217,27 @@ struct MoveHold {
     lost: Mutex<Option<String>>,
     /// The move has no more use for the cube.
     done: AtomicBool,
-    /// The leader of the cube's old shard has the cube on another shard.
-    left: AtomicBool,
 }
 
 impl MoveHold {
     /// Whether the cube is still the move's.
     fn kept(&self, cube: &str) -> Result<()> {
         if let Some(why) = self.lost.lock().clone() {
-            return Err(Error::invalid(format!(
-                "the move of cube '{cube}' lost its hold on the cube ({why}): nothing was moved; move it again"
-            )));
+            return Err(Error::Cluster {
+                sent: false,
+                message: format!(
+                    "the move of cube '{cube}' lost its hold on the cube ({why}): nothing was moved; move it again"
+                ),
+            });
         }
         if self.renewed.lock().elapsed() >= self.lease {
-            return Err(Error::invalid(format!(
-                "the move of cube '{cube}' could not keep the cube for longer than {}s: nothing was moved; move it again",
-                self.lease.as_secs()
-            )));
+            return Err(Error::Cluster {
+                sent: false,
+                message: format!(
+                    "the move of cube '{cube}' could not keep the cube for longer than {}s: nothing was moved; move it again",
+                    self.lease.as_secs()
+                ),
+            });
         }
         Ok(())
     }

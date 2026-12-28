@@ -45,7 +45,12 @@ pub fn execute_chore(db: &Database, chore: &Chore, env: &Env) -> Result<Vec<Task
             .filter(|(n, _)| process.parameters.iter().any(|p| p.name.eq_ignore_ascii_case(n)))
             .cloned()
             .collect();
-        let outcome = run::execute_in_chore(db, &process, &args, env)?;
+        let outcome = match run::execute_in_chore(db, &process, &args, env) {
+            // (Its commit did not reach the cluster: the task's failure, and
+            // the next is run as after any other.)
+            Err(e) if e.of_the_cluster() => run::not_committed(&process.name, &e),
+            outcome => outcome?,
+        };
         out.push(TaskOutcome { process: task.process.clone(), outcome: Some(outcome) });
     }
     Ok(out)

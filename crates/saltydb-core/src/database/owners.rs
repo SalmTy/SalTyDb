@@ -106,6 +106,16 @@ impl Database {
             if now.shard() != shard {
                 return Err(Error::invalid(format!("cube '{cube}' {MOVED}")));
             }
+            // (Closed by a move whose hold may be gone: the move or its end
+            // is waited for, as its owner is.)
+            if super::twophase::closed(model, shard, cube, Some(now.created_ms())) {
+                if Instant::now() >= deadline {
+                    return Err(Error::LockTimeout(cube.to_string()));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+                c = now;
+                continue;
+            }
             // (Taken with the cube still unowned: an owner may have come
             // between the wait and here.)
             if released && Arc::ptr_eq(&now, &c) && c.accept(holder.tx, false) {
@@ -370,6 +380,18 @@ impl Database {
                 Err(Error::invalid(format!("cube '{}' is no longer held for the work that passes it on", cube.name())))
             }
         }
+    }
+
+    /// The position in the log of `shard` up to which its entries may have
+    /// changed the cells of `cube`: none after it has (see
+    /// [`super::Remote::cube_written`]). Asked of the shard's leader, once
+    /// it has applied the log to `at`.
+    pub fn cube_written(&self, shard: u32, cube: &str, at: u64) -> u64 {
+        let applied = self.visible_lsn(shard);
+        if applied < at {
+            return u64::MAX;
+        }
+        self.shards.last_written(shard, cube, applied)
     }
 
     /// Gives up the ownership of a cube taken with [`Self::own_cube`].

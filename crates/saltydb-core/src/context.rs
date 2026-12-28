@@ -19,6 +19,8 @@ pub struct Carried {
     read_at: crate::cube::ReadAt,
     pin: Option<crate::ReadPin>,
     user: Option<String>,
+    /// Where the errors of the cluster it meets are written down.
+    unreached: Option<crate::unreached::Unreached>,
     /// Where the work stands to the router of its thread (the router
     /// itself stays there: see `rules::Hop`).
     hop: crate::rules::Hop,
@@ -37,6 +39,7 @@ impl Carried {
             read_at: crate::cube::snapshot_entries(),
             pin: crate::ReadPin::current(),
             user: crate::audit::acting(),
+            unreached: crate::unreached::current(),
             hop: crate::rules::hop_from_here(),
             router: crate::rules::router_to_carry(),
         }
@@ -46,7 +49,7 @@ impl Carried {
     /// snapshot and where it reads, acting for its user. What the thread
     /// was doing before is put back afterwards.
     pub fn run<R>(self, f: impl FnOnce() -> R) -> R {
-        let Carried { token, read_at, pin, user, hop, router } = self;
+        let Carried { token, read_at, pin, user, unreached, hop, router } = self;
         // (Under the router, the work is this thread's own: `Hop::Here`.)
         let f = move || match router {
             Some(router) => crate::rules::hopped(crate::rules::Hop::Here, || {
@@ -55,6 +58,7 @@ impl Carried {
             None => crate::rules::hopped(hop, f),
         };
         let _token = crate::cancel::installed(token);
+        let _unreached = crate::unreached::install(unreached);
         crate::audit::acting_as(user, || {
             crate::cube::reading_at(read_at, || match pin {
                 Some(pin) => pin.run(f),
@@ -101,6 +105,7 @@ mod tests {
             read_at: vec![(0, 7, None)],
             pin: Some(crate::ReadPin::default()),
             user: Some("rowan".into()),
+            unreached: Some(Default::default()),
             hop: crate::rules::hop_from_here(),
             router: None,
         };
@@ -116,6 +121,7 @@ mod tests {
             assert!(crate::cancel::current().is_none(), "the token stayed");
             assert!(crate::audit::acting().is_none(), "the user stayed");
             assert!(crate::ReadPin::current().is_none(), "the pin stayed");
+            assert!(crate::unreached::current().is_none(), "where its errors go stayed");
             assert!(crate::cube::snapshot_entries().is_empty(), "the snapshot stayed");
         })
         .join()

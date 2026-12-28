@@ -31,6 +31,9 @@ pub struct Transaction<'a> {
     /// again from to learn which element each cell address meant, when the
     /// commit stages them on a model others have changed meanwhile.
     pub(super) base: Arc<Model>,
+    /// What the reads of its run go by (see `RunReads`), shared with the
+    /// transaction that goes on after it.
+    pub(super) reads_of: Arc<run_reads::ReadsOf>,
     /// What the staged operations do to the cells, once the transaction
     /// has staged something other than cell writes (`keep_effects`). A
     /// transaction of cell writes only keeps none: they are worked out
@@ -167,21 +170,14 @@ impl Transaction<'_> {
     /// committed, else from the leader of the cube's shard).
     pub fn read_cell(&self, cube: &Cube, coords: &[ElementId]) -> Result<CellValue> {
         let model = self.model();
+        if let Some(reads) = self.run_reads() {
+            return reads.of_run(&model, model.cube(cube.name())?, coords);
+        }
         // Staged model changes (elements, hierarchies) exist here only.
         if self.staged_model || crate::name::with_key(cube.name(), |k| self.private.contains_key(k)) {
             return model.read_cell(cube, coords);
         }
-        let cube = model.cube(cube.name())?;
-        // Read where it is when its cells are here (a process reading cell
-        // by cell comes through for every cell: no lists of one).
-        if self.db.serves_reads(cube) {
-            return model.read_cell(cube, coords);
-        }
-        Ok(self
-            .db
-            .read_cells(&model, cube, crate::places::Places::one(coords))?
-            .pop()
-            .unwrap_or(CellValue::Number(0.0)))
+        model.read_cell(model.cube(cube.name())?, coords)
     }
 
     /// Takes ownership of a cube before reading it for a later write (a
@@ -265,7 +261,14 @@ impl Transaction<'_> {
                 while self.db.shards.is_local(c.shard()) && self.db.visible_lsn(c.shard()) < lsn {
                     crate::cancel::check()?;
                     if std::time::Instant::now() >= deadline {
-                        return Err(Error::LockTimeout(c.name().to_string()));
+                        return crate::unreached::noted(Err(Error::Cluster {
+                            sent: false,
+                            message: format!(
+                                "this node's copy of shard {} (cube '{}') does not catch up with its leader",
+                                c.shard(),
+                                c.name()
+                            ),
+                        }));
                     }
                     std::thread::sleep(Duration::from_millis(1));
                 }
@@ -729,6 +732,8 @@ impl Transaction<'_> {
         let done = std::mem::replace(self, stand_in).commit();
         let mut next = self.db.begin();
         next.id = id;
+        self.reads_of.goes_on_from(next.base.clone());
+        next.reads_of = self.reads_of.clone();
         next.named = named;
         (next.refuse, next.refused) = (refuse, refused);
         // (A process without security access stays without it after a
@@ -1594,7 +1599,7 @@ pub(super) fn followed_on<'a>(model: &Model, op: &'a Op) -> Option<std::borrow::
 /// is committed, as on one node (sent as they were, the ids of the
 /// transaction's model landed on whatever elements have them now).
 fn for_cluster(base: &Model, ops: Vec<Op>, cache_limit: usize, now: u64) -> Result<Vec<Op>> {
-    if !ops.iter().any(|op| addresses(op).is_some()) {
+    if !ops.iter().any(|op| addresses(op).is_some() || matches!(op, Op::ClearCube { .. })) {
         return Ok(ops);
     }
     let mut model = base.clone();
@@ -1603,7 +1608,12 @@ fn for_cluster(base: &Model, ops: Vec<Op>, cache_limit: usize, now: u64) -> Resu
     // staged before them.
     let mut data: Vec<(usize, Arc<Cube>, usize)> = Vec::new();
     let mut meant_at: Vec<(usize, Vec<Vec<AddressedElement>>)> = Vec::new();
+    // Clears of data cubes: their place and their cube there.
+    let mut clears: Vec<(usize, Arc<Cube>)> = Vec::new();
     for (at, op) in ops.iter().enumerate() {
+        if let Op::ClearCube { cube } = op {
+            clears.extend(model.cube(cube).ok().map(|c| (at, c.clone())));
+        }
         if let Some(cube) = addresses(op) {
             if let Ok(c) = model.cube(cube).cloned() {
                 if super::twophase::is_data(op) {
@@ -1652,10 +1662,19 @@ fn for_cluster(base: &Model, ops: Vec<Op>, cache_limit: usize, now: u64) -> Resu
     }
     let mut data = data.into_iter().peekable();
     let mut meant_at = meant_at.into_iter().peekable();
+    let mut clears = clears.into_iter().peekable();
     let mut out = Vec::with_capacity(ops.len());
     for (at, op) in ops.into_iter().enumerate() {
         if let Some((_, meant)) = meant_at.next_if(|(i, _)| *i == at) {
             out.push(Op::Addressed { meant, op: Box::new(op) });
+            continue;
+        }
+        // (A clear of a cube a later operation deleted, or made again, goes
+        // with the cube.)
+        if let Some((_, cube)) = clears.next_if(|(i, _)| *i == at) {
+            if model.cube(cube.name()).is_ok_and(|now| Arc::ptr_eq(now, &cube)) {
+                out.push(op);
+            }
             continue;
         }
         let Some((_, cube, mark)) = data.next_if(|(i, _, _)| *i == at) else {

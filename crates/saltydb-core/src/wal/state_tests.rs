@@ -321,6 +321,9 @@ pub(crate) fn samples() -> Vec<Op> {
             CellWrite { coords: vec![1, 3], value: CellValue::String(s("t")) },
         ],
         add: false,
+        clear: false,
+        closes: false,
+        made_ms: None,
         meant: vec![
             vec![AddressedElement { id: 1, name: s("a"), element_type: ElementType::Numeric, hierarchy: None }],
             vec![
@@ -509,7 +512,7 @@ pub(crate) fn samples() -> Vec<Op> {
         Op::DeleteChore { name: s("Nightly") },
         Op::AssignShard { cube: s("C"), shard: u32::MAX },
         Op::SetClusterMembership { membership },
-        Op::MoveCube { cube: s("C"), staged: s("C moving"), pages: u64::MAX },
+        Op::MoveCube { cube: s("C"), staged: s("C moving"), pages: u64::MAX, made_ms: None },
         Op::SetLock { target: LockTarget::Cube(s("C")), owner: Some(s("ana")) },
         Op::SetLock { target: LockTarget::Element { dimension: s("R"), element: s("a") }, owner: None },
         write.clone(),
@@ -520,7 +523,7 @@ pub(crate) fn samples() -> Vec<Op> {
         Op::PrepareTx { txid: s("tx-1"), shard: 2, writes: vec![named] },
         Op::CommitTx { txid: s("tx-1"), shard: 2 },
         Op::AbortTx { txid: s("tx-2"), shard: 0 },
-        Op::DecideTx { txid: s("tx-1"), commit: true, shards: vec![1, 2] },
+        Op::DecideTx { txid: s("tx-1"), commit: true, shards: vec![1, 2], uncommitted: false },
         Op::AckTx { acks: vec![(s("tx-1"), 2)] },
         Op::ReleaseData { cube: s("C"), user: String::new(), address: Vec::new(), all: true },
         Op::ClearCube { cube: s("C") },

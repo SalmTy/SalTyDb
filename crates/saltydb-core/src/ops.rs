@@ -609,6 +609,34 @@ pub struct NamedCells {
     /// made a consolidation is left out). One list a dimension of the
     /// cube: the writes of a list of another length are left out whole.
     pub meant: Vec<Vec<AddressedElement>>,
+    /// The cube is emptied, and nothing written (see [`Op::ClearCube`]), at
+    /// this place among the transaction's writes to the shard.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clear: bool,
+    /// Nothing is written: the cube is closed to every write of the shard for
+    /// as long as this is prepared (a move, before the catalog switches the
+    /// cube to its new shard: see `Database::move_cube`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub closes: bool,
+    /// The cube's creation time, by which it is known where it was made again
+    /// under its name since. `None`: a cube the transaction makes itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub made_ms: Option<u64>,
+}
+
+impl NamedCells {
+    /// What closes a cube, made at `made_ms`, to the writes of its shard.
+    pub fn closing(cube: &str, made_ms: u64) -> NamedCells {
+        NamedCells {
+            cube: cube.to_string(),
+            cells: Vec::new(),
+            add: false,
+            meant: Vec::new(),
+            clear: false,
+            closes: true,
+            made_ms: Some(made_ms),
+        }
+    }
 }
 
 /// An edge of [`Op::ReplaceHierarchy`]: parent, child, weight.
@@ -1100,6 +1128,11 @@ pub enum Op {
         cube: String,
         staged: String,
         pages: u64,
+        /// The creation times of the cube and of `staged`: of another one
+        /// made under either name meanwhile, nothing is moved. (Not in the
+        /// logs of 0.9.0-beta.27.)
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        made_ms: Option<(u64, u64)>,
     },
     /// Locks an object for `owner`, or unlocks it (`None`).
     SetLock {
@@ -1162,6 +1195,12 @@ pub enum Op {
         txid: String,
         commit: bool,
         shards: Vec<u32>,
+        /// Of an abort: whoever asks for it knows that no commit of the
+        /// transaction can have been made and let go of since (none was asked
+        /// for, or a shard a commit would name holds it prepared still). It is
+        /// recorded however old the transaction is.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        uncommitted: bool,
     },
     /// Shards that hold these two-phase transactions prepared no more
     /// (committed or aborted there): their decisions are no longer kept for
@@ -1179,7 +1218,9 @@ pub enum Op {
         all: bool,
     },
     /// Empties a cube: every stored cell goes, the values stored beneath
-    /// cells a rule calculates too (a cell write cannot reach those).
+    /// cells a rule calculates too (a cell write cannot reach those). On a
+    /// cluster it goes through the log of the cube's shard, as the cells do:
+    /// what is cleared is what was written before it there, on every node.
     ClearCube {
         cube: String,
     },
@@ -1226,6 +1267,14 @@ impl Op {
         match self {
             Op::WriteCells { cube, cells } | Op::IncrementCells { cube, cells } => Some((cube, cells)),
             _ => None,
+        }
+    }
+
+    /// The cube whose cells this writes, adds to or empties.
+    pub fn cells_of(&self) -> Option<&str> {
+        match self {
+            Op::ClearCube { cube } => Some(cube),
+            op => op.cell_writes().map(|(cube, _)| cube),
         }
     }
 

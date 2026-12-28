@@ -513,15 +513,7 @@ fn stage_cubes(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_limi
             grant_on_making(model, name, effects)?;
         }
         Op::ClearCube { cube } => {
-            let c = model.cube(cube)?.clone();
-            if c.attribute_dimension().is_some() {
-                return Err(Error::invalid("attribute cubes are cleared through their attributes"));
-            }
-            if model.has_locks() {
-                let dims = model.cube_dims(&c)?;
-                check_cell_locks(model, &c, &dims, &[])?;
-            }
-            effects.push(Effect::Clear { cube: c });
+            effects.push(Effect::Clear { cube: clearable(model, cube)? });
         }
         Op::DeleteCube { name } => {
             if is_attribute_object_name(name) {
@@ -1147,7 +1139,7 @@ fn stage_locks(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_limi
             Arc::make_mut(&mut model.prepared).remove(&key);
             twophase::stage_commit(model, &p, effects)?;
         }
-        Op::DecideTx { txid, commit, shards } => match model.decisions.get(txid) {
+        Op::DecideTx { txid, commit, shards, uncommitted } => match model.decisions.get(txid) {
             Some(d) if d != commit => {
                 return Err(Error::invalid(format!(
                     "transaction {txid} was already {}",
@@ -1155,7 +1147,7 @@ fn stage_locks(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_limi
                 )))
             }
             Some(_) => {}
-            None if !*commit && twophase::decision_may_be_gone(model, txid) => {
+            None if !*commit && !*uncommitted && twophase::decision_may_be_gone(model, txid) => {
                 return Err(Error::invalid(format!(
                     "transaction {txid} is older than the decisions kept: whether it was committed is not known, and no abort is recorded for it"
                 )))
@@ -1351,9 +1343,12 @@ fn stage_objects(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_li
             membership.may_follow(model.cluster.as_ref())?;
             model.cluster = Some(membership.clone());
         }
-        Op::MoveCube { cube, staged, pages } => {
+        Op::MoveCube { cube, staged, pages, made_ms } => {
             let c = model.cube(cube)?.clone();
             let s = model.cube(staged)?.clone();
+            if !model.replaying && made_ms.is_some_and(|made| made != (c.created_ms(), s.created_ms())) {
+                return Err(Error::invalid(format!("cube '{cube}' was made again while it was being moved")));
+            }
             if c.attribute_dimension().is_some() || c.dimensions() != s.dimensions() {
                 return Err(Error::invalid(format!("cube '{cube}' cannot take the cells of '{staged}'")));
             }
@@ -1933,6 +1928,21 @@ impl Cells<'_> {
     }
 }
 
+/// The cube a clear empties, if it may be emptied (an attribute cube may
+/// not, nor a locked one; where a log is replayed, the locks were asked as
+/// the clear was taken).
+pub(super) fn clearable(model: &Model, cube: &str) -> Result<Arc<Cube>> {
+    let c = model.cube(cube)?.clone();
+    if c.attribute_dimension().is_some() {
+        return Err(Error::invalid("attribute cubes are cleared through their attributes"));
+    }
+    if model.has_locks() && !model.replaying {
+        let dims = model.cube_dims(&c)?;
+        check_cell_locks(model, &c, &dims, &[])?;
+    }
+    Ok(c)
+}
+
 /// `validate_writes`, for cells a node applies from its shard's log: the
 /// shard's leader took the write against the catalog as it was then, and
 /// whether a rule gives a cell its value or a lock holds it is not asked
@@ -1962,7 +1972,10 @@ fn validate_cells(
     let cells = given.all();
     let cube = model.cube(cube_name)?.clone();
     let dims = model.cube_dims(&cube)?;
-    if model.has_locks() && !accepted {
+    // (Asked as the cells were taken, not again as a log is replayed: a node of
+    // a cluster may have applied the lock before a shard's entry from before
+    // it, and did not open any more.)
+    if model.has_locks() && !accepted && !model.replaying {
         check_cell_locks(model, &cube, &dims, cells)?;
     }
     // (Found once for the cells: the cube's rules were looked up by name

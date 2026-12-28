@@ -123,6 +123,11 @@ pub(super) fn prefetch_remote<R>(r: &dyn CellRouter, model: &Model, f: impl Fn()
         drop(coords);
         asks.push((cube, places));
     }
+    // (What is not had here is asked for again as it is read: an error
+    // now is not the work's.)
+    let ahead = |cube: &Cube, coords: &crate::places::Places| {
+        crate::unreached::apart(|| r.read_many(model, cube, coords.clone()).ok())
+    };
     // The cubes are asked for at the same time: each is a round trip to
     // the node that leads it, and none waits for another's. (In turn, a
     // block whose rules read three cubes of other nodes waited for three
@@ -133,13 +138,13 @@ pub(super) fn prefetch_remote<R>(r: &dyn CellRouter, model: &Model, f: impl Fn()
                 .iter()
                 .map(|(cube, coords)| {
                     let carried = crate::context::Carried::capture();
-                    s.spawn(move || carried.run(|| r.read_many(model, cube, coords.clone()).ok()))
+                    s.spawn(move || carried.run(|| ahead(cube, coords)))
                 })
                 .collect();
             sent.into_iter().map(|h| h.join().ok().flatten()).collect()
         })
     } else {
-        asks.iter().map(|(cube, coords)| r.read_many(model, cube, coords.clone()).ok()).collect()
+        asks.iter().map(|(cube, coords)| ahead(cube, coords)).collect()
     };
     REMOTE_MEMO.with(|m| {
         if let Some(m) = m.borrow_mut().as_mut() {

@@ -4924,7 +4924,7 @@ fn a_run_that_waits_for_a_cube_at_a_node_that_stops_and_leads_again_asks_again()
         fleet.start(led);
         wait_until("it leads the shard again", || fleet.n(led).leads(Some(shard)));
         hold(false);
-        let dropped = saltydb_core::Op::DecideTx { txid, commit: false, shards: vec![shard] };
+        let dropped = saltydb_core::Op::DecideTx { txid, commit: false, shards: vec![shard], uncommitted: false };
         fleet.n(led).db().execute(vec![dropped]).unwrap();
         run.join().unwrap()
     });

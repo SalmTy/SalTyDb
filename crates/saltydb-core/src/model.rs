@@ -87,6 +87,9 @@ pub struct Model {
     /// The log is being replayed: what it holds was valid when it was
     /// written, whatever the settings say now.
     pub(crate) replaying: bool,
+    /// The position in a shard's log of the entry being applied (of the last
+    /// one, in between).
+    pub(crate) shard_entry: u64,
     /// The most changed cells one user's sandboxes hold together (the
     /// database's `DatabaseConfig::max_sandbox_cells_per_user`, set when it
     /// publishes a model); 0: no limit.

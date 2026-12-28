@@ -432,8 +432,9 @@ fn a_move_cut_short_before_its_switch_moves_nothing() {
 fn the_switch_of_a_move_is_one_record() {
     let db = sharded();
     put(&db, "C", &["a", "v"], 5.0);
-    let switch =
-        |staged: &str, pages: u64| db.execute(vec![Op::MoveCube { cube: "C".into(), staged: staged.into(), pages }]);
+    let switch = |staged: &str, pages: u64| {
+        db.execute(vec![Op::MoveCube { cube: "C".into(), staged: staged.into(), pages, made_ms: None }])
+    };
     refused(switch("Moving_~C", 0));
     assert_eq!(db.model().cube("C").unwrap().shard(), 0);
     assert_eq!(num(&db, "C", &["a", "v"]), 5.0);
@@ -469,7 +470,7 @@ fn the_switch_waits_for_the_copy_on_a_node_that_holds_the_shard() {
     let page = vec![Op::WriteCells { cube: staged.clone(), cells }];
     let (write, _) = db.prepare_shard(1, &page, &saltydb_core::Holder::default()).unwrap();
     let pages = db.applied_lsn(Some(1)) + 1;
-    let switch = vec![Op::MoveCube { cube: "C".into(), staged, pages }];
+    let switch = vec![Op::MoveCube { cube: "C".into(), staged, pages, made_ms: None }];
     let lsn = db.last_lsn() + 1;
     let switched = AtomicBool::new(false);
     std::thread::scope(|s| {

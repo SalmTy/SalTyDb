@@ -3018,7 +3018,8 @@ fn pages_of_cells_asked_for_with_absurd_numbers() {
     assert_eq!(cells(&page(0, 100)), Some(5));
     for (start, limit) in [(u64::MAX, 10), (1 << 40, 1), (0, u64::MAX), (u64::MAX, u64::MAX), (3, u64::MAX)] {
         let answer = page(start, limit);
-        let answered = matches!(&answer, Ok(Some(a)) if a.get("CellPage").is_some() || a.get("Error").is_some());
+        let answered =
+            matches!(&answer, Ok(Some(a)) if ["CellPage", "Error", "Applied"].iter().any(|k| a.get(k).is_some()));
         assert!(answered, "a page from {start} of {limit} cells was answered {answer:?}");
     }
     assert_eq!(cells(&page(0, 100)), Some(5), "a page asked for afterwards");

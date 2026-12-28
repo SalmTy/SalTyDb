@@ -131,10 +131,22 @@ impl<'db> Run<'db, '_> {
     /// Commits what the run has changed so far; it goes on in a new
     /// transaction.
     fn commit_now(&mut self) -> Result<()> {
-        let done = self.tx.commit_and_continue().map(|_| ());
-        self.commits += 1;
+        // (What it could not reach says what it answers, no more: a shard
+        // that has yet to hear of a commit that was made gets it later.)
+        let done = unreached::apart(|| self.tx.commit_and_continue().map(|_| ()));
         in_transaction(self.tx.id());
+        match &done {
+            Err(e) if e.of_the_cluster() => {
+                self.lost.get_or_insert_with(|| e.to_string());
+            }
+            Err(_) => {}
+            Ok(()) => self.commits += 1,
+        }
         done
+    }
+
+    fn commit_or_end(&mut self) -> Flow<()> {
+        self.commit_now().map_err(|e| Signal::Fatal(self.cut_off().unwrap_or_else(|| e.to_string())))
     }
 
     pub(super) fn extension(&mut self, f: &mut Frame<'_>, op: Builtin, a: &Args) -> Flow<Val> {
@@ -308,7 +320,7 @@ impl<'db> Run<'db, '_> {
                 Ok(Val::Num(code.map_or(-1.0, f64::from)))
             }
             Builtin::ProcessCommit => {
-                self.commit_now().map_err(|e| Signal::Fatal(e.to_string()))?;
+                self.commit_or_end()?;
                 void
             }
             Builtin::CubeSliceCopy => self.slice_copy(f, a),
@@ -372,7 +384,7 @@ impl<'db> Run<'db, '_> {
         }
         // What the run has written goes first: the copy reads the cubes as
         // they are committed, and its own lots are committed as they go.
-        self.commit_now().map_err(|e| Signal::Fatal(e.to_string()))?;
+        self.commit_or_end()?;
         let model = self.model();
         let cube =
             |name: String| model.cube(&name).cloned().map_err(|_| Signal::Fatal(format!("Cube \"{name}\" Not Found")));
@@ -389,8 +401,9 @@ impl<'db> Run<'db, '_> {
         if source.attribute_dimension().is_some() || target.attribute_dimension().is_some() {
             return minor("CubeSliceCopy: attribute cubes are not copied this way");
         }
-        if !self.tx.database().serves_reads(&source) || !self.tx.database().serves_reads(&target) {
-            return minor("CubeSliceCopy runs on the node that leads the cubes' shards");
+        // (The cells are taken from the cubes' own stores.)
+        for cube in [&source, &target] {
+            self.tx.cells_here(cube).map_err(|e| Signal::Minor(e.to_string()))?;
         }
         let dims: Vec<Arc<Dimension>> = model.cube_dims(&source).map_err(|e| Signal::Minor(e.to_string()))?.to_vec();
         let mut maps: Vec<rustc_hash::FxHashMap<ElementId, ElementId>> = vec![Default::default(); dims.len()];
@@ -482,6 +495,10 @@ impl<'db> Run<'db, '_> {
         });
         self.copy_flush(&mut job);
         match job.failed {
+            // (Of the cluster: the run ends, as wherever it meets one.)
+            Some(e) if e.of_the_cluster() => {
+                Err(Signal::Fatal(format!("CubeSliceCopy: {e} {} cells were copied before, and stay", job.written)))
+            }
             Some(e) => minor(format!("CubeSliceCopy: {e} ({} cells were copied before, and stay)", job.written)),
             None => Ok(Val::Num(job.written as f64)),
         }

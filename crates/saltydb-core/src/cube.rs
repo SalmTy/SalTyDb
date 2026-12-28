@@ -45,6 +45,11 @@ pub struct Cube {
     /// For a transaction's private cube: the cube its writes overlay (its
     /// own cells are only the overlay).
     base: Option<Arc<Cube>>,
+    /// For a private cube: its transaction cleared the cube (nothing of what
+    /// others wrote shows in it), and whether it has added to a cell (what
+    /// the overlay holds then counts what the base held).
+    cleared: bool,
+    adds: std::sync::atomic::AtomicBool,
     /// For a private cube: the end of the versions it has been given (see
     /// [`Cube::next_version`]).
     private_until: AtomicU64,
@@ -610,7 +615,11 @@ pub enum CellKind {
 
 /// A scan of a cube's stored cells, handed out a page at a time.
 struct CellPages {
+    /// Whose it is (see [`Cube::cells_page_of`]).
+    scan: u64,
     pages: std::sync::mpsc::Receiver<Vec<crate::ops::CellWrite>>,
+    /// The page handed out last, and where it began (its answer may be lost).
+    last: Option<(usize, Vec<crate::ops::CellWrite>)>,
     /// The cells handed out so far.
     next: usize,
     limit: usize,
@@ -621,7 +630,7 @@ struct CellPages {
 const PAGES_IDLE: std::time::Duration = std::time::Duration::from_secs(600);
 
 impl CellPages {
-    fn over(cells: crate::store::DetachedView, limit: usize) -> CellPages {
+    fn over(scan_id: u64, cells: crate::store::DetachedView, limit: usize) -> CellPages {
         use std::sync::mpsc::TrySendError;
         let (tx, pages) = std::sync::mpsc::sync_channel::<Vec<crate::ops::CellWrite>>(1);
         let scan = move || {
@@ -665,7 +674,7 @@ impl CellPages {
         if let Err(e) = std::thread::Builder::new().name("saltydb-cell-pages".into()).spawn(scan) {
             tracing::warn!(error = %e, "no thread to read a cube's cells");
         }
-        CellPages { pages, next: 0, limit }
+        CellPages { scan: scan_id, pages, last: None, next: 0, limit }
     }
 
     /// The next page; empty once every cell has been handed out.
@@ -699,6 +708,8 @@ impl Cube {
             key: crate::name::NameKey::new(name),
             store: Arc::new(ReadMostly::new(Cells::empty(dimensions.len(), caps), striped)),
             base: None,
+            cleared: false,
+            adds: Default::default(),
             private_until: AtomicU64::new(0),
             dimensions,
             data_version: AtomicU64::new(0),
@@ -1259,6 +1270,9 @@ impl Cube {
     pub(crate) fn apply_private_number(&self, coords: &[ElementId], n: f64, add: bool, now_ms: u64) {
         debug_assert!(self.base.is_some(), "a transaction's copy");
         self.touch(now_ms);
+        if add {
+            self.adds.store(true, Ordering::Relaxed);
+        }
         // What the cell held is listed while totals are read between the
         // writes (they are brought up to date from it), and not looked up
         // otherwise.
@@ -1316,6 +1330,7 @@ impl Cube {
     ) {
         self.touch(now_ms);
         if add && self.base.is_some() {
+            self.adds.store(true, Ordering::Relaxed);
             // A private copy: the increments resolve against what this
             // transaction reads (only it writes the overlay).
             // (A cell incremented twice here takes both: the second is
@@ -2113,7 +2128,35 @@ impl Cube {
     /// transaction cleared it): an overlay over an empty cube, so nothing is
     /// held per cell cleared.
     pub(crate) fn private_cleared(original: &Arc<Cube>) -> Cube {
-        Cube::private_copy(&Arc::new(Cube::like(original, false)))
+        let mut c = Cube::private_copy(&Arc::new(Cube::like(original, false)));
+        c.cleared = true;
+        c
+    }
+
+    /// Whether this is a transaction's copy, which holds its writes over the
+    /// cube's cells.
+    pub(crate) fn is_private(&self) -> bool {
+        self.base.is_some()
+    }
+
+    /// Whether it is one whose transaction cleared the cube: all its cells
+    /// are the transaction's.
+    pub(crate) fn is_cleared(&self) -> bool {
+        self.cleared
+    }
+
+    /// Whether it is one whose transaction added to cells of the cube.
+    pub(crate) fn adds(&self) -> bool {
+        self.adds.load(Ordering::Relaxed)
+    }
+
+    /// What the transaction has written to a cell of its copy.
+    pub(crate) fn written(&self, coords: &[ElementId]) -> Option<CellValue> {
+        let cells = self.store.read();
+        match cells.overlay.number(coords) {
+            Some(n) => Some(CellValue::Number(n)),
+            None => cells.overlay.text(coords).map(|t| CellValue::String(t.to_string())),
+        }
     }
 
     /// A cube with no cells of `of`'s name, dimensions, attribute
@@ -2181,20 +2224,52 @@ impl Cube {
         c
     }
 
-    /// Stored cells `start..start + limit` in the store's order (a cube
-    /// move copies a cube page by page; the cube is owned meanwhile, so the
-    /// order holds). The pages come from one scan of the cells as they
-    /// were when the first page was asked for: a page that follows the one
-    /// before it is the next of that scan (each page used to scan the
-    /// store from its beginning, the square of the cube's size over a
-    /// move); any other page starts a scan and reads up to it.
+    /// The page from `start` on, of `limit` cells, of scan `scan` of the
+    /// stored cells (a number of the reader's own making; a cube move copies a
+    /// cube page by page). The page from 0 begins the scan, of the cells as
+    /// they are then, and the pages after it are of that scan alone. The page
+    /// given last is given again when it is asked for again; `None` is any
+    /// other page: this is not where the scan was begun.
+    ///
+    /// (The store sorts and merges the cells at times of its own: their order
+    /// is another on every node, and here after a merge. A page counted off in
+    /// another scan than the one before it left cells out, and a move lost them.)
+    pub fn cells_page_of(
+        &self,
+        scan: u64,
+        start: usize,
+        limit: usize,
+    ) -> crate::Result<Option<Vec<crate::ops::CellWrite>>> {
+        let limit = limit.max(1);
+        let mut held = self.pages.lock();
+        let ours = held.as_mut().filter(|s| s.scan == scan && s.limit == limit);
+        let of = match ours {
+            Some(s) if s.last.as_ref().is_some_and(|(at, _)| *at == start) => {
+                return Ok(s.last.as_ref().map(|(_, page)| page.clone()));
+            }
+            Some(s) if s.next == start => s,
+            _ if start == 0 => {
+                let cells = self.with_view(self.snapshot_version(), |v| v.detach());
+                held.insert(CellPages::over(scan, cells, limit))
+            }
+            _ => return Ok(None),
+        };
+        let page = of.page()?;
+        of.last = Some((start, page.clone()));
+        Ok(Some(page))
+    }
+
+    /// Stored cells `start..start + limit` in the store's order, for a reader
+    /// of this copy of the cube that nobody writes meanwhile. A page that
+    /// follows the one before it is the next of its scan of the cells as they
+    /// were at the first page; any other starts a scan and reads up to it.
     pub fn stored_cells_page(&self, start: usize, limit: usize) -> crate::Result<Vec<crate::ops::CellWrite>> {
         let limit = limit.max(1);
         let mut held = self.pages.lock();
         if !held.as_ref().is_some_and(|s| s.next == start && s.limit == limit) {
             let at = self.snapshot_version();
             let cells = self.with_view(at, |v| v.detach());
-            let mut scan = CellPages::over(cells, limit);
+            let mut scan = CellPages::over(0, cells, limit);
             while scan.next < start {
                 if scan.page()?.is_empty() {
                     break;
@@ -2222,6 +2297,12 @@ impl Cube {
     #[cfg(test)]
     pub(crate) fn freeze_now(&self) {
         self.store.write().store.freeze_settled();
+    }
+
+    /// Forgets the scan a move reads (tests: another node, which has none).
+    #[cfg(test)]
+    pub(crate) fn forget_scan(&self) {
+        *self.pages.lock() = None;
     }
 
     /// Keys the store's runs under the element orders `tables` (one a

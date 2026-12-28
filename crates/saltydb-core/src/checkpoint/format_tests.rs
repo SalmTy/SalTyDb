@@ -557,7 +557,7 @@ pub(crate) fn random_writes(g: &mut Gen) -> NamedCells {
                 .collect()
         })
         .collect();
-    NamedCells { cube: g.text(10), cells, add: g.below(2) == 0, meant }
+    NamedCells { cube: g.text(10), cells, add: g.below(2) == 0, meant, clear: false, closes: false, made_ms: None }
 }
 
 /// The writes a shard keeps of a transaction are their cube, their cells
@@ -576,7 +576,15 @@ fn a_prepared_write_is_its_cube_its_cells_as_a_frame_and_what_its_ids_meant_to_t
         element_type: crate::dimension::ElementType::Numeric,
         hierarchy: None,
     };
-    let named = NamedCells { cube: "C".into(), cells: cells.clone(), add: true, meant: vec![vec![a], Vec::new()] };
+    let named = NamedCells {
+        cube: "C".into(),
+        cells: cells.clone(),
+        add: true,
+        meant: vec![vec![a], Vec::new()],
+        clear: false,
+        closes: false,
+        made_ms: None,
+    };
     let frame = cell_frame::encode(&cells);
     assert!(frame.len() < 24, "a frame of {} bytes", frame.len());
     let want: Vec<u8> = [

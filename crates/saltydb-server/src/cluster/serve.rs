@@ -804,7 +804,8 @@ pub(super) fn handle(cluster: &Cluster, msg: Msg, to: NodeId) -> Result<Msg> {
         | Msg::LeafCells { .. }
         | Msg::ExecuteMdx { .. }
         | Msg::CubeCells { .. }
-        | Msg::CubeCount { .. } => Some(Kind::Read),
+        | Msg::CubeCount { .. }
+        | Msg::CubeWritten { .. } => Some(Kind::Read),
         _ => None,
     };
     let admission = kind.and_then(|_| cluster.serving()).map(|r| r.admission.clone());
@@ -898,6 +899,13 @@ pub(super) fn answer(cluster: &Cluster, msg: Msg, to: NodeId) -> Result<Msg> {
             // (A shard's write: the catalog's own changes are proposed
             // where they are applied.)
             if group.is_some() {
+                // (Asked first: one that does not lead says so at once. It
+                // waited for its catalog, which may be behind just as it hears
+                // of a new leader, and the node asking, which had heard of that
+                // one meanwhile, took the write for one that may be made.)
+                if let Err(leader) = cluster.leading(db.name(), group) {
+                    return Ok(Msg::NotLeader { leader });
+                }
                 db.await_catalog(catalog)?;
             }
             saltydb_core::audit::acting_as(user, || {
@@ -922,14 +930,24 @@ pub(super) fn answer(cluster: &Cluster, msg: Msg, to: NodeId) -> Result<Msg> {
             cluster.transfer_local(&cluster.database(&db)?, &cube, shard, (from, to), lease)?
         }
         Msg::UnlockCube { db, cube, holder } => cluster.unlock_local(&cluster.database(&db)?, &cube, holder)?,
-        Msg::CubeCells { db, cube, start, limit } => {
+        Msg::CubeCells { db, cube, scan, start, limit } => {
             let db = cluster.database(&db)?;
             let model = db.model();
             let c = model.cube(&cube)?;
             if !cluster.serves_reads(db.name(), c.shard()) {
                 return Ok(cluster.not_led(db.name(), c.shard()));
             }
-            Msg::CellPage(c.stored_cells_page(start as usize, limit as usize)?)
+            match c.cells_page_of(scan, start as usize, limit as usize)? {
+                Some(page) => Msg::CellPage(page),
+                None => Msg::Applied(false),
+            }
+        }
+        Msg::CubeWritten { db, cube, shard, at } => {
+            let db = cluster.database(&db)?;
+            if !cluster.serves_reads(db.name(), shard) {
+                return Ok(cluster.not_led(db.name(), shard));
+            }
+            Msg::Count(db.cube_written(shard, &cube, at))
         }
         Msg::CubeCount { db, cube } => {
             let db = cluster.database(&db)?;

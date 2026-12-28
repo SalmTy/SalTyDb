@@ -197,12 +197,18 @@ pub(super) fn golden_header(stores: &[CellStore]) -> CheckpointData {
         cube: "Fixture cube 1".into(),
         cells: vec![number(&[0, 1], 0.1), CellWrite { coords: vec![2, 3], value: CellValue::String("held".into()) }],
         add: false,
+        clear: false,
+        closes: false,
+        made_ms: None,
         meant: vec![vec![meant(0, "e0", None), meant(2, "e2", None)], vec![meant(1, "e1", None), meant(3, "e3", None)]],
     };
     let add = crate::ops::NamedCells {
         cube: "Fixture cube 3".into(),
         cells: vec![number(&[4], -2.0)],
         add: true,
+        clear: false,
+        closes: false,
+        made_ms: None,
         meant: vec![vec![meant(4, "All", Some("fixture c3 p0"))]],
     };
     let prepared = PreparedTx { shard: 0, writes: vec![set, add], since_ms: 3_000 };

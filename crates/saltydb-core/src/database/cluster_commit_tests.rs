@@ -25,8 +25,8 @@ macro_rules! lone_node {
         fn renew_cube(&self, _: &str, _: u32, _: &str, _: u64, _: Duration) -> Result<bool> {
             Ok(true)
         }
-        fn cube_cells(&self, _: &str, _: u32, _: &str, _: usize, _: usize) -> Result<Vec<CellWrite>> {
-            Ok(Vec::new())
+        fn cube_cells(&self, _: &str, _: u32, _: &str, _: u64, _: (usize, usize)) -> Result<Option<Vec<CellWrite>>> {
+            Ok(Some(Vec::new()))
         }
         fn cube_cell_count(&self, _: &str, _: u32, _: &str) -> Result<u64> {
             Ok(0)
@@ -79,8 +79,18 @@ macro_rules! forward {
         }
     };
     (@ $to:ident cube_cells) => {
-        fn cube_cells(&self, d: &str, s: u32, c: &str, a: usize, b: usize) -> Result<Vec<CellWrite>> {
-            self.$to.cube_cells(d, s, c, a, b)
+        fn cube_cells(
+            &self,
+            d: &str,
+            s: u32,
+            c: &str,
+            n: u64,
+            p: (usize, usize),
+        ) -> Result<Option<Vec<CellWrite>>> {
+            self.$to.cube_cells(d, s, c, n, p)
+        }
+        fn cube_written(&self, d: &str, s: u32, c: &str, at: u64) -> Result<u64> {
+            self.$to.cube_written(d, s, c, at)
         }
     };
     (@ $to:ident cube_cell_count) => {
@@ -1543,7 +1553,7 @@ fn a_cube_owned_over_decided_prepared_writes_finishes_them_and_goes_on() {
             .prepare_without_decision("Sales", &[CellWrite { coords: north.clone(), value: CellValue::Number(3.0) }])
             .unwrap();
         let shards = if commit { vec![0] } else { Vec::new() };
-        db.execute(vec![Op::DecideTx { txid: txid.clone(), commit, shards }]).unwrap();
+        db.execute(vec![Op::DecideTx { txid: txid.clone(), commit, shards, uncommitted: false }]).unwrap();
         assert_eq!(db.prepared_transactions(), 1);
         let mut t = db.begin();
         t.lock_cube("Sales").unwrap();
@@ -2387,3 +2397,5 @@ fn a_shard_the_checkpoint_knows_is_kept_without_its_logs_folder() {
 }
 
 mod moved_snapshots;
+mod moves;
+mod orders;

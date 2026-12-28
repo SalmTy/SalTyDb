@@ -97,7 +97,7 @@ impl Lead {
         for cell in cells {
             pages = self.cells(to, vec![Op::WriteCells { cube: staged.clone(), cells: vec![cell] }]);
         }
-        self.catalog(vec![Op::MoveCube { cube: "C".into(), staged: staged.clone(), pages }]);
+        self.catalog(vec![Op::MoveCube { cube: "C".into(), staged: staged.clone(), pages, made_ms: None }]);
         staged
     }
 
@@ -441,7 +441,15 @@ fn named_cells(db: &Db, cube: &str, cells: Vec<(Vec<String>, CellValue)>) -> sal
         }
     }
     let cells = cells.iter().zip(&coords).map(written).collect();
-    saltydb_core::ops::NamedCells { cube: cube.into(), cells, add: false, meant }
+    saltydb_core::ops::NamedCells {
+        cube: cube.into(),
+        cells,
+        add: false,
+        meant,
+        clear: false,
+        closes: false,
+        made_ms: None,
+    }
 }
 
 /// The writes of a transaction over shards that do not say what their ids
@@ -499,6 +507,9 @@ fn a_prepared_write_is_followed_by_what_its_ids_meant_where_it_was_staged() {
             cell(&[901, 700], 17.0),
         ],
         add: false,
+        clear: false,
+        closes: false,
+        made_ms: None,
         meant: vec![vec![meant(900, "a"), meant(here[0], "b")], vec![meant(700, "v")]],
     };
     for ops in [

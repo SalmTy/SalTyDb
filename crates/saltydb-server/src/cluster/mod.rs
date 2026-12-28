@@ -153,10 +153,13 @@ enum Msg {
         to: u64,
         lease_ms: u64,
     },
-    /// A page of a cube's stored cells (cube moves).
+    /// A page of a cube's stored cells (cube moves), of the scan of that
+    /// number. Answered `Applied(false)` where the scan was begun elsewhere.
     CubeCells {
         db: String,
         cube: String,
+        #[serde(default)]
+        scan: u64,
         start: u64,
         limit: u64,
     },
@@ -164,6 +167,14 @@ enum Msg {
     CubeCount {
         db: String,
         cube: String,
+    },
+    /// Where a shard's log last changed a cube (see `Remote::cube_written`),
+    /// answered with `Count`.
+    CubeWritten {
+        db: String,
+        cube: String,
+        shard: u32,
+        at: u64,
     },
     Count(u64),
     /// Whether every replica of a shard has applied its log to `index`.
@@ -336,6 +347,7 @@ mod lost;
 mod members;
 mod net;
 mod number;
+mod remote;
 mod resolve;
 mod serve;
 mod settling;
@@ -521,6 +533,8 @@ enum Proposed {
     /// entry is committed is not known.
     Discarded,
     Failed(String),
+    /// Not proposed: no log takes it.
+    TooLarge(String),
 }
 
 /// A write waiting to be proposed: the group, the write and where its
@@ -541,7 +555,7 @@ async fn propose(raft: Raft, cmd: Cmd) -> Proposed {
         Err(Whole::Entry(cmd)) => return propose_entry(&raft, cmd, WRITE_TIMEOUT).await,
         // (Not proposed: the log takes no entry of that size.)
         Err(Whole::TooLarge(bytes)) => {
-            return Proposed::Failed(format!(
+            return Proposed::TooLarge(format!(
                 "the change is {bytes} bytes written out, more than the {ENTRY_BYTES} one entry of the consensus log holds: make it as several changes"
             ))
         }
@@ -628,6 +642,7 @@ async fn proposer(mut waiting: tokio::sync::mpsc::UnboundedReceiver<Waiting>) {
                     Proposed::TimedOut => Proposed::TimedOut,
                     Proposed::Discarded => Proposed::Discarded,
                     Proposed::Failed(why) => Proposed::Failed(why.clone()),
+                    Proposed::TooLarge(why) => Proposed::TooLarge(why.clone()),
                     Proposed::Reply(_) => unreachable!("replies are matched above"),
                 }))
             }),
@@ -1283,6 +1298,8 @@ impl Cluster {
             let started = Instant::now();
             // Whether the wait was given up here (the node may be well).
             let mut gave_up = false;
+            // When another node was first seen to lead the group.
+            let mut led_elsewhere = None;
             // (No more cells are read in answer than were asked for.)
             let reply = saltydb_core::columns::at_most(msg.most_cells(), || {
                 read_reply(&mut s, || {
@@ -1300,8 +1317,14 @@ impl Cluster {
                             // a request sent on to the new leader was cut off
                             // and a write answered as not confirmed.)
                             let leader = self.raft(db, group).and_then(|r| self.raft_leader(&r));
-                            leader
-                                .filter(|l| *l != target)
+                            // (The node that led answers, unless it is frozen
+                            // or cut off, and is waited for a moment where the
+                            // request is not to be sent again: refused there,
+                            // it was taken for a write that may be made.)
+                            let since = leader.filter(|l| *l != target).map(|_| *led_elsewhere.get_or_insert(waited));
+                            let moment = if idempotent { Duration::ZERO } else { CATALOG_ASK };
+                            since
+                                .filter(|since| waited >= *since + moment)
                                 .map(|_| io_err(format!("node {node} no longer leads {}", group_name(db, group))))
                         }
                         _ => None,
@@ -1725,11 +1748,14 @@ impl Cluster {
         // confirmed in time, until it is resolved: see
         // `count_until_resolved`.)
         let late = raft.clone();
+        // (An error until here is one of a write that was not proposed: also
+        // where it says that another node, asked for a cell a rule reads, did
+        // not answer.)
         let (ops, shard, accepted) = match group {
-            None => (db.prepare_catalog(ops)?, None, None),
+            None => (db.prepare_catalog(ops).map_err(unsent)?, None, None),
             Some(shard) => {
                 self.settle_shard(db.name(), shard, CATALOG_ASK)?;
-                let (w, accepted) = db.prepare_shard(shard, &ops, holder)?;
+                let (w, accepted) = db.prepare_shard(shard, &ops, holder).map_err(unsent)?;
                 (ops, Some(w), Some(accepted))
             }
         };
@@ -1801,6 +1827,7 @@ impl Cluster {
                 })
             }
             Proposed::Failed(why) => Err(io_err(format!("consensus write failed: {why}"))),
+            Proposed::TooLarge(why) => Err(Error::invalid(why)),
         }
     }
 
@@ -1952,7 +1979,10 @@ impl Cluster {
     }
 
     fn database(&self, name: &str) -> Result<Arc<Database>> {
-        self.serving().and_then(|r| r.get(name).cloned()).ok_or_else(|| Error::not_found("Database", name))
+        // (A node that stops has none any more: said as what it is, and not
+        // to one whose run would go on without what it asked for.)
+        let registry = self.serving().ok_or_else(|| unsent(io_err("the node stops")))?;
+        registry.get(name).cloned().ok_or_else(|| Error::not_found("Database", name))
     }
 
     /// The catalog position this node has reached, sent along with what it
@@ -2102,227 +2132,6 @@ fn is_transport(e: &Error) -> bool {
 
 use saltydb_core::time::now_us;
 
-impl Remote for Cluster {
-    fn execute_as(
-        &self,
-        database: &str,
-        shard: Option<u32>,
-        ops: Vec<Op>,
-        holder: &saltydb_core::Holder,
-    ) -> Result<RemoteExecuted> {
-        // (Answered here: this node's catalog is as far as it is.)
-        let msg = |catalog| Msg::Execute {
-            db: database.into(),
-            group: shard,
-            ops: ops.clone(),
-            holder: holder.tx,
-            owns: holder.owns.clone(),
-            catalog,
-            user: saltydb_core::audit::acting(),
-        };
-        self.route(
-            database,
-            shard,
-            false,
-            &msg(self.catalog_seen(database)),
-            || msg(0),
-            |m| match m {
-                Msg::Executed(r) => Some(r),
-                _ => None,
-            },
-        )
-    }
-
-    fn read_cells(&self, database: &str, shard: u32, cube: &str, coords: Places) -> Result<Vec<CellValue>> {
-        self.read_cells_from(database, shard, cube, coords, None)
-    }
-
-    fn read_cells_in_sandbox(
-        &self,
-        database: &str,
-        shard: u32,
-        cube: &str,
-        coords: Places,
-        sandbox: (String, String, u64),
-    ) -> Result<Vec<CellValue>> {
-        self.read_cells_from(database, shard, cube, coords, Some(sandbox))
-    }
-
-    fn lock_cube(
-        &self,
-        database: &str,
-        shard: u32,
-        cube: &str,
-        holder: u64,
-        wait: Duration,
-        lease: Duration,
-    ) -> Result<u64> {
-        let msg = |catalog| Msg::LockCube {
-            db: database.into(),
-            cube: cube.into(),
-            holder,
-            wait_ms: wait.as_millis() as u64,
-            lease_ms: lease.as_millis() as u64,
-            catalog,
-        };
-        self.route(
-            database,
-            Some(shard),
-            true,
-            &msg(self.catalog_seen(database)),
-            || msg(0),
-            |m| match m {
-                Msg::Locked { lsn } => Some(lsn),
-                _ => None,
-            },
-        )
-    }
-
-    fn unlock_cube(&self, database: &str, shard: u32, cube: &str, holder: u64) -> Result<()> {
-        let msg = || Msg::UnlockCube { db: database.into(), cube: cube.into(), holder };
-        self.route(database, Some(shard), true, &msg(), msg, ok)
-    }
-
-    fn renew_cube(&self, database: &str, shard: u32, cube: &str, holder: u64, lease: Duration) -> Result<bool> {
-        let msg = || Msg::RenewCube {
-            db: database.into(),
-            cube: cube.into(),
-            shard,
-            holder,
-            lease_ms: lease.as_millis() as u64,
-        };
-        self.route(database, Some(shard), true, &msg(), msg, applied)
-    }
-
-    fn transfer_cube(&self, database: &str, shard: u32, cube: &str, from: u64, to: u64, lease: Duration) -> Result<()> {
-        let msg = || Msg::TransferCube {
-            db: database.into(),
-            cube: cube.into(),
-            shard,
-            from,
-            to,
-            lease_ms: lease.as_millis() as u64,
-        };
-        self.route(database, Some(shard), true, &msg(), msg, ok)
-    }
-
-    fn cube_cells(
-        &self,
-        database: &str,
-        shard: u32,
-        cube: &str,
-        start: usize,
-        limit: usize,
-    ) -> Result<Vec<saltydb_core::CellWrite>> {
-        let msg =
-            || Msg::CubeCells { db: database.into(), cube: cube.into(), start: start as u64, limit: limit as u64 };
-        self.route(database, Some(shard), true, &msg(), msg, |m| match m {
-            Msg::CellPage(cells) => Some(cells),
-            _ => None,
-        })
-    }
-
-    fn cube_cell_count(&self, database: &str, shard: u32, cube: &str) -> Result<u64> {
-        let msg = || Msg::CubeCount { db: database.into(), cube: cube.into() };
-        self.route(database, Some(shard), true, &msg(), msg, |m| match m {
-            Msg::Count(n) => Some(n),
-            _ => None,
-        })
-    }
-
-    fn shard_applied_everywhere(&self, database: &str, shard: u32, index: u64) -> Result<bool> {
-        let msg = || Msg::ShardApplied { db: database.into(), shard, index };
-        self.route(database, Some(shard), true, &msg(), msg, applied)
-    }
-
-    fn follow_catalog(&self, database: &str) {
-        if let Ok(db) = self.database(database) {
-            let _ = self.catch_up_catalog(&db);
-        }
-    }
-
-    fn node_number(&self) -> u64 {
-        self.me()
-    }
-
-    fn membership_applied(&self, _database: &str, membership: &ClusterMembership) {
-        if *self.membership.read() != *membership {
-            self.apply_membership(membership);
-        }
-    }
-
-    /// Cube ownership is a lease in the memory of the shard's leader: a
-    /// node that has just been elected does not know the ones its
-    /// predecessor granted. Before it grants one or takes a write in a term
-    /// of its own, it asks every other node which cubes of the shard it
-    /// knows to be owned (the old leader, if it is up, what it granted; every
-    /// node, what its transactions own there) and takes them up for what is
-    /// left of their leases. (Taken up only with the owner's next renewal,
-    /// up to a fifth of a lease later, another writer got in between.) A
-    /// node that does not answer in time, or that this node could not reach
-    /// a moment ago, is not waited for: what its transactions own lapses
-    /// then, as when it is cut off from the leader. Done as soon as the node
-    /// leads (see `settle_led`); a grant or write that comes first waits.
-    ///
-    /// Nor does it take a write before its catalog has everything that was
-    /// committed (see `settling`): a cube may have been moved to another
-    /// shard in what it lacks. (It took the cube to be on the shard still.
-    /// The write was acknowledged, dropped by every other node, which had the
-    /// move, and gone here too once this node had it.) Tried again for as
-    /// long as a request that is sent on is.
-    fn settle_owners(&self, database: &str, shard: u32) -> Result<()> {
-        let deadline = Instant::now() + ROUTE_TIMEOUT;
-        loop {
-            match self.settle_shard(database, shard, CATALOG_ASK) {
-                Err(e) if is_transport(&e) && Instant::now() < deadline && !self.stop.load(Ordering::Acquire) => {
-                    saltydb_core::cancel::check()?;
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-                done => return done,
-            }
-        }
-    }
-
-    fn leads_shard(&self, database: &str, shard: u32) -> bool {
-        self.raft(database, Some(shard)).is_some_and(|raft| self.is_leader(&raft))
-    }
-
-    fn serves_reads(&self, database: &str, shard: u32) -> bool {
-        let group = Some(shard);
-        let Some(raft) = self.raft(database, group) else { return false };
-        if !self.is_leader(&raft) {
-            return false;
-        }
-        // A leader answers reads only while a majority has acknowledged it
-        // recently (a lease shorter than the time the others wait before
-        // electing another): a leader cut off from the others still takes
-        // itself for the leader, and would answer from the past while they
-        // go on without it. A lease that has just run out (a slow
-        // heartbeat) is waited for briefly.
-        if self.members(group).len() <= 1 {
-            return true;
-        }
-        self.leads_now(&raft, database, group)
-    }
-
-    fn leader_committed(&self, database: &str, shard: u32) -> Option<u64> {
-        let (at, committed) = *self.contact.lock().get(&(database.to_string(), Some(shard)))?;
-        (at.elapsed() < CONTACT_FRESH).then_some(committed)
-    }
-
-    fn leaf_cells(&self, database: &str, shard: u32, cube: &str, under: Vec<ElementId>) -> Result<LeafCells> {
-        let catalog = self.catalog_seen(database);
-        let msg = || Msg::LeafCells { db: database.into(), cube: cube.into(), under: under.clone(), catalog };
-        self.route(database, Some(shard), true, &msg(), msg, |m| match m {
-            Msg::LeavesAt { leaves, positions } => {
-                self.saw_positions(database, &positions);
-                Some(leaves)
-            }
-            _ => None,
-        })
-    }
-}
-
 impl Cluster {
     /// This node's member of a group, where it leads the group (`Err`: it
     /// does not, and the leader it knows of).
@@ -2450,6 +2259,8 @@ mod measure_nodes;
 mod members_tests;
 #[cfg(test)]
 mod number_tests;
+#[cfg(test)]
+mod runs_tests;
 #[cfg(test)]
 mod settling_tests;
 #[cfg(test)]

@@ -2312,7 +2312,15 @@ mod stored_fields_tests {
         );
         let record = crate::wal::LogRecord::new(1, 1, Vec::new(), 0);
         assert!(refused_without(&record, "catalog_lsn"), "LogRecord.catalog_lsn");
-        let named = crate::ops::NamedCells { cube: "C".into(), cells: Vec::new(), add: false, meant: Vec::new() };
+        let named = crate::ops::NamedCells {
+            cube: "C".into(),
+            cells: Vec::new(),
+            add: false,
+            meant: Vec::new(),
+            clear: false,
+            closes: false,
+            made_ms: None,
+        };
         for field in ["cube", "cells", "add", "meant"] {
             assert!(refused_without(&named, field), "NamedCells.{field}");
         }

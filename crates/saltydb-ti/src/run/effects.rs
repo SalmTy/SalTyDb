@@ -112,7 +112,7 @@ impl<'db> Run<'db, '_> {
         // (A dynamic subset one element is put into or taken out of is a
         // list of those it had, as on the reference server.)
         if matches!(op, Builtin::SubsetElementInsert | Builtin::SubsetElementDelete) && expression.is_some() {
-            elements = subset_elements(&model, d, &sub, self.strict_names());
+            elements = self.sets(|sets| subset_elements(&model, d, &sub, sets));
             expression = None;
         }
         match op {
@@ -175,14 +175,13 @@ impl<'db> Run<'db, '_> {
                 if listed {
                     return Ok(Val::Num(0.0));
                 }
-                elements = subset_elements(&model, d, &sub, self.strict_names());
+                elements = self.sets(|sets| subset_elements(&model, d, &sub, sets));
                 expression = None;
             }
             _ => {
                 // (A set that cannot be worked out, or is of another
                 // dimension, stops the process; one of no members does not.)
-                let opts = super::set_options(self.strict_names());
-                let right = match saltydb_core::mdx::execute_set(&model, &s(2), opts, &saltydb_core::mdx::AllowAll) {
+                let right = match self.sets(|sets| sets.execute(&model, &s(2))) {
                     Ok(set) => {
                         let first = set.tuples.first().and_then(|t| t.first().map(|m| m.dimension.name().to_string()));
                         first.is_none_or(|dim| saltydb_core::name::names_equal(&dim, d.name()))
@@ -558,7 +557,8 @@ impl<'db> Run<'db, '_> {
                 let Some(sub) = h.subset(&s(0)) else {
                     return minor(super::no_subset(&s(0), &d, h));
                 };
-                let ops = super::subset_elements(&model, &d, sub, self.strict_names())
+                let ops = self
+                    .sets(|sets| super::subset_elements(&model, &d, sub, sets))
                     .into_iter()
                     .filter_map(|name| d.try_lookup_in(h, &name))
                     .map(|id| Op::DetachElement {
@@ -1144,7 +1144,7 @@ impl<'db> Run<'db, '_> {
                     Builtin::ViewRowDimensionSet => (AxisPlace::Rows(place(n(3))), None),
                     Builtin::ViewTitleDimensionSet => (AxisPlace::Titles(TitleElement::Kept), None),
                     Builtin::ViewTitleElementSet => {
-                        let members = axis_members(&model, entry, self.strict_names());
+                        let members = self.sets(|sets| axis_members(&model, entry, sets));
                         let selected = members.get(place(n(3))).cloned();
                         (AxisPlace::Titles(TitleElement::Set(selected)), None)
                     }
@@ -1163,6 +1163,13 @@ impl<'db> Run<'db, '_> {
     /// the cube cleared at once, as `CubeClearData` does (logged as a cube
     /// clear: no cell of it shows in the transaction log).
     pub(super) fn zero_out(&mut self, cube: &Arc<Cube>, view: &str) -> Flow<()> {
+        // (What it empties is what this node's copy of the cube holds, but
+        // for a query's cells, which are asked for wherever they are.)
+        let asked =
+            self.model().view(cube, view).is_ok_and(|v| matches!(v.kind, saltydb_core::view::ViewKind::Mdx { .. }));
+        if !asked {
+            self.tx.cells_here(cube).map_err(|e| Signal::Minor(e.to_string()))?;
+        }
         let model = self.data_model();
         let cube = &model.cube(cube.name()).map_err(|e| Signal::Minor(e.to_string()))?.clone();
         let query = match model.view(cube, view).map(|v| v.kind.clone()) {
@@ -1176,7 +1183,7 @@ impl<'db> Run<'db, '_> {
             && self.working().is_none()
             && !self.tx.database().config().engine.log_old_values
             && !model.has_locks()
-            && source::native_view_covers_entire_unruled_cube(&model, cube, view, self.strict_names());
+            && self.sets(|sets| source::native_view_covers_entire_unruled_cube(&model, cube, view, sets));
         if whole {
             let name = cube.name().to_string();
             drop(model);
@@ -1191,10 +1198,13 @@ impl<'db> Run<'db, '_> {
         let cells: Box<dyn Iterator<Item = (Vec<ElementId>, CellValue)>> = match query {
             Some(mdx) => {
                 let database = self.tx.database().name();
-                Box::new(source::mdx_view_leaves(&model, cube, &mdx, database).map_err(Signal::Minor)?.into_iter())
+                let reads = self.tx.run_reads();
+                let reads = reads.as_ref().map(|r| r as &dyn saltydb_core::mdx::CellSource);
+                let leaves = source::mdx_view_leaves(&model, cube, &mdx, database, reads);
+                Box::new(leaves.map_err(Signal::Minor)?.into_iter())
             }
             None => Box::new(
-                source::view_cells(&model, cube, view, Some(extract), self.strict_names())
+                self.sets(|sets| source::view_cells(&model, cube, view, Some(extract), sets))
                     .map_err(Signal::Minor)?
                     .into_iter(),
             ),

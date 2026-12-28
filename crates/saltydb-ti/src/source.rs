@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use super::parse::Program;
 use super::process::{DataSource, Process, VarKind};
-use super::run::{axis_members, subset_elements, Env, Val};
+use super::run::{axis_members, subset_elements, Env, Sets, Val};
 use saltydb_core::cube::Cube;
 use saltydb_core::dimension::{ElementId, ElementType};
 use saltydb_core::mdx::eval::MAX_SET_TUPLES;
@@ -121,7 +121,26 @@ pub(crate) fn kind(process: &Process, vars: &[Val], program: &Program) -> String
     }
 }
 
-type Records = Box<dyn Iterator<Item = Result<Record, String>>>;
+pub(crate) type Records = Box<dyn Iterator<Item = Result<Record, String>>>;
+
+/// The cube a view of which the data source is, where the view's cells are
+/// read from the cube's own store (a query's are asked for, wherever they
+/// are).
+pub(crate) fn view_cube<'m>(
+    model: &'m Model,
+    process: &Process,
+    vars: &[Val],
+    program: &Program,
+) -> Option<&'m Arc<Cube>> {
+    let kind = kind(process, vars, program).to_ascii_uppercase();
+    if !matches!(kind.as_str(), crate::compat::CUBE_VIEW_SOURCE | "VIEW") {
+        return None;
+    }
+    let cube = model.cube(&var_text(vars, program, "DatasourceNameForServer")).ok()?;
+    let view = model.view(cube, &var_text(vars, program, "DatasourceCubeview")).ok();
+    let asked = view.is_some_and(|v| matches!(v.kind, saltydb_core::view::ViewKind::Mdx { .. }));
+    (!asked).then_some(cube)
+}
 
 /// Opens the data source, using the data source variables as the Prolog
 /// left them.
@@ -131,8 +150,8 @@ pub(crate) fn open(
     vars: &[Val],
     program: &Program,
     env: &Env,
-    strict: bool,
     database: &str,
+    sets: Sets<'_>,
 ) -> Result<Records, String> {
     let kind = kind(process, vars, program).to_ascii_uppercase();
     let name = var_text(vars, program, "DatasourceNameForServer");
@@ -230,11 +249,11 @@ pub(crate) fn open(
             let view = var_text(vars, program, "DatasourceCubeview");
             if let Ok(v) = model.view(&cube, &view) {
                 if let saltydb_core::view::ViewKind::Mdx { mdx, extract } = &v.kind {
-                    return Ok(Box::new(mdx_view_records(model, &cube, mdx, *extract, database)?.map(Ok)));
+                    return Ok(Box::new(mdx_view_records(model, &cube, mdx, *extract, database, sets.reads)?.map(Ok)));
                 }
             }
             // (What it gives and leaves out is the view's own setting.)
-            let cells = view_cells(model, &cube, &view, None, strict)?;
+            let cells = view_cells(model, &cube, &view, None, sets)?;
             let dims = model.cube_dimensions(&cube).map_err(|e| e.to_string())?.to_vec();
             // A record's names are built when it is its turn.
             Ok(Box::new(cells.into_iter().enumerate().map(move |(i, (coords, value))| {
@@ -262,7 +281,7 @@ pub(crate) fn open(
                 _ if all => h.members().len(),
                 Some(sub) if sub.expression.is_none() => sub.elements.len(),
                 Some(sub) => {
-                    let members = subset_elements(model, d, sub, strict);
+                    let members = subset_elements(model, d, sub, sets);
                     return Ok(Box::new(members.into_iter().enumerate().map(move |(i, m)| record(i, m))));
                 }
                 None => return Err(format!("Subset \"{subset}\" not found")),
@@ -642,9 +661,10 @@ fn mdx_view_records(
     mdx: &str,
     ex: ViewExtract,
     database: &str,
+    reads: Option<&dyn saltydb_core::mdx::CellSource>,
 ) -> Result<impl Iterator<Item = Record>, String> {
     // The query's axes, then the slicer axis when there is one.
-    let (axes, r) = run_view_mdx(model, cube, mdx, database)?;
+    let (axes, r) = run_view_mdx(model, cube, mdx, database, reads)?;
     let slicer: Vec<String> = r.axes[axes..]
         .iter()
         .filter_map(|a| a.tuples.first())
@@ -709,8 +729,9 @@ pub(crate) fn mdx_view_leaves(
     cube: &Cube,
     mdx: &str,
     database: &str,
+    reads: Option<&dyn saltydb_core::mdx::CellSource>,
 ) -> Result<Vec<(Vec<ElementId>, CellValue)>, String> {
-    let (axes, r) = run_view_mdx(model, cube, mdx, database)?;
+    let (axes, r) = run_view_mdx(model, cube, mdx, database, reads)?;
     let dims = model.cube_dims(cube).map_err(|e| e.to_string())?;
     let (query_axes, slicer) = r.axes.split_at(axes);
     let sizes: Vec<usize> = query_axes.iter().map(|a| a.tuples.len().max(1)).collect();
@@ -761,6 +782,7 @@ fn run_view_mdx(
     cube: &Cube,
     mdx: &str,
     database: &str,
+    reads: Option<&dyn saltydb_core::mdx::CellSource>,
 ) -> Result<(usize, saltydb_core::mdx::CellsetResult), String> {
     let q = saltydb_core::mdx::parse_query(mdx).map_err(|e| e.to_string())?;
     let elsewhere = q.cube.database.as_deref().filter(|d| !names_equal(d, database));
@@ -773,7 +795,8 @@ fn run_view_mdx(
         ));
     }
     let opts = saltydb_core::mdx::MdxOptions { strict_names: false, ..Default::default() };
-    let r = saltydb_core::mdx::execute(model, &q, opts, &saltydb_core::mdx::AllowAll).map_err(|e| e.to_string())?;
+    let every = saltydb_core::mdx::AllowAll;
+    let r = saltydb_core::mdx::execute_taken(model, &q, opts, &every, reads, None, None).map_err(|e| e.to_string())?;
     Ok((q.axes.len().min(r.axes.len()), r))
 }
 
@@ -871,7 +894,7 @@ const EXTRACT_BLOCK: usize = 1 << 16;
 /// subset that is missing gives none); every live element must be in the
 /// default hierarchy (a leaf of another hierarchy alone holds cells no
 /// view of the default one shows). Control and attribute cubes never.
-pub(crate) fn native_view_covers_entire_unruled_cube(model: &Model, cube: &Cube, view: &str, strict: bool) -> bool {
+pub(crate) fn native_view_covers_entire_unruled_cube(model: &Model, cube: &Cube, view: &str, sets: Sets<'_>) -> bool {
     use saltydb_core::view::ViewKind;
     if cube.is_control() || model.calculates(cube) {
         return false;
@@ -897,7 +920,7 @@ pub(crate) fn native_view_covers_entire_unruled_cube(model: &Model, cube: &Cube,
             return false;
         }
         let listed: rustc_hash::FxHashSet<ElementId> =
-            axis_members(model, e, strict).iter().filter_map(|n| d.try_lookup_in(h, n)).collect();
+            axis_members(model, e, sets).iter().filter_map(|n| d.try_lookup_in(h, n)).collect();
         if !h.members().all(|m| listed.contains(&m)) {
             return false;
         }
@@ -927,7 +950,7 @@ pub(crate) fn view_cells(
     cube: &Arc<Cube>,
     view: &str,
     ex: Option<ViewExtract>,
-    strict: bool,
+    sets: Sets<'_>,
 ) -> Result<ViewCells, String> {
     use saltydb_core::view::ViewKind;
     let v = model.view(cube, view).map_err(|_| format!("View \"{view}\" not found"))?;
@@ -943,7 +966,7 @@ pub(crate) fn view_cells(
         // (In the order of the elements, each once, whatever the order of
         // the subset: as on the reference server.)
         let mut list: Vec<ElementId> = match entries.iter().find(|e| names_equal(&e.dimension, d.name())) {
-            Some(e) => axis_members(model, e, strict).iter().filter_map(|n| d.try_lookup_in(h, n)).collect(),
+            Some(e) => axis_members(model, e, sets).iter().filter_map(|n| d.try_lookup_in(h, n)).collect(),
             None => h.members().collect(),
         };
         list.sort_by_cached_key(|e| h.index_of(*e));
@@ -1552,7 +1575,8 @@ mod tests {
         // Zeros kept, consolidated cells left out: the leaves walked, the
         // string at the total in its place.
         let leaves = ViewExtract { skip_zeroes: false, skip_calcs: true, ..ViewExtract::default() };
-        let got = names(view_cells(&model, &cube, "v", Some(leaves), true).unwrap());
+        const HERE: Sets<'static> = Sets { strict: true, reads: None };
+        let got = names(view_cells(&model, &cube, "v", Some(leaves), HERE).unwrap());
         assert_eq!(
             got,
             [
@@ -1565,7 +1589,7 @@ mod tests {
         );
         // Every cell, the total computed.
         let all = ViewExtract { skip_zeroes: true, skip_calcs: false, ..ViewExtract::default() };
-        let got = names(view_cells(&model, &cube, "v", Some(all), true).unwrap());
+        let got = names(view_cells(&model, &cube, "v", Some(all), HERE).unwrap());
         assert_eq!(
             got,
             [

@@ -64,11 +64,17 @@ fn no_abort_for_a_transaction_older_than_the_decisions_kept() {
     let db = Database::open(scratch(dir.path())).unwrap();
     let hour: u128 = 3_600_000_000_000;
     let id = |began: u128, n: usize| format!("B-{began:x}-{n}");
-    let abort = |txid: String| db.execute(vec![Op::DecideTx { txid, commit: false, shards: Vec::new() }]);
+    let abort =
+        |txid: String| db.execute(vec![Op::DecideTx { txid, commit: false, shards: Vec::new(), uncommitted: false }]);
     // While fewer decisions were made than are kept, none was let go.
     abort(id(100 * hour, 0)).unwrap();
     let decided: Vec<Op> = (1..=twophase::KEEP_DECISIONS)
-        .map(|n| Op::DecideTx { txid: id(100 * hour + n as u128, n), commit: true, shards: Vec::new() })
+        .map(|n| Op::DecideTx {
+            txid: id(100 * hour + n as u128, n),
+            commit: true,
+            shards: Vec::new(),
+            uncommitted: false,
+        })
         .collect();
     db.execute(decided).unwrap();
     assert_eq!(db.model().decisions.len(), twophase::KEEP_DECISIONS);
@@ -96,9 +102,10 @@ fn a_decision_is_kept_until_its_shards_acknowledged_it() {
     let hour: u128 = 3_600_000_000_000;
     let id = |began: u128, n: usize| format!("B-{began:x}-{n}");
     let awaited = id(hour, 0);
-    db.execute(vec![Op::DecideTx { txid: awaited.clone(), commit: true, shards: vec![2, 0] }]).unwrap();
+    db.execute(vec![Op::DecideTx { txid: awaited.clone(), commit: true, shards: vec![2, 0], uncommitted: false }])
+        .unwrap();
     let decided: Vec<Op> = (1..=twophase::KEEP_DECISIONS + 1)
-        .map(|n| Op::DecideTx { txid: id(hour + n as u128, n), commit: true, shards: Vec::new() })
+        .map(|n| Op::DecideTx { txid: id(hour + n as u128, n), commit: true, shards: Vec::new(), uncommitted: false })
         .collect();
     db.execute(decided).unwrap();
     // The oldest not awaited went; the awaited one stays.
@@ -116,7 +123,8 @@ fn a_decision_is_kept_until_its_shards_acknowledged_it() {
     assert_eq!((db.model().decisions.len(), db.decisions_awaiting()), (twophase::KEEP_DECISIONS, 0));
     assert_eq!(db.transaction_decision(&id(hour + 2, 2)), Some(true));
     // Kept through a restart: what is awaited, and what was let go.
-    db.execute(vec![Op::DecideTx { txid: id(2 * hour, 9), commit: true, shards: vec![1] }]).unwrap();
+    db.execute(vec![Op::DecideTx { txid: id(2 * hour, 9), commit: true, shards: vec![1], uncommitted: false }])
+        .unwrap();
     db.checkpoint().unwrap();
     let dropped = db.model().decisions_dropped;
     drop(db);

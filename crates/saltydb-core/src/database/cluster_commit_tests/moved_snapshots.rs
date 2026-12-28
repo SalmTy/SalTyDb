@@ -81,7 +81,7 @@ impl Source {
                 between(self);
             }
         }
-        self.entry(None, vec![Op::MoveCube { cube: "Sales".into(), staged: staged.clone(), pages }]);
+        self.entry(None, vec![Op::MoveCube { cube: "Sales".into(), staged: staged.clone(), pages, made_ms: None }]);
         between(self);
         switched(self);
         between(self);

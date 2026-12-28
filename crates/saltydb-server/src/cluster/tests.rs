@@ -1125,6 +1125,29 @@ fn a_node_that_stops_closes_the_connections_it_serves() {
     drop(registry);
 }
 
+/// A page of a cube's cells is given of the scan it is asked of, and one of a
+/// scan another node began is not (the move asking begins its copy again); and
+/// a node says how far a shard's log had come as it last changed a cube.
+#[test]
+fn a_page_of_a_scan_begun_at_another_node_is_not_given() {
+    let dir = tempfile::tempdir().unwrap();
+    let (registry, cluster, db) = one_node_with_a_cube(dir.path());
+    db.write_cell("K", &["x".into(), "x".into()], 1.0).unwrap();
+    let written = db.applied_lsn(Some(0));
+    let ask = |msg: Msg| serve::answer(&cluster, msg, cluster.me()).unwrap();
+    let page = |scan: u64, start: u64| ask(Msg::CubeCells { db: "P".into(), cube: "K".into(), scan, start, limit: 1 });
+    assert!(matches!(page(5, 1), Msg::Applied(false)));
+    assert!(matches!(page(5, 0), Msg::CellPage(cells) if cells.len() == 1));
+    assert!(matches!(page(6, 1), Msg::Applied(false)));
+    assert!(matches!(page(5, 1), Msg::CellPage(cells) if cells.is_empty()));
+    db.execute(vec![Op::CreateCube { name: "L".into(), dimensions: vec!["D".into(), "M".into()] }]).unwrap();
+    db.write_cell("L", &["x".into(), "x".into()], 1.0).unwrap();
+    let of = |cube: &str| ask(Msg::CubeWritten { db: "P".into(), cube: cube.into(), shard: 0, at: written });
+    assert!(matches!(of("K"), Msg::Count(at) if at == written), "{:?}", of("K"));
+    assert!(matches!(of("L"), Msg::Count(at) if at > written), "{:?}", of("L"));
+    drop(registry);
+}
+
 /// At most `MAX_PEER_CONNECTIONS` peer connections are served at once:
 /// the next is refused (and counted) until one ends, and a burst of
 /// refusals is one warning in `PEER_REFUSALS_WARN_EVERY`.
@@ -2068,7 +2091,7 @@ fn an_answer_holds_no_more_cells_than_were_asked_for() {
         sandbox: None,
         catalog: 0,
     };
-    let page = |limit: u64| Msg::CubeCells { db: "P".into(), cube: "C".into(), start: 0, limit };
+    let page = |limit: u64| Msg::CubeCells { db: "P".into(), cube: "C".into(), scan: 0, start: 0, limit };
     assert_eq!((read(4).most_cells(), read(0).most_cells()), (4, 0));
     assert_eq!((page(4).most_cells(), page(0).most_cells(), page(u64::MAX).most_cells()), (4, 1, usize::MAX));
     assert_eq!(Msg::Ok.most_cells(), usize::MAX);

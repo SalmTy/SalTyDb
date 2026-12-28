@@ -289,7 +289,31 @@ usual. On Linux, install `unixodbc` and the drivers you need.
   * a value of the wrong type for a called process's parameter;
   * calling a process that does not exist;
   * passing a parameter the called process does not have;
-  * an unknown variable in `Expand`.
+  * an unknown variable in `Expand`;
+  * on a cluster, a cell or a cube that the cluster cannot serve: see below.
+* **Errors of the cluster** are not the process's, and no process passes over them. Where a cube
+  the run reads, writes, clears or locks is led by a node that is not reached (it is down, cut off
+  or stopping, its shard has no leader, or no majority, or not one yet that has all it needs), the
+  run waits for as long as a request does (up to 10 seconds) and then ends at that statement with
+  the status `Aborted`. The last line of its error log gives the reason and says `The run ends
+  here`. All of it is rolled back but for what it had committed itself (`ProcessCommit`,
+  `CubeSliceCopy`). So it is whichever function met the error, also in a condition, in a rule a
+  cell is read through, in the data source and in a process it called (the caller ends with it), and
+  whatever `OnMinorErrorDoItemSkip` and `MinorErrorLogMax` say. A process started apart
+  (`RunProcess`, `AsyncExecuteProcess`) is a run of its own: it ends so by itself, and its result is
+  11. A wait for a cube that another run holds (`LockWaitSeconds`) is no error of the cluster: it is
+  a minor error, as on one node. A commit in the middle of a run (`ProcessCommit`, `CubeSliceCopy`)
+  that fails so ends the run as well, in a called process too: what the run and its callers had
+  changed since the commit before is gone, or, where the log says that it is not confirmed, may have
+  been made.
+* **When the commit fails.** What a run wrote with `CellIncrementN`, and its changes of the model,
+  are sent as it commits. Where that is not done, `Execute` and `ExecuteWithReturn` answer `503`
+  with the reason. An answer that begins with `Not sent:` says that nothing of the run is
+  committed: it can be run again. One that says that the last commit of the run was not made is of a
+  run that had committed before (`ProcessCommit`, `CubeSliceCopy`): that part stays, and a run that
+  adds to cells would add it twice. Any other says that a leader took the change and did not confirm
+  it: whether it was made is not known, and it may yet be (or, where the answer says so, that it is
+  made and this node has yet to see it). Look for what the run writes before running it again.
 * **Flow control:**
   * `ItemReject` logs its message and moves to the next record (in the Prolog and Epilog, it
     ends the procedure).
@@ -362,7 +386,7 @@ followed, as one node does when the model changed meanwhile.
 | `ProcessQuit` | Committed |
 | `ProcessBreak` | Committed (after the Epilog) |
 | `ProcessError` (in any procedure, the Epilog included) | Rolled back |
-| A serious error | Rolled back |
+| A serious error, or on a cluster one of the cluster | Rolled back |
 | `ProcessRollback` | Rolled back |
 
 Processes called with `ExecuteProcess` run inside the caller's transaction. A called process
@@ -389,6 +413,22 @@ the Prolog and Metadata procedures:
 The Metadata procedure is for dimension changes only: cell writes there (`CellPutN`, `CellPutS`,
 `CellIncrementN`, `CubeClearData`, `ViewZeroOut`) are errors (minor). The reference server ignores
 them silently.
+
+On a cluster a run goes on the node it is started on, and reads cells of cubes that node does not
+lead from their leaders, or from its own copy once that has all the leader has. Where the node
+holds no copy of a cube's shard (more nodes than `Cluster.Replicas`):
+
+* `CellGetN` and `CellGetS` read any cell of a cube the run has changed nothing of, and stored
+  cells of one it has written, or after it changed the model, with its changes among them;
+* rules read cells of such a cube through `DB`; a view defined by a query (`ViewCreateByMDX`)
+  can be the data source or be zeroed out; a dynamic subset whose set asks for the cube's cells
+  has the members it has elsewhere;
+* what needs all the cube's cells together with the run's changes ends the run, with an error that
+  names the shard: a total, or a cell a rule calculates, of a cube the run has written or whose
+  dimensions it has changed; a cell a rule calculates from anything else the run has changed
+  (another cube, an attribute); any cell of a cube after the run used `CellIncrementN` on it; a
+  native view as the data source or for `ViewZeroOut`; `CellPutProportionalSpread`. Run such a
+  process through a node that holds the shard: `saltydb.ClusterStatus` lists the nodes of each.
 
 On a cluster, a run that changes the model and writes cells, or writes cubes of several shards,
 commits atomically with two-phase commit
@@ -435,7 +475,7 @@ the number of cells written.
 * **Not copied:** values a rule gives in the source (only what is stored), and cells of the
   target that a rule gives. Consolidations follow from the leaves.
 * It works on the base data (not while the run works in a sandbox) and not in the Metadata
-  procedure. On a cluster it runs on the node that leads the cubes' shards.
+  procedure. On a cluster it runs on a node that holds the shards of both cubes.
 
 ### Committing during a run: `ProcessCommit`
 
@@ -546,7 +586,8 @@ POST /api/v1/Chores
 * **Tasks run in order, every one of them, whatever the earlier ones did:**
   * each task commits when it ends;
   * a task's `ProcessError` (or other abort) keeps its changes;
-  * only `ProcessRollback` undoes the task's changes.
+  * only `ProcessRollback` undoes the task's changes, and on a cluster an
+    [error of the cluster](#execution-statuses-and-error-logs): what the task lacks then is not of its own doing.
 * **Commit mode.** `SingleCommit` and `MultipleCommit` behave alike here (they differ in TM1 only
   in when other users see the changes).
 * **Result.** `tm1.Execute` returns `204`, or `500` ("Chore execution finished with errors.")

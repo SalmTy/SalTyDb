@@ -158,7 +158,9 @@ impl Database {
             model.generation = old.generation + 1;
             let mut shard_lsns = Vec::new();
             for (id, log) in self.shards.all_logs() {
-                shard_lsns.push((id, log.rotate()? - 1));
+                let at = log.rotate()? - 1;
+                self.shards.written_unknown(id, at);
+                shard_lsns.push((id, at));
             }
             let sandboxes = sandboxes_now(&model);
             let mut stores = stores_now(&model);
@@ -268,6 +270,7 @@ impl Database {
                     stores[i] = copy;
                 }
             }
+            self.shards.written_unknown(shard, lsn);
             for (c, store) in cubes.iter().zip(stores) {
                 if let Some(store) = store {
                     c.load_store(store);

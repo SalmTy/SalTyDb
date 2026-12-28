@@ -55,6 +55,7 @@ pub(crate) mod test_panics;
 static TEST_ALLOC: test_alloc::Counting = test_alloc::Counting;
 pub mod ti;
 pub mod time;
+pub mod unreached;
 pub use saltydb_store::value;
 #[doc(hidden)]
 pub use saltydb_store::{garbled, garbled_text, xorshift};
