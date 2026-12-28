@@ -28,7 +28,7 @@ fn a_request_that_comes_late_undoes_no_repair() {
     assert_eq!(lost.len(), 1, "{lost:?}");
     wait_long("the copies level", || groups_at(a) == groups_at(c), || said(&[a, c]));
     let before = groups_at(a);
-    cluster(a).go_on_alone("P", Some(0), &lost[0], false, "admin").unwrap();
+    cluster(a).go_on_alone("P", Some(0), &lost[0], (false, &[]), "admin").unwrap();
     assert_eq!(groups_at(a), before, "the shard was made to go on alone once more");
     wait_cells(&[a, c], "P", 7.0);
     all.into_iter().for_each(stopped);
@@ -126,7 +126,7 @@ fn what_may_be_missing_is_said_though_the_number_is_barred() {
     let a = begin(&nodes, "a", &["a", "b", "c"], &["P"]);
     wait_long("the bar on node a", || cluster(&a).is_lost(2), || said(&[&a, &c]));
     let record = cluster(&a).lost_nodes()[0].clone();
-    let e = cluster(&a).go_on_alone("P", Some(0), &record, false, "admin").unwrap_err().to_string();
+    let e = cluster(&a).go_on_alone("P", Some(0), &record, (false, &[]), "admin").unwrap_err().to_string();
     assert!(e.contains("it may lack the last changes that were acknowledged"), "{e}");
     let told = again(|| preview(&c, "b").map_err(|e| io_err(e.message)));
     assert_eq!(told["Send"]["Confirm"], LONGER, "{told}");

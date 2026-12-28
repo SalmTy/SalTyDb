@@ -1,0 +1,369 @@
+//! A node declared lost while cubes were being moved and transactions over
+//! several shards were being committed: whichever part the node had in them,
+//! every cube is on one shard after, takes writes, and has what was
+//! acknowledged.
+
+use super::founding_tests::*;
+use super::lost_tests::*;
+use super::number_tests::stopped;
+use super::*;
+use saltydb_core::ops::NamedCells;
+
+/// Has `node` lead a group it has a member of.
+fn lead(all: &[&Node], node: &Node, group: Group) {
+    let leads = |n: &Node| cluster(n).leading("P", group).is_ok();
+    let to = cluster(node).me();
+    let ask = || {
+        for n in all.iter().filter(|n| leads(n) && !Arc::ptr_eq(n, node)) {
+            let raft = cluster(n).raft("P", group).unwrap();
+            let _ = cluster(n).run(async move { raft.trigger().transfer_leader(to).await });
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        leads(node)
+    };
+    wait_long(&format!("node {to} to lead {group:?}"), ask, || said(all));
+}
+
+fn shard_of(node: &Node, cube: &str) -> u32 {
+    node.get("P").unwrap().model().cube(cube).unwrap().shard()
+}
+
+/// A transaction's id as one begun now has it.
+fn txid() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    format!("P-{nanos:x}-{}", NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
+/// All a move does up to its switch, by hand, as node `mover` does it: the
+/// cube is copied to shard `to` and closed. Gives what decides it.
+fn closed_for_a_move(mover: &Node, cube: &str, to: u32) -> Vec<Op> {
+    let db = mover.get("P").unwrap();
+    let from = shard_of(mover, cube);
+    let staged = format!("{}{cube}", saltydb_core::database::MOVING_PREFIX);
+    let holder = saltydb_core::Holder { tx: (cluster(mover).me() << 48) + 77, owns: vec![cube.to_string()] };
+    let long = Duration::from_secs(10);
+    let asks: &dyn Remote = &**cluster(mover);
+    again(|| asks.lock_cube("P", from, cube, holder.tx, long, long));
+    let dimensions = vec!["D".into(), "M".into()];
+    db.execute(vec![
+        Op::CreateCube { name: staged.clone(), dimensions },
+        Op::AssignShard { cube: staged.clone(), shard: to },
+    ])
+    .unwrap();
+    let value = again(|| db.read_cell(cube, &["x".into(), "x".into()]));
+    let cells = vec![saltydb_core::CellWrite { coords: vec![0, 0], value }];
+    let pages = db.execute(vec![Op::WriteCells { cube: staged.clone(), cells }]).unwrap();
+    let made = |c: &str| db.model().cube(c).unwrap().created_ms();
+    let txid = txid();
+    let close = Op::PrepareTx { txid: txid.clone(), shard: from, writes: vec![NamedCells::closing(cube, made(cube))] };
+    asks.execute_as("P", Some(from), vec![close], &holder).unwrap();
+    let made_ms = Some((made(cube), made(&staged)));
+    vec![
+        Op::MoveCube { cube: cube.into(), staged, pages, made_ms },
+        Op::DecideTx { txid, commit: true, shards: vec![from], uncommitted: false },
+    ]
+}
+
+/// Nothing is prepared any more on any of these nodes, and each cube is on the
+/// same shard on all of them, has this value and takes writes.
+#[track_caller]
+fn all_goes_on(nodes: &[&Node], cubes: &[(&str, u32, f64)]) {
+    for (cube, shard, value) in cubes {
+        for n in nodes {
+            wait_long(&format!("{cube} on shard {shard}"), || shard_of(n, cube) == *shard, || said(nodes));
+            let read = || n.get("P").unwrap().read_cell(cube, &["x".into(), "x".into()]);
+            wait_long(&format!("{value} in {cube}"), || again(read) == CellValue::Number(*value), || said(nodes));
+        }
+    }
+    let ended = || nodes.iter().all(|n| n.get("P").unwrap().prepared_transactions() == 0);
+    let left = || {
+        let of = |n: &&Node| format!("{:?}", n.get("P").unwrap().prepared_transactions());
+        nodes.iter().map(of).collect::<String>() + &said(nodes)
+    };
+    wait_long("the end of what was prepared", ended, left);
+    for (cube, _, value) in cubes {
+        write(nodes[0], "P", cube, value + 100.0);
+        for n in nodes {
+            let read = || n.get("P").unwrap().read_cell(cube, &["x".into(), "x".into()]);
+            wait_long(cube, || again(read) == CellValue::Number(value + 100.0), || said(nodes));
+        }
+    }
+}
+
+/// Three nodes with two copies of each shard, one of them lost amid moves: it
+/// had copied and closed one cube and no more; had switched the next one, and
+/// not told its old shard; had put the switch of the third into its own log of
+/// the catalog and no other. So with transactions over two shards: prepared
+/// and no more; decided; decided in its own log only. (`leads`: the lost node
+/// led the catalog and its shards, or none of them.)
+fn a_mover_is_lost(leads: bool) {
+    let (_nodes, mut all) = cluster_of(&["a", "b", "c"], 2, &["P"]);
+    let dims = || vec!["D".to_string(), "M".to_string()];
+    for k in ["T0", "T1", "T2", "K3"] {
+        again(|| match all[0].get("P").unwrap().execute(vec![Op::CreateCube { name: k.into(), dimensions: dims() }]) {
+            Err(Error::AlreadyExists { .. }) => Ok(0),
+            done => done,
+        });
+        write(&all[0], "P", k, 7.0);
+    }
+    let refs: Vec<&Node> = all.iter().collect();
+    // Shards 0 and 1 have a copy on node b, 2 has none.
+    let b = refs[1];
+    let on = |cube: &str, shard: u32| again(|| refs[0].get("P").unwrap().move_cube(cube, shard));
+    for (cube, shard) in [("K0", 0), ("K1", 1), ("K2", 2), ("K3", 1), ("T0", 0), ("T1", 1), ("T2", 0)] {
+        on(cube, shard);
+    }
+    let to = |b_leads: bool, other: usize| if b_leads { b } else { refs[other] };
+    lead(&refs, to(leads, 0), Some(0));
+    lead(&refs, to(leads, 2), Some(1));
+    lead(&refs, to(leads, 0), None);
+    let known = |cube: &str, shard: u32| refs.iter().all(|n| shard_of(n, cube) == shard);
+    wait_long("the cubes in their places", || known("K3", 1) && known("T2", 0), || said(&refs));
+
+    let undecided = closed_for_a_move(b, "K0", 1);
+    drop(undecided);
+    let decided = closed_for_a_move(b, "K1", 2);
+    let decided_away = closed_for_a_move(b, "K3", 0);
+    let lost = closed_for_a_move(b, "K2", 0);
+    let db = b.get("P").unwrap().clone();
+    let nines = [saltydb_core::CellWrite { coords: vec![0, 0], value: CellValue::Number(9.0) }];
+    let prepared = |cube: &str| again(|| db.prepare_without_decision(cube, &nines));
+    let (made, never, only_there) = (prepared("T0"), prepared("T1"), prepared("T2"));
+    drop(never);
+    let commit = |txid: String, shard| Op::DecideTx { txid, commit: true, shards: vec![shard], uncommitted: false };
+    db.execute(decided.into_iter().chain(decided_away).chain([commit(made, 0)]).collect()).unwrap();
+    wait_long("the switches known", || known("K1", 2) && known("K3", 0), || said(&refs));
+    if leads {
+        // (In the log of the node that is lost, and in no other.)
+        [refs[0], refs[2]].iter().for_each(|n| cluster(n).hold_messages(None, true));
+        let last = lost.into_iter().chain([commit(only_there, 0)]).collect();
+        let cmd = crate::raft::write_cmd(now_us(), last);
+        let raft = cluster(b).raft("P", None).unwrap();
+        let logged = || cluster(b).catalog_logged("P").unwrap();
+        let before = logged();
+        cluster(b).handle.spawn(async move { raft.client_write(cmd).await.map(drop) });
+        wait_long("the entry logged", || logged() > before, || said(&refs));
+    }
+    drop((db, refs));
+    let b = all.remove(1);
+    lose(b);
+    let [a, c] = &all[..] else { unreachable!() };
+    [a, c].iter().for_each(|n| cluster(n).hold_messages(None, false));
+    let catalog = || [a, c].iter().any(|n| cluster(n).leading("P", None).is_ok());
+    wait_long("a leader of the catalog", catalog, || said(&[a, c]));
+    let done = declare(a, 2, SENTENCE).unwrap_or_else(|e| panic!("{}", e.message));
+    assert!(!done["Warnings"].to_string().contains("may lack"), "{done}");
+    let cubes = [
+        ("K0", 0, 7.0),
+        ("K1", 2, 7.0),
+        ("K2", 2, 7.0),
+        ("K3", 0, 7.0),
+        ("T0", 0, 9.0),
+        ("T1", 1, 7.0),
+        ("T2", 0, 7.0),
+    ];
+    all_goes_on(&[a, c], &cubes);
+    two_copies_each(&[a, c], &["P"], &[1, 3]);
+    // Moved from there on as ever.
+    for (cube, to) in [("K0", 1), ("K2", 0)] {
+        again(|| c.get("P").unwrap().move_cube(cube, to));
+        all_goes_on(&[a, c], &[(cube, to, 107.0)]);
+    }
+    all.into_iter().for_each(stopped);
+}
+
+#[test]
+fn a_node_lost_amid_moves_it_led_leaves_every_cube_on_one_shard() {
+    a_mover_is_lost(true);
+}
+
+#[test]
+fn a_node_lost_amid_moves_it_did_not_lead_leaves_every_cube_on_one_shard() {
+    a_mover_is_lost(false);
+}
+
+/// The node left has the cells a move copied, in its log of the cube's new
+/// shard, and was never told that they are committed; the switch is in its log
+/// of the catalog. The catalog waits for the cells, and the shard has them
+/// applied once it goes on alone, for which it waits for the catalog's word
+/// that the other node is lost: neither came to it, and the request ended in
+/// 503 for good. Of three nodes too, whichever leads the catalog and is asked.
+#[test]
+fn a_switch_whose_cells_are_not_known_to_be_committed_is_made() {
+    for (led_by, through) in [(None, 0), (Some(0), 0), (Some(0), 1), (Some(1), 0), (Some(1), 1)] {
+        let list: &[&'static str] = if led_by.is_none() { &["a", "b"] } else { &["a", "b", "c"] };
+        let (_nodes, mut all) = cluster_of(list, 2, &["P"]);
+        let refs: Vec<&Node> = all.iter().collect();
+        let (a, b) = (refs[0], refs[1]);
+        // (Shard 0 is on nodes a and b in both.)
+        let k = (0..3).map(|k| format!("K{k}")).find(|k| shard_of(a, k) != 0).unwrap();
+        lead(&refs, b, Some(0));
+        lead(&refs, b, None);
+        cluster(a).hold_commits(Some(0), true);
+        again(|| b.get("P").unwrap().move_cube(&k, 0));
+        drop(refs);
+        lose(all.remove(1));
+        cluster(&all[0]).hold_commits(Some(0), false);
+        let left: Vec<&Node> = all.iter().collect();
+        if let Some(by) = led_by {
+            let leads = || {
+                left[by].get("P").is_some()
+                    && cluster(left[by]).raft("P", None).is_some_and(|r| cluster(left[by]).is_leader(&r))
+            };
+            cluster(left[1 - by]).hold("P", None, true).unwrap();
+            wait_long("a leader of the catalog", leads, || said(&left));
+        }
+        declare(left[through], 2, SENTENCE)
+            .unwrap_or_else(|e| panic!("{led_by:?}, {through}: {}\n{}", e.message, said(&left)));
+        left.iter().for_each(|n| cluster(n).hold("P", None, false).unwrap());
+        all_goes_on(&left, &[(&k, 0, 7.0)]);
+        drop(left);
+        all.into_iter().for_each(stopped);
+    }
+}
+
+/// The node that moves a cube is there, and the one that led both shards and
+/// the catalog is lost as the move copies the cells, closes the cube or asks for
+/// the switch: what the lost node had not made certain is made or is not, the
+/// move says which, and the cube is there with its cells and takes writes.
+#[test]
+fn a_move_whose_leaders_are_lost_under_it_ends() {
+    for waits_for in [Some(1), Some(0), None] {
+        let (_nodes, mut all) = cluster_of(&["a", "b", "c"], 2, &["P"]);
+        let refs: Vec<&Node> = all.iter().collect();
+        let k = (0..3).map(|k| format!("K{k}")).find(|k| shard_of(refs[0], k) == 0).unwrap();
+        for g in [Some(0), Some(1), None] {
+            lead(&refs, refs[1], g);
+        }
+        let mover = refs[2].get("P").unwrap().clone();
+        let staged = format!("{}{k}", saltydb_core::database::MOVING_PREFIX);
+        // (From when its cells are to be copied: nobody takes what the group's
+        // leader sends.)
+        let hold = |held: bool| [refs[0], refs[2]].iter().for_each(|n| cluster(n).hold_messages(waits_for, held));
+        let moved = {
+            let (mover, k) = (mover.clone(), k.clone());
+            if waits_for.is_some() {
+                hold(true);
+            }
+            std::thread::spawn(move || mover.move_cube(&k, 1))
+        };
+        if waits_for.is_none() {
+            let copied = || mover.model().cube(&staged).is_ok_and(|c| c.stored_cells().0 > 0) || moved.is_finished();
+            wait_long("the copy", copied, || said(&refs));
+            hold(true);
+        } else {
+            wait_long("the staging cube", || mover.model().cube(&staged).is_ok(), || said(&refs));
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        drop(refs);
+        lose(all.remove(1));
+        let [a, c] = &all[..] else { unreachable!() };
+        [a, c].iter().for_each(|n| cluster(n).hold_messages(waits_for, false));
+        let catalog = || [a, c].iter().any(|n| cluster(n).leading("P", None).is_ok());
+        wait_long("a leader of the catalog", catalog, || said(&[a, c]));
+        declare(a, 2, SENTENCE).unwrap_or_else(|e| panic!("{waits_for:?}: {}", e.message));
+        let ended = moved.join().unwrap();
+        let is = shard_of(c, &k);
+        match &ended {
+            Ok(()) => assert_eq!(is, 1, "{waits_for:?}: answered as made"),
+            Err(e) if e.to_string().contains("was not moved") => assert_eq!(is, 0, "{waits_for:?}: {e}"),
+            Err(e) => assert!(matches!(e, Error::Cluster { .. }), "{waits_for:?}: {e}"),
+        }
+        all_goes_on(&[a, c], &[(&k, is, 7.0)]);
+        drop(mover);
+        all.into_iter().for_each(stopped);
+    }
+}
+
+/// Runs that clear cubes and write them, on one shard and on two, while a node
+/// is lost and declared so: a run that does not reach a shard ends with nothing
+/// of it made, one answered as completed is there whole, and both copies of
+/// every shard agree.
+#[test]
+fn runs_that_clear_cubes_while_a_node_is_lost_are_whole() {
+    use saltydb_ti::{Env, Process, Status};
+    let (_nodes, mut all) = cluster_of(&["a", "b", "c"], 2, &["P"]);
+    let of = |all: &[Node], s: u32| (0..3).map(|k| format!("K{k}")).find(|k| shard_of(&all[0], k) == s).unwrap();
+    let (k0, k1, k2) = (of(&all, 0), of(&all, 1), of(&all, 2));
+    let b = all.remove(1);
+    let [a, c] = &all[..] else { unreachable!() };
+    let over = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let runs = |node, cubes: Vec<&str>| {
+            let node: &Node = node;
+            let cubes: Vec<String> = cubes.into_iter().map(String::from).collect();
+            let (db, over) = (node.get("P").unwrap(), &over);
+            s.spawn(move || {
+                let (mut tried, mut made, mut count, mut ended) = (100.0, 0.0, 0, 0);
+                while !over.load(Ordering::Acquire) {
+                    tried += 1.0;
+                    let of = |k: &String| format!("CubeClearData('{k}'); CellPutN({tried}, '{k}', 'x', 'x'); ");
+                    let p = Process { prolog: cubes.iter().map(of).collect(), ..Process::new("Clears") };
+                    let env = Env::new(std::env::temp_dir(), "ann");
+                    match saltydb_ti::execute_definition(db, &p, &[], &env) {
+                        Ok(o) if o.status == Status::CompletedSuccessfully => (made, count) = (tried, count + 1),
+                        Ok(o) => assert_eq!(o.status, Status::Aborted, "{:?}", o.log),
+                        Err(e) => assert!(matches!(e, Error::Cluster { .. }), "{e}"),
+                    }
+                    ended += 1;
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                (tried, made, count, ended)
+            })
+        };
+        let two = runs(c, vec![&k0, &k1]);
+        let one = runs(a, vec![&k2]);
+        std::thread::sleep(Duration::from_secs(1));
+        stopped(b);
+        std::thread::sleep(Duration::from_secs(1));
+        declare(a, 2, SENTENCE).unwrap_or_else(|e| panic!("{}", e.message));
+        std::thread::sleep(Duration::from_secs(1));
+        over.store(true, Ordering::Release);
+        let (two, one) = (two.join().unwrap(), one.join().unwrap());
+        two_copies_each(&[a, c], &["P"], &[1, 3]);
+        let read = |n: &Node, k: &str| match again(|| n.get("P").unwrap().read_cell(k, &["x".into(), "x".into()])) {
+            CellValue::Number(v) => v,
+            other => panic!("{other:?}"),
+        };
+        let ended = || [a, c].iter().all(|n| n.get("P").unwrap().prepared_transactions() == 0);
+        wait_long("the end of what was prepared", ended, || said(&[a, c]));
+        for (cubes, (tried, made, count, ended)) in [(vec![&k0, &k1], two), (vec![&k2], one)] {
+            let value = read(a, cubes[0]);
+            assert!((made..=tried).contains(&value) && count > 5, "{value} of {made}..={tried}, {count} of {ended}");
+            for k in cubes {
+                assert_eq!(read(c, k), value, "half a run");
+                let same = || [a, c].iter().all(|n| cell(n, "P", k) == Some(CellValue::Number(value)));
+                wait_long("the copies alike", same, || said(&[a, c]));
+            }
+        }
+    });
+    all.into_iter().for_each(stopped);
+}
+
+/// A copy that went on alone is asked where a cube was written last: never
+/// earlier than it was. Of what it did not apply itself since it was started,
+/// and of a position its log has not come to, it does not know, and says a
+/// place after which it does.
+#[test]
+fn a_copy_that_went_on_alone_never_says_too_early_where_a_cube_was_written() {
+    let (nodes, mut all) = cluster_of(&["a", "b"], 2, &["P"]);
+    let refs: Vec<&Node> = all.iter().collect();
+    let k = (0..3).map(|k| format!("K{k}")).find(|k| shard_of(refs[0], k) == 0).unwrap();
+    lead(&refs, refs[1], Some(0));
+    let cells = vec![saltydb_core::CellWrite { coords: vec![0, 0], value: CellValue::Number(8.0) }];
+    let at =
+        again(|| refs[1].get("P").unwrap().execute(vec![Op::WriteCells { cube: k.clone(), cells: cells.clone() }]));
+    drop(refs);
+    lose(all.pop().unwrap());
+    let a = all.pop().unwrap();
+    declare(&a, 2, SENTENCE).unwrap_or_else(|e| panic!("{}", e.message));
+    let asks = |node: &Node, upto: u64| Remote::cube_written(&**cluster(node), "P", 0, &k, upto);
+    assert_eq!(again(|| asks(&a, at)), at);
+    assert_eq!(again(|| asks(&a, at + 1_000_000)), u64::MAX);
+    stopped(a);
+    let a = begin(&nodes, "a", &["a", "b"], &["P"]);
+    wait_served(&[&a], &["P"]);
+    assert!(again(|| asks(&a, at)) >= at, "not known any more, and said to be before");
+    stopped(a);
+}

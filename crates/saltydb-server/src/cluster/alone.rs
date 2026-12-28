@@ -34,7 +34,29 @@ pub(super) struct WentOn {
     pub(super) not_known: u64,
 }
 
+/// How a group is to go on alone.
+struct Asked<'a> {
+    lost: &'a LostNode,
+    /// Also where the copy may lack the last changes it acknowledged.
+    may_lack: bool,
+    /// The shards for which that is so (of a catalog).
+    doubted: &'a [u32],
+    by: &'a str,
+}
+
 impl Cluster {
+    /// See `go_on`.
+    pub(super) fn go_on_alone(
+        &self,
+        db: &str,
+        group: Group,
+        lost: &LostNode,
+        (may_lack, doubted): (bool, &[u32]),
+        by: &str,
+    ) -> Result<WentOn> {
+        self.go_on(db, group, &Asked { lost, may_lack, doubted, by })
+    }
+
     /// Has a group go on with this node's copy alone. `may_lack`: also where
     /// that may lack the last changes it acknowledged. Asked for again, it
     /// passes over what was done; so it does where the group does not count the
@@ -46,14 +68,12 @@ impl Cluster {
     /// it: nobody can append to its log between the look at its end and the
     /// entry after it. (Sent with an end that is not the log's, the library
     /// would cut the log to it.)
-    pub(super) fn go_on_alone(
-        &self,
-        db: &str,
-        group: Group,
-        lost: &LostNode,
-        may_lack: bool,
-        by: &str,
-    ) -> Result<WentOn> {
+    ///
+    /// A catalog that goes on and waits, at the move of a cube, for the cells of
+    /// it in this node's copy of a shard has that shard go on too: the lost node
+    /// had them committed, and the copy was not told.
+    fn go_on(&self, db: &str, group: Group, asked: &Asked<'_>) -> Result<WentOn> {
+        let Asked { lost, may_lack, by, .. } = *asked;
         let name = group_name(db, group);
         let database = self.database(db)?;
         if group.is_some() {
@@ -131,7 +151,7 @@ impl Cluster {
             }
         }
         self.before(LossStep::Lead)?;
-        self.leads_alone(&raft, &name)?;
+        self.leads_alone(&raft, &name, || self.go_on_with_what_it_waits_for(&database, group, asked))?;
         let entry = raft.metrics().borrow_watched().last_log_index.unwrap_or(0);
         Ok(WentOn { entry, not_known })
     }
@@ -176,9 +196,26 @@ impl Cluster {
         }
     }
 
+    /// See `go_on`.
+    fn go_on_with_what_it_waits_for(&self, db: &Database, group: Group, asked: &Asked<'_>) -> Result<()> {
+        if group.is_some() {
+            return Ok(());
+        }
+        for (shard, _) in db.applying_waits_for() {
+            let Some(s) = shard else { continue };
+            let counts =
+                |raft: Raft| Ok::<_, Error>(self.now_of(&raft)?.voters.iter().any(|v| v.contains(&asked.lost.id)));
+            if self.raft(db.name(), shard).map_or(Ok(false), counts)? {
+                self.go_on(db.name(), shard, &Asked { may_lack: asked.doubted.contains(&s), doubted: &[], ..*asked })?;
+            }
+        }
+        Ok(())
+    }
+
     /// Waits until this node's member, the only one its group has, leads it
-    /// and has applied what was before it.
-    fn leads_alone(&self, raft: &Raft, name: &str) -> Result<()> {
+    /// and has applied what was before it. `meanwhile`: done again and again
+    /// once it leads.
+    fn leads_alone(&self, raft: &Raft, name: &str, meanwhile: impl Fn() -> Result<()>) -> Result<()> {
         let deadline = Instant::now() + LEAD_WAIT;
         let mut called: Option<Instant> = None;
         loop {
@@ -202,6 +239,9 @@ impl Cluster {
                 let r = raft.clone();
                 self.run(async move { r.trigger().elect(false).await })?.map_err(io_err)?;
             }
+            if self.is_leader(raft) {
+                meanwhile()?;
+            }
             std::thread::sleep(Duration::from_millis(10));
         }
     }
@@ -209,9 +249,14 @@ impl Cluster {
     /// Waits until this node's own catalog says that a node is lost. (A shard
     /// goes on alone by the catalog's word only: a majority of the nodes has
     /// it, or the one node that is left.)
+    ///
+    /// Its word is what is committed in its log, applied or not: it may be
+    /// waiting, at the move of a cube, for the very shard that is to go on. And
+    /// where this node is the only one the catalog has, it is what bars the
+    /// number in this node's folder.
     fn told_that_it_is_lost(&self, db: &Database, lost: &LostNode) -> Result<()> {
         let deadline = Instant::now() + PLACE_WAIT;
-        while !db.model().cluster.as_ref().is_some_and(|m| m.lost.iter().any(|l| l.id == lost.id)) {
+        while !self.says_it_is_lost(db, lost)? {
             if Instant::now() >= deadline || self.stop.load(Ordering::Acquire) {
                 return Err(io_err(format!(
                     "the catalog on node {} does not say yet that node {} is lost",
@@ -221,6 +266,21 @@ impl Cluster {
             std::thread::sleep(Duration::from_millis(20));
         }
         Ok(())
+    }
+
+    fn says_it_is_lost(&self, db: &Database, lost: &LostNode) -> Result<bool> {
+        let has = |m: &ClusterMembership| m.lost.iter().any(|l| l.id == lost.id);
+        if db.model().cluster.as_ref().is_some_and(has) {
+            return Ok(true);
+        }
+        let log = self.logs.lock().get(&(db.name().to_string(), None)).cloned();
+        let (Some(raft), Some(log)) = (self.raft(db.name(), None), log) else { return Ok(false) };
+        let now = self.now_of(&raft)?;
+        if now.voters == [BTreeSet::from([self.me()])] && self.is_lost(lost.id) {
+            return Ok(true);
+        }
+        let committed = now.committed.map_or(0, |l| l.index);
+        Ok(log.nodes_between(db.last_lsn(), committed).map_err(io_err)?.as_ref().is_some_and(has))
     }
 
     /// This node's member of a group. (One that was not running is started by

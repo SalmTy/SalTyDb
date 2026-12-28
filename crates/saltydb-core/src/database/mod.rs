@@ -1472,6 +1472,7 @@ impl Database {
     /// The snapshot replaces the cells the record takes, and its cubes are
     /// those of a catalog that has the record.
     fn wait_shard_to_apply(&self, shard: u32, lsn: u64, catalog_lsn: u64) -> Result<()> {
+        let _held_up = self.shards.held_up(Some(shard), lsn);
         let _waiting = crate::cancel::waiting_for(|| format!("this node's copy of shard {shard} to reach LSN {lsn}"));
         let snapshot_holds_it =
             || self.shards.installing.lock().get(&shard).is_some_and(|(s, c)| *s >= lsn && *c >= catalog_lsn);
@@ -1498,6 +1499,14 @@ impl Database {
                 Ok(false)
             },
         )
+    }
+
+    /// What the applying of entries here waits for: a shard's log
+    /// (`None`: the catalog's), and the position it is to be applied up to on
+    /// this node. (The catalog waits for a shard where it moves a cube, and a
+    /// shard's entry for the catalog it was made on.)
+    pub fn applying_waits_for(&self) -> Vec<(Option<u32>, u64)> {
+        self.shards.held_up.lock().clone()
     }
 
     /// Waits until `done` (given how long it has waited, and waiting a
@@ -1529,6 +1538,7 @@ impl Database {
         // (How long it waits before it looks whether the database shuts
         // down; short in tests, which wait out several.)
         const LOOKS_EVERY: Duration = Duration::from_millis(if cfg!(test) { 40 } else { 10_000 });
+        let _held_up = (self.wal.last_lsn() < lsn).then(|| self.shards.held_up(None, lsn));
         self.wait_logged(
             |seconds| {
                 tracing::warn!(

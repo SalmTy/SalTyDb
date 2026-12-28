@@ -266,7 +266,7 @@ impl Cluster {
             self.before(LossStep::LastLook).or_else(|e| refused(503, text_of(&e)))?;
             self.found_nowhere(lost, m, &told, Duration::ZERO)?;
         }
-        let Made { failed, unsure } = self.make_it_so(lost, &self.record_of(lost, m, &told, user), &plans, &by);
+        let Made { failed, unsure } = self.make_it_so(lost, &self.record_of(lost, m, &told, user), &plans, &told, &by);
         if let (false, Some((group, why))) = (self.is_lost(lost.id), failed.first()) {
             if !unsure {
                 // (Not even barred: nothing has happened.)
@@ -370,15 +370,23 @@ impl Cluster {
     }
 
     /// Steps 3 and 4 (see the module): each passes over what is done.
-    fn make_it_so(&self, lost: &Lost, record: &LostNode, plans: &[Plan], by: &str) -> Made {
+    ///
+    /// A shard whose node has a catalog that waits for that very shard (see
+    /// `Copies::waited_for`) is told to go on while the loss is recorded, not
+    /// after: that record waits behind what the catalog waits for. It does so
+    /// once the record is committed.
+    fn make_it_so(&self, lost: &Lost, record: &LostNode, plans: &[Plan], told: &Told, by: &str) -> Made {
         let stopped = |what: &str, e: &Error, unsure| Made { failed: vec![(what.into(), text_of(e))], unsure };
         let go_on = |p: &Plan| -> Result<()> {
             let Then::Alone(on, doubt) = p.then else { return Ok(()) };
+            let in_doubt = |q: &&Plan| q.db == p.db && matches!(q.then, Then::Alone(_, Some(_)));
+            let doubted = plans.iter().filter(|_| p.group.is_none()).filter(in_doubt).filter_map(|q| q.group);
             let msg = Msg::GoOn {
                 db: p.db.clone(),
                 group: p.group,
                 lost: record.clone(),
                 may_lack: doubt.is_some(),
+                doubted: doubted.collect(),
                 by: by.to_string(),
             };
             self.ask_node(on, msg, GO_ON).map(drop)
@@ -401,14 +409,25 @@ impl Cluster {
         if let Err(e) = self.before(LossStep::Record) {
             return stopped("the catalog", &e, false);
         }
-        let m = match self.record_without(lost, record, &on) {
+        let go_on = &go_on;
+        let waited_for = |p: &&Plan| match p.then {
+            Then::Alone(on, _) => told
+                .get(&on)
+                .is_some_and(|t| t.waited_for.iter().any(|(db, shard)| *db == p.db && Some(*shard) == p.group)),
+            _ => false,
+        };
+        let recorded = std::thread::scope(|s| {
+            // (What becomes of them is told below, where they are asked again.)
+            plans.iter().filter(waited_for).for_each(|p| drop(s.spawn(move || go_on(p))));
+            self.record_without(lost, record, &on)
+        });
+        let m = match recorded {
             Ok(m) => m,
             Err(e) => return stopped("the catalog", &e, may_be_done(&e)),
         };
         if let Err(e) = self.before(LossStep::Shards) {
             return stopped("the shards", &e, false);
         }
-        let go_on = &go_on;
         let mut failed: Vec<(String, String)> = std::thread::scope(|s| {
             let shards = plans.iter().filter(|p| p.group.is_some());
             let asked: Vec<_> = shards.map(|p| (p, s.spawn(move || go_on(p)))).collect();
@@ -519,7 +538,7 @@ impl Cluster {
             }
         };
         told.databases.iter_mut().for_each(name);
-        told.copies.iter_mut().map(|c| &mut c.db).for_each(name);
+        told.copies.iter_mut().map(|c| &mut c.db).chain(told.waited_for.iter_mut().map(|(db, _)| db)).for_each(name);
         told
     }
 

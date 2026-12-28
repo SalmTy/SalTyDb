@@ -94,7 +94,7 @@ fn nothing_acknowledged_to_the_last_moment_is_lost() {
         });
         // (However long a busy machine takes for the first ones.)
         wait_for(|| sent.load(Ordering::Acquire) > 10);
-        let went = cluster.go_on_alone(DB, None, &lost_b(), false, "admin");
+        let went = cluster.go_on_alone(DB, None, &lost_b(), (false, &[]), "admin");
         over.store(true, Ordering::Release);
         let went = went.unwrap();
         let acknowledged = sends.join().unwrap();
@@ -123,18 +123,18 @@ fn a_member_alone_gives_the_other_no_vote() {
     let dir = tempfile::tempdir().unwrap();
     let (registry, cluster) = one_of_two_members(dir.path());
     cluster.stop_before(Some(LossStep::Write));
-    assert!(cluster.go_on_alone(DB, None, &lost_b(), false, "admin").is_err());
+    assert!(cluster.go_on_alone(DB, None, &lost_b(), (false, &[]), "admin").is_err());
     cluster.stop_before(None);
     let raft = cluster.raft(DB, None).unwrap();
     let members = || raft.metrics().borrow_watched().membership_config.membership().get_joint_config().clone();
     assert_eq!(members(), [BTreeSet::from([1, 2])]);
     wait_for(|| asks_for_a_vote(&cluster, 9, id(1, 1)));
-    cluster.go_on_alone(DB, None, &lost_b(), false, "admin").unwrap();
+    cluster.go_on_alone(DB, None, &lost_b(), (false, &[]), "admin").unwrap();
     let own = log_of(&cluster).log_id_at(2).unwrap().unwrap();
     assert_eq!((members(), own.leader_id.term), (vec![BTreeSet::from([1])], 10));
     // (Once more: nothing is written again.)
     let last = log_of(&cluster).last();
-    cluster.go_on_alone(DB, None, &lost_b(), false, "admin").unwrap();
+    cluster.go_on_alone(DB, None, &lost_b(), (false, &[]), "admin").unwrap();
     assert_eq!(log_of(&cluster).last(), last);
     // (A later vote is noted, and not given.)
     let until = Instant::now() + Duration::from_millis(1200);

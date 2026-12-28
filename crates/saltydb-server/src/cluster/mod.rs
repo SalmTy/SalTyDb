@@ -330,6 +330,9 @@ enum Msg {
         lost: LostNode,
         /// The copy may lack the last changes that were acknowledged.
         may_lack: bool,
+        /// Where it is a catalog's: the shards whose copies there may.
+        #[serde(default)]
+        doubted: Vec<u32>,
         /// Who asked for it, through which node.
         by: String,
     },
@@ -728,9 +731,9 @@ pub struct Cluster {
     /// See `hold_messages`.
     #[cfg(feature = "test-support")]
     messages_held: Mutex<BTreeSet<Group>>,
-    /// See `hold_catalog_commits`.
+    /// See `hold_commits`.
     #[cfg(feature = "test-support")]
-    catalog_commits_held: AtomicBool,
+    commits_held: Mutex<BTreeSet<Group>>,
     /// Per group this node follows: when the leader last wrote to it, and
     /// the log position the leader had committed then.
     contact: Mutex<HashMap<(String, Group), (Instant, u64)>>,
@@ -899,7 +902,7 @@ impl Cluster {
             #[cfg(feature = "test-support")]
             messages_held: Mutex::default(),
             #[cfg(feature = "test-support")]
-            catalog_commits_held: AtomicBool::new(false),
+            commits_held: Mutex::default(),
             contact: Mutex::new(HashMap::new()),
             tls: std::sync::OnceLock::new(),
             #[cfg(feature = "test-support")]
@@ -1039,7 +1042,18 @@ impl Cluster {
     /// before the others hear what it committed).
     #[cfg(feature = "test-support")]
     pub fn hold_catalog_commits(&self, held: bool) {
-        self.catalog_commits_held.store(held, Ordering::Release);
+        self.hold_commits(None, held);
+    }
+
+    /// `hold_catalog_commits` for any group (in any database).
+    #[cfg(feature = "test-support")]
+    pub fn hold_commits(&self, group: Group, held: bool) {
+        let mut groups = self.commits_held.lock();
+        if held {
+            groups.insert(group);
+        } else {
+            groups.remove(&group);
+        }
     }
 
     /// Holds `add_node` before a step, or lets it go (tests: another change
@@ -2247,6 +2261,8 @@ mod founding_tests;
 mod lost_back_tests;
 #[cfg(test)]
 mod lost_late_tests;
+#[cfg(test)]
+mod lost_moves_tests;
 #[cfg(test)]
 mod lost_refused_tests;
 #[cfg(test)]

@@ -834,7 +834,7 @@ pub(super) fn answer(cluster: &Cluster, msg: Msg, to: NodeId) -> Result<Msg> {
         Msg::Append { db, group, mut req } => {
             let raft = consensus(cluster, &db, group, to)?;
             #[cfg(feature = "test-support")]
-            if group.is_none() && cluster.catalog_commits_held.load(Ordering::Acquire) {
+            if cluster.commits_held.lock().contains(&group) {
                 req.leader_commit = None;
             }
             // Word from the leader only once the consensus has taken the
@@ -1084,8 +1084,8 @@ pub(super) fn answer(cluster: &Cluster, msg: Msg, to: NodeId) -> Result<Msg> {
             Msg::Looked(cluster.look_for(number, &name, &addresses, Duration::from_millis(for_ms)))
         }
         Msg::CopiesLeft => Msg::CopiesAre(Box::new(cluster.copies_here())),
-        Msg::GoOn { db, group, lost, may_lack, by } => {
-            Msg::WentOn(cluster.go_on_alone(&db, group, &lost, may_lack, &by)?)
+        Msg::GoOn { db, group, lost, may_lack, doubted, by } => {
+            Msg::WentOn(cluster.go_on_alone(&db, group, &lost, (may_lack, &doubted), &by)?)
         }
         other => return Err(io_err(format!("unexpected request {}", other.kind()))),
     })

@@ -109,11 +109,11 @@ fn a_node_that_is_back_at_the_last_moment_is_not_lost() {
         by: "admin".into(),
         mark: 1,
     };
-    let e = cluster(a).go_on_alone("P", None, &record, true, "admin").unwrap_err().to_string();
+    let e = cluster(a).go_on_alone("P", None, &record, (true, &[]), "admin").unwrap_err().to_string();
     assert!(e.contains("node b is there"), "{e}");
     assert!(!cluster(a).is_lost(2) && !cluster(b).is_out());
     // (A shard goes on alone by the catalog's word only.)
-    let e = cluster(a).go_on_alone("P", Some(0), &record, true, "admin").unwrap_err().to_string();
+    let e = cluster(a).go_on_alone("P", Some(0), &record, (true, &[]), "admin").unwrap_err().to_string();
     assert!(e.contains("does not say yet that node b is lost"), "{e}");
     wait_served(&[a, b], &["P"]);
     (0..3).for_each(|k| write(b, "P", &format!("K{k}"), 8.0));

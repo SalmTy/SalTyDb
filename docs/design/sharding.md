@@ -766,6 +766,17 @@ entries under one id. The entry's term is above any L can have logged in: every 
 needed S's vote. So S refuses L its vote by the logs alone, whatever becomes of the bar. An append that
 is refused for a later vote begins again from 1. A crash leaves the entry whole or not at all.
 
+**What was under way.** A cube's move and a transaction over several shards are held by the shards'
+logs, and decided by the catalog's (see [Placement](#placement)), so they end as they do when any node
+dies: S finishes what the catalog decided, and has the catalog record an abort, after 30 s, of what
+it did not. A cube that was closed for a move takes writes again by then, on the shard the
+catalog has it on. One thing needs more: the catalog on S cannot apply a cube's switch before S's
+copy of the cube's new shard has the cells, and where L had them committed and S was not told, that
+shard has them applied only once it goes on alone. So such a shard does not wait for the catalog to
+have *applied* the record of the loss: that it is committed in S's log is enough (or, in a cluster of
+two, that S is all the catalog has, and L barred). It is told so while the loss is being recorded, or
+goes on together with S's catalog.
+
 **The bar.** `ClusterMembership.lost` lists the nodes declared lost, each with who, when and a random
 mark, and only grows: the catalog refuses a membership that forgets one or has its number among the
 nodes. Before a catalog without a majority can record it, the bar is in `raft/node` of S's folders. A
@@ -793,7 +804,7 @@ crash, through any node.
 | **The decision**, after one more look. A catalog without a majority (a cluster of two): the bar in S's folder. Else: the record in the first catalog, which a majority takes | L barred |
 | Catalogs without a majority go on alone, one after the other | some do; L barred |
 | The cluster without L, L among the lost, each shard that goes on alone placed on its S: recorded in every catalog | the newest record counts, and the others are brought level. (Where no answer to the first record comes, the nodes are asked for 5 s whether one knows L as barred; if none does, the answer is that it is not known) |
-| Those shards go on, each on its S, which does it only once its own catalog says that L is lost | the rest stands still as before |
+| Those shards go on, each on its S, which does it only once its own catalog says that L is lost, by an entry that is committed there | the rest stands still as before |
 | Every group gets its members, as after any change of the nodes | finished |
 
 Of three nodes or more a majority of the catalog records the loss, so two sides cannot both do it. In

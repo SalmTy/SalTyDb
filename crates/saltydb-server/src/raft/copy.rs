@@ -141,7 +141,13 @@ impl LogStore {
     /// The last record of the cluster's nodes after entry `after` of a
     /// catalog's log, committed or not.
     pub fn nodes_after(&self, after: u64) -> std::io::Result<Option<ClusterMembership>> {
-        let last = self.last().map_or(0, |l| l.index);
+        self.nodes_between(after, u64::MAX)
+    }
+
+    /// The last record of the cluster's nodes after entry `after` of a
+    /// catalog's log and up to `upto`.
+    pub fn nodes_between(&self, after: u64, upto: u64) -> std::io::Result<Option<ClusterMembership>> {
+        let last = self.last().map_or(0, |l| l.index).min(upto);
         let mut found = None;
         for index in after + 1..=last {
             for e in self.read_range(index, index + 1)? {

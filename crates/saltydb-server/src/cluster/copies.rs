@@ -91,6 +91,10 @@ pub(super) struct Copies {
     /// How many seconds ago it heard from each number last.
     pub(super) heard: BTreeMap<NodeId, u64>,
     pub(super) lost: Vec<LostNode>,
+    /// The shards whose copy there the catalog there waits for: it cannot
+    /// apply the move of a cube before that copy has the cube's cells.
+    #[serde(default)]
+    pub(super) waited_for: Vec<(String, u32)>,
 }
 
 /// Something found where a node that is said to be lost was looked for.
@@ -270,6 +274,8 @@ impl Cluster {
         let until = Instant::now() + LEASE_WAIT;
         for db in databases {
             told.databases.push(db.name().to_string());
+            let shards = db.applying_waits_for().into_iter().filter_map(|(group, _)| group);
+            told.waited_for.extend(shards.map(|s| (db.name().to_string(), s)));
             let started = self.places.lock().get(db.name()).map(|p| p.started.clone()).unwrap_or_default();
             told.copies.extend(started.into_iter().filter_map(|group| self.copy_here(&db, group, until)));
         }

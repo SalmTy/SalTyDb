@@ -167,6 +167,9 @@ pub(super) struct Shards {
     /// this node's catalog to reach the one it was taken with): the shard
     /// LSN and the catalog LSN it was taken at.
     pub(super) installing: Mutex<HashMap<u32, (u64, u64)>>,
+    /// What entries being applied wait for (see
+    /// [`Database::applying_waits_for`]).
+    pub(super) held_up: Mutex<Vec<(Option<u32>, u64)>>,
     /// Per shard: where its log last changed each cube, as this node applied
     /// it (see [`Shards::last_written`]).
     pub(super) written: Mutex<HashMap<u32, Written>>,
@@ -187,6 +190,18 @@ pub(super) struct Written {
     /// before this node was started, or came as a snapshot).
     unknown: u64,
     cubes: HashMap<NameKey, u64>,
+}
+
+/// See [`Shards::held_up`].
+pub(super) struct HeldUp<'a>(&'a Shards, (Option<u32>, u64));
+
+impl Drop for HeldUp<'_> {
+    fn drop(&mut self) {
+        let mut waits = self.0.held_up.lock();
+        if let Some(at) = waits.iter().position(|w| *w == self.1) {
+            waits.swap_remove(at);
+        }
+    }
 }
 
 /// Cubes [`Written`] keeps apart, a shard (names come and go).
@@ -251,6 +266,7 @@ impl Shards {
             finishing: Mutex::new(HashMap::new()),
             applying: Mutex::new(HashMap::new()),
             installing: Mutex::new(HashMap::new()),
+            held_up: Mutex::default(),
             written: Mutex::new(HashMap::new()),
             served_by_replica: AtomicU64::new(0),
         }
@@ -283,6 +299,12 @@ impl Shards {
         applying.insert(shard, before());
         drop(applying);
         Applying(self, shard)
+    }
+
+    /// Notes what an entry being applied waits for, until the guard goes.
+    pub(super) fn held_up(&self, of: Option<u32>, lsn: u64) -> HeldUp<'_> {
+        self.held_up.lock().push((of, lsn));
+        HeldUp(self, (of, lsn))
     }
 
     /// Entry `lsn` of `shard`, whose log stood at `before`, is about to

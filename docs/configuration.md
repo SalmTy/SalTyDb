@@ -395,7 +395,9 @@ which node.
 What becomes of changes that were under way: one that was answered with success is there. One that
 was answered `503` with "whether it was made is not known" may have been made after all, as after
 every change of a leader: read it back before it is sent again. What node b had taken and never
-passed on was never acknowledged, and is gone.
+passed on was never acknowledged, and is gone. A cube that was being moved to another shard is on the
+one or the other, whole. Where node b was making the move, or led one of the shards, the cube may take
+no writes for up to 30 seconds more, as may cubes a transaction over several shards was writing.
 
 Where another program has node b's address by now, the request is refused, as what answers there does
 not say who it is. Make the address unreachable from the nodes while the request runs.
