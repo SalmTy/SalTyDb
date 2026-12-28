@@ -51,10 +51,10 @@ pub(super) fn impersonate(
 mod tests {
     use super::*;
 
-    /// The requests of a session of an administrator who acts as a user go
-    /// through the memberships (all users' are) once for who acts and once
-    /// for the user, and again only once some have changed, whatever the
-    /// requests ask for; a token's requests share what is known.
+    /// The requests of a session of an administrator who acts as a user read
+    /// the memberships once for who acts and once for the user, and again
+    /// only once some have changed, whatever the requests ask for; a token's
+    /// requests share what is known.
     #[test]
     fn a_session_acting_as_a_user_reads_the_memberships_when_they_change() {
         let dir = tempfile::tempdir().unwrap();
@@ -78,7 +78,7 @@ mod tests {
         db.execute(vec![Op::CreateApiToken { user: "boss".into(), token }]).unwrap();
         let (sessions, jwks) = (Sessions::new(60), Jwks::default());
         // What a request is let in with, asked twice more as a request does
-        // for its changes, and the passes it took.
+        // for its changes, and how often groups were read for it.
         let ask = |with: &[(&'static str, String)]| {
             let mut headers = HeaderMap::new();
             for (name, value) in with {

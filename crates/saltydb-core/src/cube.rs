@@ -128,6 +128,8 @@ pub struct Cube {
     /// let go, in nanoseconds, less what reads of other cubes inside them
     /// took (see [`Cube::kept_cost`]).
     kept_cost_ns: AtomicU64,
+    /// Of the cube of memberships: who is in which group.
+    memberships: crate::security::KeptMemberships,
 }
 
 /// Cells read under one hold of a cube's cells' lock by
@@ -701,6 +703,7 @@ impl Cube {
             kernel_held: std::sync::atomic::AtomicBool::new(false),
             used_tick: AtomicU64::new(0),
             kept_cost_ns: AtomicU64::new(0),
+            memberships: Default::default(),
             shard: AtomicU32::new(0),
             commit: Mutex::new(()),
             owner: Mutex::new((0, None)),
@@ -1936,8 +1939,13 @@ impl Cube {
         self.used();
     }
 
+    /// Who is in which group, kept with the cube of memberships.
+    pub(crate) fn kept_memberships(&self) -> &crate::security::KeptMemberships {
+        &self.memberships
+    }
+
     /// The cube's caches were used now (see `used_tick`).
-    fn used(&self) {
+    pub(crate) fn used(&self) {
         let now = CACHE_TICK.load(Ordering::Relaxed);
         if self.used_tick.load(Ordering::Relaxed) != now {
             self.used_tick.store(now, Ordering::Relaxed);
@@ -1970,14 +1978,15 @@ impl Cube {
 
     /// About how many bytes the cube's caches hold: consolidations and rule
     /// totals kept (as last computed, to bring up to date, and by state),
-    /// slices and what rule kernels left (memory audit 1, 2, 8).
+    /// slices, what rule kernels left (memory audit 1, 2, 8), and of the
+    /// cube of memberships who is in which group.
     pub fn kept_bytes(&self) -> usize {
         self.kept_parts().iter().map(|(_, b)| b).sum()
     }
 
     /// What each kind of the cube's caches holds, in bytes (measurements).
     #[doc(hidden)]
-    pub fn kept_parts(&self) -> [(&'static str, usize); 8] {
+    pub fn kept_parts(&self) -> [(&'static str, usize); 9] {
         // (Worked out from the maps' capacities and the cube's arity, each
         // key a cell's coordinates: no entry is visited. A flat 90 bytes an
         // entry said 1.2 to 3.2 times what the caches held.)
@@ -1992,6 +2001,7 @@ impl Cube {
             ("slices", self.slices.lock().bytes(arity)),
             ("kernel cells", crate::rules::kept_cells_bytes(&self.kernel_cells.lock(), arity)),
             ("rule leaves", crate::rules::kept_leaves_bytes(self.instance)),
+            ("memberships", self.memberships.bytes()),
         ]
     }
 
@@ -2009,6 +2019,7 @@ impl Cube {
         *self.slices.lock() = crate::slice::SliceCache::default();
         *self.kernel_cells.lock() = None;
         crate::rules::drop_kept_leaves(self.instance);
+        self.memberships.clear();
         self.kept_cost_ns.store(0, Ordering::Relaxed);
     }
 

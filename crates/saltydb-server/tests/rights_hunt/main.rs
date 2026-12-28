@@ -12,6 +12,7 @@ mod groups;
 mod hidden;
 mod kit;
 mod meeting;
+mod next_request;
 mod objects;
 mod queries;
 mod roles;

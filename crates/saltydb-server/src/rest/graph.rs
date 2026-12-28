@@ -957,14 +957,7 @@ impl Node {
             }
             // (The users a group has, as `Users` lists them: all of them to
             // those who manage security, oneself to everybody else.)
-            (Node::Group(g), "users") => Nav::Many(
-                model
-                    .users()
-                    .filter(|u| who.can_manage_security() || u.name.eq_ignore_ascii_case(&who.user))
-                    .filter_map(|u| user_node(model, &u.name))
-                    .filter(|n| matches!(n, Node::User(u, gs, _) if groups_shown(&who, u, gs).iter().any(|x| x.eq_ignore_ascii_case(g))))
-                    .collect(),
-            ),
+            (Node::Group(g), "users") => Nav::Many(users_of(model, &who, g)),
             (Node::Hierarchy(d, h), "elements") => {
                 let shared: Arc<str> = h.as_str().into();
                 Nav::Many(
@@ -1702,12 +1695,17 @@ pub(super) fn root_nav(model: &Model, prop: &str) -> Option<(&'static str, Vec<N
         )),
         "users" => Some((
             "Users",
-            model
-                .users()
-                .filter(|u| p.can_manage_security() || u.name.eq_ignore_ascii_case(&p.user))
-                .map(|u| user_node(model, &u.name))
-                .collect::<Option<Vec<_>>>()
-                .unwrap_or_default(),
+            match p.can_manage_security() {
+                true => {
+                    let members = p.memberships(model);
+                    model.users().map(|u| user_among(model, u, &members)).collect()
+                }
+                false => model
+                    .users()
+                    .filter(|u| u.name.eq_ignore_ascii_case(&p.user))
+                    .filter_map(|u| user_node(model, &u.name))
+                    .collect(),
+            },
         )),
         "groups" => Some(("Groups", group_names(model).into_iter().map(Node::Group).collect())),
         _ => None,
@@ -1792,6 +1790,46 @@ pub(super) fn user_node(model: &Model, name: &str) -> Option<Node> {
     let (groups, admin) =
         saltydb_core::security::Principal::for_user(model, &info.name).map(|p| (p.groups, p.admin)).unwrap_or_default();
     Some(Node::User(Box::new(info), groups, admin))
+}
+
+/// The same of one of many, with who is in which group.
+fn user_among(
+    model: &Model,
+    info: &saltydb_core::security::UserInfo,
+    members: &saltydb_core::security::Memberships,
+) -> Node {
+    let who = saltydb_core::security::Principal::among(model, &info.name, members);
+    let (groups, admin) = who.map(|p| (p.groups, p.admin)).unwrap_or_default();
+    Node::User(Box::new(info.clone()), groups, admin)
+}
+
+/// The users in a group `who` sees, in the order `Users` lists them: only
+/// those who are in it are looked at, whatever the other groups have.
+fn users_of(model: &Model, who: &saltydb_core::security::Principal, group: &str) -> Vec<Node> {
+    use saltydb_core::security::{group_id, CLIENTS};
+    let shown = |n: &Node| {
+        matches!(n, Node::User(u, groups, _)
+            if groups_shown(who, u, groups).iter().any(|g| g.eq_ignore_ascii_case(group)))
+    };
+    if !who.can_manage_security() {
+        let own = model.users().filter(|u| own(who, u));
+        return own.filter_map(|u| user_node(model, &u.name)).filter(shown).collect();
+    }
+    let members = who.memberships(model);
+    let mut places: Vec<usize> = match (group_id(model, group), model.dimension(CLIENTS)) {
+        (Some(id), Ok(clients)) => {
+            let named = members.users_in(id).filter(|u| clients.element(*u).is_some());
+            named.filter_map(|u| model.user_place(clients.element_name(u))).collect()
+        }
+        // (No element of that name to go by: every user is looked at.)
+        _ => (0..model.users().count()).collect(),
+    };
+    // (Whoever asks is in the groups of their provider's token too.)
+    places.extend(model.user_place(&who.user));
+    places.sort_unstable();
+    places.dedup();
+    let users = places.into_iter().filter_map(|at| model.user_at(at));
+    users.map(|u| user_among(model, u, &members)).filter(shown).collect()
 }
 
 /// The edge a key names by its two elements (`Edges(ParentName='p',

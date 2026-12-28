@@ -337,6 +337,16 @@ impl Model {
         crate::name::with_key(name, |k| self.users.get(k))
     }
 
+    /// Where a user is among `users`.
+    pub fn user_place(&self, name: &str) -> Option<usize> {
+        crate::name::with_key(name, |k| self.users.get_index_of(k))
+    }
+
+    /// The user at a place among `users`.
+    pub fn user_at(&self, place: usize) -> Option<&crate::security::UserInfo> {
+        self.users.get_index(place).map(|(_, u)| u)
+    }
+
     /// The user an application token (by its hash) belongs to, and the token.
     pub fn token(&self, hash: &str) -> Option<(&crate::security::UserInfo, &crate::security::ApiToken)> {
         self.users.values().find_map(|u| u.tokens.iter().find(|t| t.hash == hash).map(|t| (u, t)))

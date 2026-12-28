@@ -1234,3 +1234,99 @@ fn the_users_a_user_sees_are_the_same_at_every_node() {
     set("u", "pw");
     assert_eq!([listed(0), listed(1), listed(0)], [0; 3], "a right that cannot be told is none");
 }
+
+/// A membership and a right given or taken away count at the next request
+/// at either node once its catalog has them, by a session, a password and
+/// an application token, whatever each node kept of what it was asked
+/// before.
+#[test]
+fn a_membership_or_a_right_taken_away_counts_at_every_node() {
+    let cl = model_of(true);
+    let post = |path: &str, body: Value| cl.n(0).ok(E, "POST", path, body);
+    let over = |cube: &str, dimensions: &[&str]| {
+        let binds: Vec<String> = dimensions.iter().map(|d| format!("Dimensions('{d}')")).collect();
+        post("Cubes", json!({ "Name": cube, "Dimensions@odata.bind": binds }));
+    };
+    for g in ["G", "H"] {
+        post("Groups", json!({ "Name": g }));
+    }
+    post("Users", json!({ "Name": "u", "Password": "pw", "Groups@odata.bind": ["Groups('G')", "Groups('H')"] }));
+    over("}ElementSecurity_R", &["R", "}Groups"]);
+    over("}CellSecurity_C0", &["R", "M", "}Groups"]);
+    let write = |n: usize, cube: &str, at: &[&str], value: &str| {
+        let updates = json!({ "Updates": [{ "Tuple": at, "Value": value }] });
+        cl.n(n).ok(E, "POST", &format!("Cubes('{cube}')/{SCHEMA_ALIAS}.UpdateCells"), updates);
+        cl.settle();
+    };
+    for r in ["Tot", "r1", "r2"] {
+        write(0, "}ElementSecurity_R", &[r, "G"], "READ");
+    }
+    write(0, "}ElementSecurity_R", &["r3", "H"], "READ");
+    cl.nodes.iter().for_each(|n| *n.as_user.lock().unwrap() = Some(("u".into(), "pw".into())));
+    let token = cl.n(0).ok(E, "POST", "ActiveUser/saltydb.CreateApiToken", json!({ "Name": "t" }));
+    let token = format!("Bearer {}", token["Token"].as_str().unwrap());
+    cl.settle();
+    let password = basic("u", "pw");
+    // (A session is a node's own.)
+    let cookies: Vec<String> = cl
+        .nodes
+        .iter()
+        .map(|n| {
+            let url = format!("{}/{E}/api/v1/Configuration", n.origin);
+            let r = http::send("GET", &url, &[("Authorization", &password)], None).unwrap();
+            r.header("Set-Cookie").unwrap().split(';').next().unwrap().to_string()
+        })
+        .collect();
+    let asked = |want: &[(&str, Option<i64>)], what: &str| {
+        for (i, n) in cl.nodes.iter().enumerate() {
+            let url = format!(
+                "{}/{E}/api/v1/ExecuteMDX?$expand=Axes($expand=Tuples($expand=Members($select=Name))),Cells($select=Value)",
+                n.origin
+            );
+            let body = json!({ "MDX": "SELECT {[M].[M].[v]} ON 0, {[R].[R].Members} ON 1 FROM [C0]" }).to_string();
+            let (cookie, token) = (("Cookie", &cookies[i]), ("Authorization", &token));
+            let roads = [cookie, token, cookie, token, cookie, ("Authorization", &password)];
+            for (k, (header, value)) in roads.iter().enumerate() {
+                let headers = [("Content-Type", "application/json"), (*header, value.as_str())];
+                let r = http::send("POST", &url, &headers, Some(body.as_bytes())).unwrap();
+                let v: Value = serde_json::from_str(&r.into_string().unwrap()).unwrap();
+                let rows = v["Axes"][1]["Tuples"].as_array().unwrap_or_else(|| panic!("{what}: {v}"));
+                let rows = rows.iter().map(|t| t["Members"][0]["Name"].as_str().unwrap());
+                let cells = v["Cells"].as_array().unwrap().iter().map(|c| c["Value"].as_f64().map(|n| n as i64));
+                let mut got: Vec<(&str, Option<i64>)> = rows.zip(cells).collect();
+                got.sort_unstable();
+                assert_eq!(got, want, "{what}: node {}, request {k}", IDS[i]);
+            }
+        }
+    };
+    let all = |r3: bool, hidden: &str| {
+        let mut rows = vec![("Tot", Some(6)), ("r1", Some(1)), ("r2", Some(2)), ("r3", Some(3))];
+        rows.retain(|(r, _)| r3 || *r != "r3");
+        rows.iter_mut().filter(|(r, _)| *r == hidden).for_each(|(_, v)| *v = None);
+        rows
+    };
+    asked(&all(true, ""), "in both groups");
+    let as_admin = |f: &dyn Fn()| {
+        let set = |who: (&str, &str)| {
+            cl.nodes.iter().for_each(|n| *n.as_user.lock().unwrap() = Some((who.0.into(), who.1.into())));
+        };
+        set(("admin", ADMIN_PASSWORD));
+        f();
+        set(("u", "pw"));
+    };
+    for n in [0, 1] {
+        as_admin(&|| write(n, "}ClientGroups", &["u", "H"], ""));
+        asked(&all(false, ""), "out of H");
+        as_admin(&|| write(n, "}CellSecurity_C0", &["r2", "v", "G"], "NONE"));
+        asked(&all(false, "r2"), "a cell taken away");
+        as_admin(&|| write(1 - n, "}ClientGroups", &["u", "H"], "H"));
+        asked(&all(true, "r2"), "in H again");
+        as_admin(&|| write(1 - n, "}CellSecurity_C0", &["r2", "v", "H"], "READ"));
+        asked(&all(true, ""), "the cell given by H");
+        as_admin(&|| {
+            write(n, "}CellSecurity_C0", &["r2", "v", "G"], "");
+            write(n, "}CellSecurity_C0", &["r2", "v", "H"], "");
+        });
+        asked(&all(true, ""), "nothing said of it");
+    }
+}

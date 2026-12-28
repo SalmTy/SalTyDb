@@ -160,9 +160,7 @@ fn check_administrators(registry: &Registry) -> Result<(), String> {
     for db in registry.databases() {
         let security = saltydb_server::config::security(db);
         let model = db.model();
-        let any_admin = model.users().any(|u| {
-            u.enabled && saltydb_core::security::Principal::for_user(&model, &u.name).is_some_and(|p| p.admin)
-        });
+        let any_admin = saltydb_server::auth::any_administrator(&model);
         // (The first password serves only while there is no administrator:
         // kept in the file afterwards, it is a password for nothing that
         // anyone who reads the file still learns.)

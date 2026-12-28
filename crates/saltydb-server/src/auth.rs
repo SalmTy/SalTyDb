@@ -13,7 +13,7 @@ use argon2::Argon2;
 use axum::http::HeaderMap;
 use base64::Engine;
 use parking_lot::{Mutex, RwLock};
-use saltydb_core::security::{Principal, ADMIN, SECURITY_ADMIN};
+use saltydb_core::security::{Memberships, Principal, ADMIN, SECURITY_ADMIN};
 use saltydb_core::{Database, Op};
 
 use crate::config::SecurityMode;
@@ -38,7 +38,7 @@ pub struct Identity {
     pub given: Vec<String>,
 }
 
-/// A user with their groups: a pass over the memberships of all users.
+/// A user with their groups, as the memberships are now.
 fn principal_of(model: &saltydb_core::Model, user: &str) -> Option<Principal> {
     #[cfg(test)]
     MEMBERSHIPS_READ.with(|n| n.set(n.get() + 1));
@@ -678,8 +678,15 @@ pub fn judge_accounts_days_ahead(days: u64) {
 /// never disabled or locked out by a rule of the configuration (nobody
 /// could enable it again).
 fn only_administrator(model: &saltydb_core::Model, user: &str) -> bool {
-    let administers = |name: &str| principal_of(model, name).is_some_and(|p| p.admin);
+    let members = Memberships::of(model);
+    let administers = |name: &str| Principal::among(model, name, &members).is_some_and(|p| p.admin);
     administers(user) && !model.users().any(|u| u.enabled && !u.name.eq_ignore_ascii_case(user) && administers(&u.name))
+}
+
+/// Whether an enabled user is an administrator.
+pub fn any_administrator(model: &saltydb_core::Model) -> bool {
+    let members = Memberships::of(model);
+    model.users().any(|u| u.enabled && Principal::among(model, &u.name, &members).is_some_and(|p| p.admin))
 }
 
 /// Whether an account whose credentials were right may sign in, by
@@ -815,8 +822,7 @@ thread_local! {
     /// The password checks made on this thread (tests count them: a check
     /// spent where no password is compared takes the time one takes).
     static CHECKS_SPENT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    /// The passes over all memberships made on this thread to read a
-    /// user's groups.
+    /// How often a user's groups were read on this thread.
     static MEMBERSHIPS_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -1522,7 +1528,7 @@ fn basic(db: &Arc<Database>, value: &str, peer: Option<std::net::IpAddr>) -> Opt
         // until the first one signed in.)
         None if user.eq_ignore_ascii_case(&cfg.admin_user)
             && is_first_password(cfg, password)
-            && !model.users().any(|u| u.enabled && principal_of(&model, &u.name).is_some_and(|p| p.admin)) =>
+            && !any_administrator(&model) =>
         {
             let ops = vec![Op::CreateUser {
                 name: cfg.admin_user.clone(),

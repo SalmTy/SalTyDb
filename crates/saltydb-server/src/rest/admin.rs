@@ -80,10 +80,12 @@ pub(super) fn access_review(model: &Model) -> R<Reply> {
         Value::Object(held)
     };
     let model_objects = |n: &&str| !n.starts_with('}');
+    let members = p.memberships(model);
     let users: Vec<Value> = model
         .users()
         .map(|u| {
-            let who = Principal::for_user(model, &u.name).unwrap_or_else(|| Principal::new(u.name.clone(), Vec::new(), false));
+            let who = Principal::among(model, &u.name, &members);
+            let who = who.unwrap_or_else(|| Principal::new(u.name.clone(), Vec::new(), false));
             let who = who.beside(&p);
             // (The configured administrator is one outside `ADMIN` too.)
             let roles: Vec<&str> = security::DEFAULT_GROUPS

@@ -33,8 +33,8 @@ pub struct Means {
 
 /// What the groups of who acts, and of the user, were read from when they
 /// were last found to allow it: shared by the requests of a session, whose
-/// memberships are read (all users' are gone through for it) only once some
-/// have changed. No part of what was signed in with.
+/// memberships are read only once some have changed. No part of what was
+/// signed in with.
 #[derive(Debug, Clone, Default)]
 pub(super) struct Found(Arc<Mutex<Option<Stamp>>>);
 

@@ -607,7 +607,9 @@ pub(crate) fn check_ops(model: &Model, p: &saltydb_core::security::Principal, op
     // password, tokens and account are an administrator's to change. (A
     // security administrator made itself one otherwise.)
     use saltydb_core::security::{is_admin_group, Principal};
-    let is_admin = |user: &str| Principal::for_user(model, user).is_some_and(|u| u.admin);
+    // (Of as many users as the request names, by one look at who is in
+    // which group.)
+    let is_admin = |user: &str| Principal::among(model, user, &p.memberships(model)).is_some_and(|u| u.admin);
     let admins_only = || Error::denied(Denial::NoAdmin);
     // A publish: as the writes and the discard it needs rights for.
     let published = crate::sandbox::checked_as(model, ops);

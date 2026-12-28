@@ -577,6 +577,15 @@ caller's identity and is filtered the same way on the node that runs it.
 Security cubes and memberships are catalog data. In a cluster every node holds them, and they go
 through the catalog consensus group.
 
+What a request needs to know of them is worked out from their cells as they are when it asks, and
+kept, as other results are, only for as long as the cube has not been written: a membership or a
+right given or taken away counts at the next request, by whatever the user signs in with. Who is in
+which group is read in one pass for a listing of users or groups and for the access review. For
+sessions and tokens, which ask about one user each, it is kept with `}ClientGroups` from the second
+question after a change on. It holds the ids of users and groups alone: who is an administrator by
+name (`Security.AdminUser`) and the groups a provider's token names are added at each request, and
+are kept for nobody.
+
 ## Requests from web pages
 
 A browser sends a page's requests with its visitor's session, and reaches a server on the

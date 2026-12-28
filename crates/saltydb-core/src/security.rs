@@ -44,9 +44,12 @@ use crate::model::Model;
 use crate::name::NameKey;
 use crate::value::CellValue;
 
+mod memberships;
 mod passwords;
 mod shape;
 pub mod work;
+pub(crate) use memberships::KeptMemberships;
+pub use memberships::Memberships;
 pub use passwords::common_password;
 pub(crate) use shape::warn_of_misshapen;
 pub use shape::{keep_shape, misshapen_cubes};
@@ -199,9 +202,14 @@ pub fn builtin_group_named(model: &Model, name: &str) -> Option<&'static str> {
 /// `}Groups` names an alias): for names that come from outside, as an
 /// identity provider's groups do.
 pub fn group_named<'m>(model: &'m Model, name: &str) -> Option<&'m str> {
+    Some(model.dimension(GROUPS).ok()?.element_name(group_id(model, name)?))
+}
+
+/// The same group, as an element of `}Groups`.
+pub fn group_id(model: &Model, name: &str) -> Option<ElementId> {
     let groups = model.dimension(GROUPS).ok()?;
     let id = groups.try_lookup_in(groups.default_hierarchy()?, name)?;
-    Some(groups.element_name(id)).filter(|n| crate::name::names_equal(n, name))
+    Some(id).filter(|id| crate::name::names_equal(groups.element_name(*id), name))
 }
 
 /// Whether a name means the group `ADMIN` in a model (see
@@ -631,6 +639,9 @@ pub struct Principal {
     /// The user's groups as elements of `}Groups`, for the `}Groups`
     /// dimension they were looked up in (by its address).
     group_ids: RefCell<Option<(usize, std::sync::Arc<[ElementId]>)>>,
+    /// Who is in which group, and the cube and its version that was read
+    /// from (see `memberships`).
+    members: RefCell<Option<((u64, u64), std::sync::Arc<Memberships>)>>,
     /// What is known of the user's cell rights per cell security cube (by
     /// its address), between one asker and the next: a query masks cells
     /// by them, the server then marks the cellset's cells by them, a write
@@ -846,6 +857,7 @@ impl Principal {
             chores: Default::default(),
             counted: RefCell::new(Vec::new()),
             group_ids: RefCell::new(None),
+            members: RefCell::new(None),
             cell_rights: RefCell::new(Vec::new()),
             home: None,
             asked: Default::default(),
@@ -889,24 +901,45 @@ impl Principal {
     /// came with a name that is another user's alias, from an identity
     /// provider or from a database whose users are trusted, was that user.)
     pub fn for_user(model: &Model, user: &str) -> Option<Principal> {
+        let (id, name) = Self::found(model, user)?;
+        Some(Self::member(model, name, memberships::groups_of(model, id)))
+    }
+
+    /// The same of a user among those asked about: the groups from
+    /// `members`, who is in which.
+    pub fn among(model: &Model, user: &str, members: &Memberships) -> Option<Principal> {
+        let (id, name) = Self::found(model, user)?;
+        Some(Self::member(model, name, members.groups_of(id).collect()))
+    }
+
+    /// Who is in which group, for a request that asks about many users: gone
+    /// through once for each version of the memberships it finds.
+    pub fn memberships(&self, model: &Model) -> std::sync::Arc<Memberships> {
+        let Ok(cube) = model.cube(CLIENT_GROUPS) else { return Default::default() };
+        // (Before they are read: they are as new as that at least.)
+        let at = (cube.instance(), cube.read_version());
+        if let Some((of, members)) = &*self.members.borrow() {
+            if *of == at {
+                return members.clone();
+            }
+        }
+        let members = Memberships::of(model);
+        *self.members.borrow_mut() = Some((at, members.clone()));
+        members
+    }
+
+    /// The user of a name among `}Clients`, and the name as it is there.
+    fn found(model: &Model, user: &str) -> Option<(ElementId, String)> {
         let clients = model.dimension(CLIENTS).ok()?;
         let uid = clients.lookup_default(user)?;
         let name = clients.element_name(uid).to_string();
-        if !crate::name::names_equal(&name, user) {
-            return None;
-        }
+        crate::name::names_equal(&name, user).then_some((uid, name))
+    }
+
+    /// A user in the groups of these ids: those the model has, in its order.
+    fn member(model: &Model, name: String, mut ids: Vec<ElementId>) -> Principal {
         let mut groups = Vec::new();
-        if let (Ok(cube), Ok(gdim)) = (model.cube(CLIENT_GROUPS), model.dimension(GROUPS)) {
-            // Only the user's stored memberships (models can have thousands of
-            // groups), in group order.
-            let mut ids = Vec::new();
-            cube.with_store(|store| {
-                store.for_each_text(|k, v| {
-                    if k[0] == uid && !v.trim().is_empty() {
-                        ids.push(k[1]);
-                    }
-                });
-            });
+        if let Ok(gdim) = model.dimension(GROUPS) {
             if let Some(gh) = gdim.default_hierarchy() {
                 ids.sort_by_key(|g| gh.index_of(*g).unwrap_or(usize::MAX));
             }
@@ -918,7 +951,7 @@ impl Principal {
         // reference server's built-in `Admin` is outside `ADMIN` (a
         // writer of `}ClientGroups` may empty `ADMIN`).
         let admin = groups.iter().any(|g| crate::name::names_equal(g, ADMIN)) || model.is_admin_user(&name);
-        Some(Principal::new(name, groups, admin))
+        Principal::new(name, groups, admin)
     }
 
     pub fn in_group(&self, group: &str) -> bool {
