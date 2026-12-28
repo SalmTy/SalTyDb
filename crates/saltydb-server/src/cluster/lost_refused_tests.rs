@@ -243,7 +243,7 @@ fn only_a_full_administrator_declares_a_node_lost_and_says_so() {
         security.mode = crate::config::SecurityMode::Basic;
         security.admin_password = "first-password".into();
         let served = serve(&cfg);
-        served.registry.start_cluster().unwrap();
+        crate::testkit::once_free(|| served.registry.start_cluster()).unwrap();
         cluster(&served.registry).look_for_only(Some(Duration::from_millis(300)));
         served
     };

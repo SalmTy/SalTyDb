@@ -92,6 +92,7 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 - Clusters: a transaction over several shards that was aborted, as its node had stood still, and is then told to commit by that node is refused however many others were committed meanwhile. After more than 100,000 of them the abort was forgotten: the transaction's changes of the model were made without its cells, and it was answered as committed. The catalog keeps the latest 100,000 aborts beside the latest 100,000 commits.
 
 ### Faster
+- Tests: a node of a test that is started on a port somebody still has waits for it, for up to half a minute.
 - Tests: the memory a request's body takes is measured with a body of 17 MB: what the connection holds beside it is the same for any body, and was more than the test's margin for one of 9 MB on a busy machine.
 
 - Queries with large axes (crossjoins, zero-suppressed rows) no longer work out `DisplayInfo` and `DisplayInfoAbove` of every member: each is worked out for a request that shows it, once a cellset, and is that of the query. Since 0.9.0-beta.26 both were worked out for every axis, which made such queries 10 to 35% slower. Where they are shown, runs of leaves and an inner set repeated under every outer member take less work. (A query answered by another node of a cluster still works both out, to send them with the axes.)

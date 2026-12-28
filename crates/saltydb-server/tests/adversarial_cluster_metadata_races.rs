@@ -125,7 +125,7 @@ impl Cluster {
         let registry = Arc::new(Registry::open(&cfg).unwrap());
         let deadline = Instant::now() + Duration::from_secs(4);
         loop {
-            match registry.start_cluster() {
+            match saltydb_server::testkit::once_free(|| registry.start_cluster()) {
                 Ok(()) => break,
                 Err(e) if Instant::now() < deadline && e.to_string().contains("cannot bind") => {
                     std::thread::sleep(Duration::from_millis(50));
@@ -135,7 +135,7 @@ impl Cluster {
         }
         saltydb_server::testkit::node_started(&registry);
         let port = self.http_ports[me];
-        let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let listener = saltydb_server::testkit::listen(port);
         listener.set_nonblocking(true).unwrap();
         let reg = registry.clone();
         let server = self.rt.spawn(async move {

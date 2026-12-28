@@ -128,7 +128,9 @@ impl Cluster {
         let deadline = Instant::now() + Duration::from_secs(4);
         loop {
             let r = registry.clone();
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || r.start_cluster())) {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                saltydb_server::testkit::once_free(|| r.start_cluster())
+            })) {
                 Ok(Ok(())) => break,
                 Ok(Err(e)) if Instant::now() < deadline && e.to_string().contains("cannot bind") => {
                     std::thread::sleep(Duration::from_millis(50));
@@ -145,17 +147,7 @@ impl Cluster {
         }
         saltydb_server::testkit::node_started(&registry);
         let port = self.http_ports[me];
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let listener = loop {
-            match std::net::TcpListener::bind(("127.0.0.1", port)) {
-                Ok(l) => break l,
-                Err(e) if Instant::now() < deadline => {
-                    let _ = e;
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                Err(e) => panic!("cannot bind the HTTP port {port}: {e}"),
-            }
-        };
+        let listener = saltydb_server::testkit::listen(port);
         listener.set_nonblocking(true).unwrap();
         let reg = registry.clone();
         let server = self.rt.spawn(async move {

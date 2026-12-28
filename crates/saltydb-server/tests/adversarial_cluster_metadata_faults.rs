@@ -32,7 +32,7 @@ use saltydb_server::compat::SCHEMA_ALIAS;
 use saltydb_server::testkit::free_port;
 use saltydb_server::testkit::http::{self, Answered};
 use std::io::{Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{Shutdown, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -111,7 +111,7 @@ impl Drop for Live {
 impl Net {
     /// The relay in front of node `to`: listens on `port`, passes to `target`.
     fn relay(self: &Arc<Net>, to: usize, port: u16, target: u16) {
-        let listener = TcpListener::bind(("127.0.0.1", port)).expect("relay port");
+        let listener = saltydb_server::testkit::listen(port);
         listener.set_nonblocking(true).unwrap();
         let net = self.clone();
         std::thread::spawn(move || {
@@ -489,7 +489,7 @@ impl Fleet {
         let registry = Arc::new(Registry::open(&self.config(me)).unwrap());
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            match registry.start_cluster() {
+            match saltydb_server::testkit::once_free(|| registry.start_cluster()) {
                 Ok(()) => break,
                 Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
                 Err(e) => panic!("cannot start cluster node: {e}"),
@@ -498,14 +498,7 @@ impl Fleet {
         self.net.up[me].store(true, Ordering::SeqCst);
         saltydb_server::testkit::node_started(&registry);
         let port = self.http_ports[me];
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let listener = loop {
-            match TcpListener::bind(("127.0.0.1", port)) {
-                Ok(l) => break l,
-                Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
-                Err(e) => panic!("cannot bind the HTTP port {port}: {e}"),
-            }
-        };
+        let listener = saltydb_server::testkit::listen(port);
         listener.set_nonblocking(true).unwrap();
         let reg = registry.clone();
         let server = self.rt.spawn(async move {

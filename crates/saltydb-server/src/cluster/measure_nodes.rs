@@ -57,7 +57,7 @@ fn config(me: usize, dir: &Path, peer_ports: &[u16]) -> Config {
 
 fn start(rt: &tokio::runtime::Runtime, me: usize, dir: &Path, peer_ports: &[u16]) -> Node {
     let registry = Arc::new(Registry::open(&config(me, dir, peer_ports)).unwrap());
-    registry.start_cluster().unwrap();
+    crate::testkit::once_free(|| registry.start_cluster()).unwrap();
     crate::testkit::node_started(&registry);
     let listener = std::net::TcpListener::bind(("127.0.0.1", free_port())).unwrap();
     let port = listener.local_addr().unwrap().port();

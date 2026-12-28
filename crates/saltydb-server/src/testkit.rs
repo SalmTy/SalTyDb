@@ -96,6 +96,30 @@ pub fn serve_database(name: &str, dir: &Path, tune: impl FnOnce(&mut DatabaseCon
     serve(&Config { databases: vec![db], ..Config::default() })
 }
 
+/// What `bind` gives, asked again for up to half a minute while somebody has
+/// the port: the node that was stopped just before, whose sockets go a moment
+/// after it on a busy machine, or another program, a connection of which was
+/// given a port that a test's node is to come back to.
+pub fn once_free<T, E: std::fmt::Display>(mut bind: impl FnMut() -> Result<T, E>) -> Result<T, E> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    // (On Windows, elsewhere, and as a node's start says it.)
+    let taken = |e: &str| ["os error 10048", "os error 98", "cannot bind"].iter().any(|t| e.contains(t));
+    loop {
+        match bind() {
+            Err(e) if taken(&e.to_string()) && std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            done => return done,
+        }
+    }
+}
+
+/// Listens on a port of this machine, once nobody else does (see
+/// [`once_free`]).
+pub fn listen(port: u16) -> TcpListener {
+    once_free(|| TcpListener::bind(("127.0.0.1", port))).unwrap_or_else(|e| panic!("cannot bind port {port}: {e}"))
+}
+
 /// A port nothing listens on at the moment, for what must be told a port
 /// before it binds one (the nodes of a cluster name each other's). Another
 /// program can take it before the test does: bind a listener and pass it

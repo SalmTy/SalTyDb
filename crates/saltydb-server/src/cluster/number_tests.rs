@@ -56,7 +56,7 @@ fn refused(cfg: &Config, dir: &Path) -> String {
 
 pub(super) fn started(cfg: &Config) -> Arc<Registry> {
     let registry = Arc::new(Registry::open(cfg).unwrap());
-    registry.start_cluster().unwrap();
+    crate::testkit::once_free(|| registry.start_cluster()).unwrap();
     registry
 }
 
@@ -111,6 +111,30 @@ fn one_nodes_folder(dir: &Path) -> std::path::PathBuf {
     drop((db, cluster));
     stopped(registry);
     p
+}
+
+/// A server of a test starts though the port it had is not free yet: the end
+/// of the one before is waited for, or what else has the port. (It failed the
+/// test: "cannot bind peer address".)
+#[test]
+fn a_test_waits_for_a_port_that_is_taken() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config("a", &["a"], &[("P", &dir.path().join("p"))]);
+    for node in [true, false] {
+        let port = crate::testkit::free_port();
+        let taken = crate::testkit::listen(port);
+        let mut cfg = cfg.clone();
+        cfg.cluster.as_mut().unwrap().listen = Some(format!("127.0.0.1:{port}"));
+        let end = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            drop(taken);
+        });
+        match node {
+            true => stopped(started(&cfg)),
+            false => drop(crate::testkit::listen(port)),
+        }
+        end.join().unwrap();
+    }
 }
 
 /// A node's number is the one its folders keep, whatever its list is by now.

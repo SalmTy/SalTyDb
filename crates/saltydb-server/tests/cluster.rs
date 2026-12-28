@@ -122,7 +122,7 @@ impl Cluster {
         // The previous incarnation's peer listener may still be releasing the port.
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            match registry.start_cluster() {
+            match saltydb_server::testkit::once_free(|| registry.start_cluster()) {
                 Ok(()) => break,
                 Err(e) if Instant::now() < deadline => {
                     let _ = e;
@@ -137,17 +137,7 @@ impl Cluster {
         // found nothing listening on a slow machine (the server bound its
         // port in a task of its own). A restarted node's previous socket
         // may still hold the port for a moment.
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let listener = loop {
-            match std::net::TcpListener::bind(("127.0.0.1", port)) {
-                Ok(l) => break l,
-                Err(e) if Instant::now() < deadline => {
-                    let _ = e;
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                Err(e) => panic!("cannot bind the HTTP port {port}: {e}"),
-            }
-        };
+        let listener = saltydb_server::testkit::listen(port);
         listener.set_nonblocking(true).unwrap();
         let reg = registry.clone();
         let server = self.rt.spawn(async move {

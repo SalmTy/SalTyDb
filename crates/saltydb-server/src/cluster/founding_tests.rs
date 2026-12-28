@@ -875,7 +875,7 @@ fn requests_for_a_database_not_served_yet_are_refused_before_a_sign_in() {
         (answer.code(), answer.header("set-cookie").is_some(), answer.into_string().unwrap())
     };
     let b = serve(&config("b"));
-    b.registry.start_cluster().unwrap();
+    crate::testkit::once_free(|| b.registry.start_cluster()).unwrap();
     let refused = |api: &str| {
         for (method, path, signed, body) in [
             ("GET", "Cubes", Some(signed.as_str()), ""),
@@ -893,11 +893,11 @@ fn requests_for_a_database_not_served_yet_are_refused_before_a_sign_in() {
     refused(&b.api());
     b.registry.shutdown();
     let a = serve(&config("a"));
-    a.registry.start_cluster().unwrap();
+    crate::testkit::once_free(|| a.registry.start_cluster()).unwrap();
     assert!(closed(&a.registry, "P").unwrap().contains("node b (127.0.0.1:"));
     refused(&a.api());
     let b = serve(&config("b"));
-    b.registry.start_cluster().unwrap();
+    crate::testkit::once_free(|| b.registry.start_cluster()).unwrap();
     for api in [a.api(), b.api()] {
         let serves = || ask(&api, "GET", "Cubes", Some(&signed), "").0 == 200;
         wait_long("the database served", serves, || said(&[&a.registry, &b.registry]));
@@ -918,7 +918,7 @@ fn no_chore_runs_while_the_database_is_not_served() {
     cfg.databases[0].processes.startup_chores = vec!["Often".into()];
     let served = serve(&cfg);
     let node = &served.registry;
-    node.start_cluster().unwrap();
+    crate::testkit::once_free(|| node.start_cluster()).unwrap();
     wait_led(&[node]);
     model(node, "P", 1);
     let post = |path: &str, body: &str| {
@@ -971,7 +971,7 @@ fn a_database_not_served_yet_is_not_read_through_another() {
     let nodes = Nodes::new(&["a"], 1);
     let served = serve(&nodes.listing("a", &["a"], "a", &["P", "Q"]));
     let node = &served.registry;
-    node.start_cluster().unwrap();
+    crate::testkit::once_free(|| node.start_cluster()).unwrap();
     for db in ["P", "Q"] {
         wait_long("a leader of every group", || led(&[node], db), || said(&[node]));
         model(node, db, 1);
@@ -1031,7 +1031,7 @@ fn a_query_sent_on_is_not_repeated_for_a_database_not_served_there() {
     use crate::testkit::{http, serve};
     let nodes = Nodes::new(&["a", "b"], 1);
     let [a, b] = ["a", "b"].map(|me| serve(&nodes.listing(me, &["a", "b"], "a", &["P", "Q"])));
-    [&b, &a].iter().for_each(|n| n.registry.start_cluster().unwrap());
+    [&b, &a].iter().for_each(|n| crate::testkit::once_free(|| n.registry.start_cluster()).unwrap());
     let all = [&a.registry, &b.registry];
     for db in ["P", "Q"] {
         wait_long("a leader of every group", || led(&all, db), || said(&all));
