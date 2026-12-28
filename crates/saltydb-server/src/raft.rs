@@ -666,8 +666,7 @@ pub(crate) fn leader(term: u64, node: NodeId) -> openraft::type_config::alias::C
     openraft::type_config::alias::CommittedLeaderIdOf::<TypeConfig> { term, node_id: node }
 }
 
-/// A command of one write of `ops` (tests).
-#[cfg(test)]
+/// A command of one write of `ops`, of no user.
 pub(crate) fn write_cmd(timestamp_us: u64, ops: Vec<Op>) -> Cmd {
     Cmd::Write(Change { timestamp_us, ops, shard: None, user: None })
 }

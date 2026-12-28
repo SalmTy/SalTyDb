@@ -777,6 +777,14 @@ have *applied* the record of the loss: that it is committed in S's log is enough
 two, that S is all the catalog has, and L barred). It is told so while the loss is being recorded, or
 goes on together with S's catalog.
 
+**Positions of a log that are gone.** The groups name positions of each other's logs: a switch the end
+of the cells in the new shard's log, a shard's entry the entry of the catalog it was made on. S applies
+neither before the other log is that far. All of these were committed, so they are in the log of
+whoever leads that group, unless it went on with a copy that lacked its last changes. Then nothing
+would ever come to those places, as writes wait for the catalog and the catalog for the shard. The leader of
+such a group fills its log up with empty entries as far as is waited for (`cluster/gaps.rs`; a
+warning in the event log says so). What was at those places is what the confirmation said may be missing.
+
 **The bar.** `ClusterMembership.lost` lists the nodes declared lost, each with who, when and a random
 mark, and only grows: the catalog refuses a membership that forgets one or has its number among the
 nodes. Before a catalog without a majority can record it, the bar is in `raft/node` of S's folders. A

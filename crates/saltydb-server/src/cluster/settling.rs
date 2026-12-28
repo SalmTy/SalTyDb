@@ -36,6 +36,7 @@ impl Cluster {
             .iter()
             .filter_map(|((db, g), (raft, _))| g.filter(|_| self.is_leader(raft)).map(|s| (db.clone(), s)))
             .collect();
+        self.fill_the_gaps();
         for (db, shard) in led {
             // (Asked again in the next round where the catalog is behind.)
             let _ = self.settle_shard(&db, shard, Duration::from_millis(100));

@@ -223,6 +223,85 @@ fn a_switch_whose_cells_are_not_known_to_be_committed_is_made() {
     }
 }
 
+const LONGER: &str = "b is lost for good and the last changes may be missing";
+
+/// Node `me`'s folder of database P, as the machine's power cut leaves it.
+fn kept(nodes: &Nodes, me: &str, name: &str) -> std::path::PathBuf {
+    let to = nodes.dir.path().join(name);
+    adding_tests::copied(&nodes.folder(me, "P"), &to);
+    to
+}
+
+/// Puts such a folder back, with the logs of these groups as another had them.
+fn put_back(nodes: &Nodes, me: &str, kept: &std::path::Path, logs: &std::path::Path, groups: &[&str]) {
+    let folder = nodes.folder(me, "P");
+    std::fs::remove_dir_all(&folder).unwrap();
+    adding_tests::copied(kept, &folder);
+    for g in groups {
+        std::fs::remove_dir_all(folder.join("raft").join(g)).unwrap();
+        adding_tests::copied(&logs.join("raft").join(g), &folder.join("raft").join(g));
+    }
+}
+
+/// The node left lost its power as well, and with it the end of what it had
+/// not written through: of a shard, whose log a cube's move in the catalog
+/// names a position of; or of the catalog, on entries of which the shards'
+/// were made. Declared so, with the sentence that says what may be missing,
+/// everything goes on, and what is written from then on stays. (The one waited
+/// for what never came, and the shards took no write any more.)
+#[test]
+fn a_copy_that_lacks_what_another_group_waits_for_goes_on() {
+    let (nodes, mut all) = cluster_of(&["a", "b"], 2, &["P"]);
+    let list = ["a", "b"];
+    let refs: Vec<&Node> = all.iter().collect();
+    let k = (0..3).map(|k| format!("K{k}")).find(|k| shard_of(refs[0], k) != 0).unwrap();
+    let far = shard_of(refs[0], &k);
+    let before = kept(&nodes, "a", "before");
+    let own = (0..3).map(|k| format!("K{k}")).find(|k| shard_of(refs[0], k) == 0).unwrap();
+    (0..20).for_each(|i| write(refs[0], "P", &own, 10.0 + f64::from(i)));
+    for i in 0..5 {
+        let made = vec![Op::CreateDimension { name: format!("Late{i}") }];
+        again(|| match refs[0].get("P").unwrap().execute(made.clone()) {
+            Err(Error::AlreadyExists { .. }) => Ok(0),
+            done => done,
+        });
+    }
+    again(|| refs[0].get("P").unwrap().move_cube(&k, 0));
+    write(refs[0], "P", &own, 40.0);
+    write(refs[0], "P", &k, 41.0);
+    wait_long("the last cells", || cell(refs[0], "P", &k) == Some(CellValue::Number(41.0)), || said(&refs));
+    let after = kept(&nodes, "a", "after");
+    drop(refs);
+    stopped(all.pop().unwrap());
+    stopped(all.pop().unwrap());
+    let shards: Vec<String> = std::fs::read_dir(before.join("raft"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("shard-"))
+        .collect();
+    let shards: Vec<&str> = shards.iter().map(String::as_str).collect();
+    for (whole, moved) in [(&["catalog"][..], true), (&shards[..], false)] {
+        put_back(&nodes, "a", &before, &after, whole);
+        let a = begin(&nodes, "a", &list, &["P"]);
+        let done = declare(&a, 2, LONGER);
+        let done = done.unwrap_or_else(|e| panic!("{whole:?}: {}\n{}", e.message, said(&[&a])));
+        assert!(done["Warnings"].to_string().contains("may lack the last changes"), "{done}");
+        assert_eq!(shard_of(&a, &k), if moved { 0 } else { far }, "{whole:?}");
+        for (cube, value) in [(&k, 51.0), (&own, 52.0)] {
+            write(&a, "P", cube, value);
+            assert_eq!(cell(&a, "P", cube), Some(CellValue::Number(value)), "{whole:?}: {cube}");
+        }
+        stopped(a);
+        let a = begin(&nodes, "a", &list, &["P"]);
+        wait_served(&[&a], &["P"]);
+        for (cube, value) in [(&k, 51.0), (&own, 52.0)] {
+            assert_eq!(cell(&a, "P", cube), Some(CellValue::Number(value)), "{whole:?}: {cube}, started again");
+        }
+        stopped(a);
+    }
+}
+
 /// The node that moves a cube is there, and the one that led both shards and
 /// the catalog is lost as the move copies the cells, closes the cube or asks for
 /// the switch: what the lost node had not made certain is made or is not, the
