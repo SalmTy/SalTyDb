@@ -605,6 +605,83 @@ ProcessError;";
     assert_eq!((number(&db, NORTH), number(&db, SOUTH), number(&db, EAST)), (1.0, 2.0, 0.0));
 }
 
+/// A commit in the middle of a run that fails for an ordinary reason (another
+/// user made a dimension of the name meanwhile) ends the whole run, aborted and
+/// with the reason, whichever process of it asked for the commit and whatever
+/// its callers do with that: what they had written went with it. What the run
+/// had committed before stays, and the log says so. (In a called process it was
+/// that one's error: the caller went on, and committed what came after without
+/// what had come before.)
+#[test]
+fn a_commit_that_fails_in_a_called_process_ends_the_whole_run() {
+    let first = "CellPutN(1, 'Plan', 'North', 'Y1', 'Budget', 'Load');";
+    let second = "CellPutN(2, 'Plan', 'South', 'Y1', 'Budget', 'Load');";
+    let third = "CellPutN(3, 'Plan', 'East', 'Y1', 'Budget', 'Load');";
+    // A run stands still at a file it waits for, and the name is taken.
+    let stand = |dir: &std::path::Path| {
+        let text = |name: &str| dir.join(name).to_string_lossy().replace('\\', "/");
+        format!("TextOutput('{}', 'x'); WHILE(FileExists('{}') = 0); Sleep(5); END;", text("ready"), text("go"))
+    };
+    fn meanwhile<R: Send>(db: &Database, dir: &std::path::Path, run: impl FnOnce() -> R + Send) -> R {
+        std::thread::scope(|s| {
+            let running = s.spawn(run);
+            eventually("the run to have written", || dir.join("ready").exists() || running.is_finished());
+            db.execute(vec![Op::CreateDimension { name: "Zone".into() }]).unwrap();
+            std::fs::write(dir.join("go"), "x").unwrap();
+            running.join().unwrap()
+        })
+    }
+    let calls = [
+        ("itself", "ProcessCommit;"),
+        ("a process it called", "nCode = ExecuteProcess('Commits');"),
+        ("one that one called", "nCode = ExecuteProcess('Calls');"),
+        ("a condition", "IF(ExecuteProcess('Commits') <> 0); nCode = 1; ENDIF;"),
+        ("a copy", "nCode = ExecuteProcess('Copies');"),
+    ];
+    for (what, call) in calls {
+        for before in ["", "ProcessCommit;"] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = db(dir.path());
+            store(&db, "Commits", "ProcessCommit;", &[]);
+            store(&db, "Calls", "nCode = ExecuteProcess('Commits'); ProcessQuit;", &[]);
+            store(&db, "Copies", "nCode = CubeSliceCopy('Plan', 'Plan', '', 'Year', 'Y1', 'Y2');", &[]);
+            let code =
+                format!("{first} {before} {second} DimensionCreate('Zone'); {} {call} {third}", stand(dir.path()));
+            let out = meanwhile(&db, dir.path(), || run(&db, dir.path(), &prolog("outer", &code)));
+            let log = lines(&out);
+            assert_eq!(out.status, Status::Aborted, "{what}: {log}");
+            assert!(log.contains("already exists") && log.contains("The run ends here"), "{what}: {log}");
+            let stays = if before.is_empty() { "nothing of the run is committed" } else { "committed before stays" };
+            assert!(log.contains(stays), "{what}: {log}");
+            let kept = if before.is_empty() { 0.0 } else { 1.0 };
+            assert_eq!((number(&db, NORTH), number(&db, SOUTH), number(&db, EAST)), (kept, 0.0, 0.0), "{what}");
+        }
+    }
+    // A chore's task keeps what it did before an abort of its own: not here,
+    // where a part of it is gone.
+    let dir = tempfile::tempdir().unwrap();
+    let db = db(dir.path());
+    store(&db, "Commits", "ProcessCommit;", &[]);
+    let code = format!("{second} DimensionCreate('Zone'); {} ExecuteProcess('Commits'); {third}", stand(dir.path()));
+    store(&db, "Task", &code, &[]);
+    let chore = ti::Chore {
+        tasks: vec![ti::ChoreTask { process: "Task".into(), parameters: Vec::new() }],
+        ..ti::Chore::new("Nightly", 0)
+    };
+    let done = meanwhile(&db, dir.path(), || ti::execute_chore(&db, &chore, &env(dir.path())).unwrap());
+    assert_eq!(done[0].outcome.as_ref().unwrap().status, Status::Aborted);
+    assert_eq!((number(&db, SOUTH), number(&db, EAST)), (0.0, 0.0));
+    // The last commit of a run says what the ones before made.
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path(), LOCK_WAIT);
+    let code = format!("{first} ProcessCommit; {second} DimensionCreate('Zone'); {}", stand(dir.path()));
+    let p = prolog("outer", &code);
+    let e = meanwhile(&db, dir.path(), || ti::execute_definition(&db, &p, &[], &env(dir.path())));
+    let e = e.unwrap_err().to_string();
+    assert!(e.contains("was not made") && e.contains("already exists") && e.contains("stays"), "{e}");
+    assert_eq!((number(&db, NORTH), number(&db, SOUTH)), (1.0, 0.0));
+}
+
 /// Temporary subsets and views of a run that committed in its middle are
 /// gone when it ends, however it ends, and what a temporary subset hid is
 /// back as it was.

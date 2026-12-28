@@ -381,6 +381,59 @@ fn a_run_reads_a_cube_of_another_node_with_its_own_changes() {
     running.into_iter().for_each(stopped);
 }
 
+/// A commit in the middle of a run that is refused for an ordinary reason (a
+/// dimension made through another node meanwhile) ends the whole run, also where
+/// a process it called asked for it, and a slice copy: nothing its caller had
+/// written before is there, nor what it would have written after; what the run
+/// had committed stays, on every node.
+#[test]
+fn a_commit_that_is_refused_in_a_called_process_ends_the_run() {
+    let (_nodes, running, [mine, far, _]) = three();
+    let (a, c) = (&running[0], &running[2]);
+    let db = a.get("P").unwrap().clone();
+    let process = |name: &str, code: String| Op::SetProcess { process: Process { name: name.into(), ..prolog(code) } };
+    again(|| {
+        db.execute(vec![
+            process("Commits", "ProcessCommit;".into()),
+            process("Copies", format!("nN = CubeSliceCopy('{mine}', '{mine}', '', 'D', 'x', 'z');")),
+        ])
+    });
+    let dir = tempfile::tempdir().unwrap();
+    for (i, call) in ["Commits", "Copies"].into_iter().enumerate() {
+        let file = |name: &str| dir.path().join(format!("{name}{i}"));
+        let text = |name: &str| file(name).to_string_lossy().replace('\\', "/");
+        let before = 20.0 + i as f64;
+        let code = format!(
+            "CellPutN({before}, '{far}', 'x', 'x'); ProcessCommit; CellPutN(9, '{far}', 'x', 'x');
+CellPutN(9, '{mine}', 'y', 'x'); DimensionCreate('Zone{i}'); TextOutput('{}', 'x');
+WHILE(FileExists('{}') = 0); Sleep(5); END;
+nCode = ExecuteProcess('{call}'); CellPutN(9, '{mine}', 'x', 'x');",
+            text("ready"),
+            text("go")
+        );
+        let o = std::thread::scope(|s| {
+            let runs = s.spawn(|| run(a, &prolog(code)).unwrap());
+            wait_long("the run to stand still", || file("ready").exists() || runs.is_finished(), String::new);
+            let made = vec![Op::CreateDimension { name: format!("Zone{i}") }];
+            again(|| match c.get("P").unwrap().execute(made.clone()) {
+                Err(Error::AlreadyExists { .. }) => Ok(0),
+                done => done,
+            });
+            std::fs::write(file("go"), "x").unwrap();
+            runs.join().unwrap()
+        });
+        assert_eq!(o.status, Status::Aborted, "{call}: {}", lines(&o));
+        let log = lines(&o);
+        assert!(log.contains("already exists") && log.contains("committed before stays"), "{call}: {log}");
+        for n in &running {
+            wait_long("what was committed", || cell(n, &far, "x") == before, || cell(n, &far, "x").to_string());
+            assert_eq!((cell(n, &mine, "x"), cell(n, &mine, "y"), cell(n, &mine, "z")), (7.0, 3.0, 0.0), "{call}");
+        }
+    }
+    drop(db);
+    running.into_iter().for_each(stopped);
+}
+
 /// A cube of more than one page of cells, moved through a node that does not
 /// lead its shard, while another node comes to lead that shard: the copy begins
 /// again there, and every node has every cell.

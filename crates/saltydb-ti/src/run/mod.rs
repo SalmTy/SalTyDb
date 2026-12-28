@@ -430,7 +430,7 @@ fn execute_top(
     // in the database: they go even when what came after is rolled back.
     let let_go = |tx: Transaction<'_>, temporaries: Vec<Temporary>| {
         drop(tx);
-        if (commits > 0 || lost.is_some()) && !temporaries.is_empty() {
+        if (commits > 0 || lost.as_ref().is_some_and(|l| l.perhaps_made)) && !temporaries.is_empty() {
             let mut tx = db.begin();
             end_temporaries(&mut tx, temporaries);
             if let Err(e) = as_user(env, || tx.commit()) {
@@ -453,7 +453,7 @@ fn execute_top(
     let rolls_back = match outcome.status {
         Status::RollbackCalled => true,
         // (Also a chore's task, whose abort keeps what it did: this one is
-        // not the process's, and what is missing of it is not known.)
+        // not the process's, and a part of what it did is missing already.)
         Status::Aborted => !chore || lost.is_some() || unreached.told().is_some(),
         _ => false,
     };
@@ -484,6 +484,13 @@ fn last_commit_failed(e: Error, commits: usize) -> Error {
                      (ProcessCommit, CubeSliceCopy) stays: run again, it does that part twice"
                 ),
             }
+        }
+        Error::Invalid(_) | Error::NotFound { .. } | Error::AlreadyExists { .. } if commits > 0 => {
+            Error::invalid(format!(
+                "The last commit of the run was not made: {} What the run had committed before it (ProcessCommit, \
+             CubeSliceCopy) stays: run again, it does that part twice",
+                sentence(&e.to_string())
+            ))
         }
         e => e,
     }
@@ -698,9 +705,29 @@ struct Run<'db, 'e> {
     security: bool,
     /// What the run asked of other nodes and did not get.
     unreached: Unreached,
-    /// What a commit in the run's middle answered that failed for a reason of
-    /// the cluster (see [`Run::cut_off`]).
-    lost: Option<String>,
+    /// The commit in the run's middle that failed, if one did (see
+    /// [`Run::cut_off`]).
+    lost: Option<Lost>,
+}
+
+/// What a run had changed went with a commit in its middle that failed.
+struct Lost {
+    why: String,
+    /// Of the cluster's doing, or of the disk's: whether it was made may not be
+    /// known.
+    perhaps_made: bool,
+}
+
+impl Lost {
+    fn of(e: &Error) -> Lost {
+        Lost { why: e.to_string(), perhaps_made: e.of_the_cluster() || matches!(e, Error::Log(_) | Error::Io(_)) }
+    }
+}
+
+/// `text` as a sentence that another can follow.
+fn sentence(text: &str) -> String {
+    let ends = text.trim_end().ends_with(['.', '!', '?']);
+    format!("{}{}", text.trim_end(), if ends { "" } else { "." })
 }
 
 /// A temporary view or subset: gone when the run ends. One of a name that
@@ -857,17 +884,19 @@ impl<'db> Run<'db, '_> {
     /// whose cells' leader was not reached left the cells out, or went on
     /// with 0 for those it read, and committed the rest.)
     ///
-    /// So it is after a commit of the run that failed so: what the run had
-    /// written before it is gone, or may have been made. (In a process it
-    /// called, that was an error of the called one: the caller went on, and
-    /// committed what came after.)
+    /// So it is after a commit in the run's middle that failed, for whatever
+    /// reason, also on one node: what the run had changed since the commit
+    /// before is gone (or, of the cluster's doing, may have been made). (In a
+    /// process it called, that was an error of the called one: the caller went
+    /// on, and committed what came after without what had come before.)
     fn cut_off(&self) -> Option<String> {
-        if let Some(why) = &self.lost {
+        if let Some(Lost { why, perhaps_made }) = &self.lost {
             let before = match self.commits {
-                0 => "",
+                0 if *perhaps_made => "",
+                0 => "; nothing of the run is committed",
                 _ => "; what it had committed before stays",
             };
-            return Some(format!("{why} The run ends here, as this was a commit in its middle{before}"));
+            return Some(format!("{} The run ends here, as this was a commit in its middle{before}", sentence(why)));
         }
         self.unreached.told().map(|why| {
             let before = match self.commits {

@@ -79,6 +79,16 @@ impl Task {
 /// committed by itself.
 const COPY_BATCH: usize = 100_000;
 
+#[cfg(test)]
+type InALot = Box<dyn FnMut(u64)>;
+#[cfg(test)]
+thread_local! {
+    /// Run by a slice copy of this thread as a lot is written and not yet
+    /// committed, with the cells copied before (tests: what others do in that
+    /// moment).
+    static IN_A_LOT: std::cell::RefCell<Option<InALot>> = const { std::cell::RefCell::new(None) };
+}
+
 /// A pass of a slice copy: the cells on their way to the target cube.
 struct CopyJob {
     target: Arc<Cube>,
@@ -136,10 +146,9 @@ impl<'db> Run<'db, '_> {
         let done = unreached::apart(|| self.tx.commit_and_continue().map(|_| ()));
         in_transaction(self.tx.id());
         match &done {
-            Err(e) if e.of_the_cluster() => {
-                self.lost.get_or_insert_with(|| e.to_string());
+            Err(e) => {
+                self.lost.get_or_insert_with(|| Lost::of(e));
             }
-            Err(_) => {}
             Ok(()) => self.commits += 1,
         }
         done
@@ -495,8 +504,10 @@ impl<'db> Run<'db, '_> {
         });
         self.copy_flush(&mut job);
         match job.failed {
-            // (Of the cluster: the run ends, as wherever it meets one.)
-            Some(e) if e.of_the_cluster() => {
+            // (A lot whose commit failed is gone, and the run ends; so it does
+            // on any error of the cluster.)
+            Some(e) if e.of_the_cluster() || self.lost.is_some() => {
+                let e = sentence(&e.to_string());
                 Err(Signal::Fatal(format!("CubeSliceCopy: {e} {} cells were copied before, and stay", job.written)))
             }
             Some(e) => minor(format!("CubeSliceCopy: {e} ({} cells were copied before, and stay)", job.written)),
@@ -526,11 +537,79 @@ impl<'db> Run<'db, '_> {
         let cells = std::mem::take(&mut job.batch);
         let (count, cube) = (cells.len() as u64, job.target.name().to_string());
         let op = if job.add { Op::IncrementCells { cube, cells } } else { Op::WriteCells { cube, cells } };
-        let done =
-            self.tx.execute(vec![op]).and_then(|_| self.commit_now()).and_then(|_| saltydb_core::cancel::check());
+        let done = self.tx.execute(vec![op]).and_then(|_| {
+            #[cfg(test)]
+            IN_A_LOT.with(|h| h.borrow_mut().iter_mut().for_each(|h| h(job.written)));
+            self.commit_now()?;
+            saltydb_core::cancel::check()
+        });
         match done {
             Ok(()) => job.written += count,
             Err(e) => job.failed = Some(e),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use saltydb_core::config::{DatabaseConfig, SyncMode};
+    use saltydb_core::{ElementType, Op};
+
+    /// A lot of a slice copy whose commit fails for an ordinary reason (another
+    /// user locked its cube meanwhile) is gone, and the
+    /// whole run ends, also where a process it called made the copy; the lots
+    /// before stay, and the log says how many cells. (It was a minor error: the
+    /// caller went on and committed the rest.)
+    #[test]
+    fn a_lot_that_is_not_committed_ends_the_run() {
+        const CELLS: u32 = COPY_BATCH as u32 + 10;
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = DatabaseConfig::in_dir("Lots", dir.path());
+        config.storage.sync_mode = SyncMode::Never;
+        let db = Database::open(config).unwrap();
+        let mut ops = Vec::new();
+        for (d, names) in [
+            ("Item", (0..CELLS).map(|i| format!("i{i}")).collect::<Vec<_>>()),
+            ("Year", vec!["Y1".into(), "Y2".into()]),
+            ("Other", vec!["o".into()]),
+        ] {
+            ops.push(Op::CreateDimension { name: d.into() });
+            ops.extend(names.into_iter().map(|name| Op::AddElement {
+                dimension: d.into(),
+                hierarchy: String::new(),
+                name,
+                element_type: ElementType::Numeric,
+            }));
+        }
+        let cube = |name: &str, dims: [&str; 2]| Op::CreateCube {
+            name: name.into(),
+            dimensions: dims.map(String::from).to_vec(),
+        };
+        ops.extend([cube("From", ["Item", "Year"]), cube("To", ["Item", "Year"]), cube("Log", ["Year", "Other"])]);
+        let copies = "nCells = CubeSliceCopy('From', 'To', '', 'Year', 'Y1', 'Y2');";
+        ops.push(Op::SetProcess { process: Process { prolog: copies.into(), ..Process::new("Copies") } });
+        db.execute(ops).unwrap();
+        let cells = (0..CELLS).map(|i| CellWrite { coords: vec![i, 0], value: CellValue::Number(1.0) }).collect();
+        db.execute(vec![Op::WriteCells { cube: "From".into(), cells }]).unwrap();
+        let other = db.clone();
+        let taken_away: InALot = Box::new(move |written| {
+            if written > 0 {
+                let target = saltydb_core::ops::LockTarget::Cube("To".into());
+                other.execute(vec![Op::SetLock { target, owner: Some("bob".into()) }]).expect("the cube locked");
+            }
+        });
+        IN_A_LOT.with(|h| *h.borrow_mut() = Some(taken_away));
+        let code = "nCode = ExecuteProcess('Copies'); CellPutN(5, 'Log', 'Y1', 'o');";
+        let p = Process { prolog: code.into(), ..Process::new("Caller") };
+        let out = execute_definition(&db, &p, &[], &Env::new(dir.path().to_path_buf(), "ann"));
+        IN_A_LOT.with(|h| *h.borrow_mut() = None);
+        let out = out.unwrap();
+        let log = |l: Option<&ErrorLog>| l.map(|l| l.lines.join("\n")).unwrap_or_default();
+        let (own, called) = (log(out.log.as_ref()), log(out.child_logs.first()));
+        assert_eq!(out.status, Status::Aborted, "{own} / {called}");
+        assert!(called.contains(&format!("{COPY_BATCH} cells were copied before, and stay")), "{called}");
+        assert!(own.contains("The run ends here") && own.contains("committed before stays"), "{own}");
+        assert_eq!(db.read_cell("Log", &["Y1".into(), "o".into()]).unwrap(), CellValue::Number(0.0));
     }
 }

@@ -302,11 +302,17 @@ usual. On Linux, install `unixodbc` and the drivers you need.
   whatever `OnMinorErrorDoItemSkip` and `MinorErrorLogMax` say. A process started apart
   (`RunProcess`, `AsyncExecuteProcess`) is a run of its own: it ends so by itself, and its result is
   11. A wait for a cube that another run holds (`LockWaitSeconds`) is no error of the cluster: it is
-  a minor error, as on one node. A commit in the middle of a run (`ProcessCommit`, `CubeSliceCopy`)
-  that fails so ends the run as well, in a called process too: what the run and its callers had
-  changed since the commit before is gone, or, where the log says that it is not confirmed, may have
-  been made.
-* **When the commit fails.** What a run wrote with `CellIncrementN`, and its changes of the model,
+  a minor error, as on one node.
+* **A commit in the middle of a run that fails** (`ProcessCommit`, or one of `CubeSliceCopy`) ends the
+  whole run, on one node as on a cluster and for whatever reason: a dimension another user made
+  under the name meanwhile, a cube locked meanwhile, a node that is not reached. What the run had changed
+  since its commit before went with it, so nothing after it may be committed. The status is
+  `Aborted`, the last line of the error log gives the reason and says `The run ends here`, and so it
+  is whichever process of the run asked for the commit: the callers of a called process end with it.
+  What the run had committed before stays, and the log says so. (On a cluster, where the log says that the
+  commit is not confirmed, it may have been made.) An error `CubeSliceCopy` meets before a lot is
+  given up (the target cube held by another run for longer than `LockWaitSeconds`) stays a minor one.
+* **When the last commit fails.** What a run wrote with `CellIncrementN`, and its changes of the model,
   are sent as it commits. Where that is not done, `Execute` and `ExecuteWithReturn` answer `503`
   with the reason. An answer that begins with `Not sent:` says that nothing of the run is
   committed: it can be run again. One that says that the last commit of the run was not made is of a
@@ -386,7 +392,7 @@ followed, as one node does when the model changed meanwhile.
 | `ProcessQuit` | Committed |
 | `ProcessBreak` | Committed (after the Epilog) |
 | `ProcessError` (in any procedure, the Epilog included) | Rolled back |
-| A serious error, or on a cluster one of the cluster | Rolled back |
+| A serious error, a commit in its middle that failed, or on a cluster an error of the cluster | Rolled back |
 | `ProcessRollback` | Rolled back |
 
 Processes called with `ExecuteProcess` run inside the caller's transaction. A called process
@@ -471,7 +477,8 @@ the number of cells written.
   does), then writes 100,000 cells at a time and commits each lot. No cube is locked for longer
   than a lot takes, readers and other writers go on between lots, and memory holds one lot, not
   the slice. What was copied stays if the copy fails later or the run rolls back: a failed copy
-  is a minor error that says how many cells were written.
+  is a minor error that says how many cells were written. Where a commit fails, though, the first one
+  or that of a lot, the run ends ([errors](#execution-statuses-and-error-logs)).
 * **Not copied:** values a rule gives in the source (only what is stored), and cells of the
   target that a rule gives. Consolidations follow from the leaves.
 * It works on the base data (not while the run works in a sandbox) and not in the Metadata
@@ -493,6 +500,8 @@ to keep its transaction, and the time other writers of its cubes wait, small.
   ends, also when it ends by rolling back.
 * A process called with `ExecuteProcess` shares its caller's transaction: a commit there commits
   what the caller wrote too.
+* **If the commit fails** the changes since the one before are gone, and the whole run ends as
+  `Aborted`, its callers too.
 
 ### Processes side by side: `AsyncExecuteProcess` and `JoinAsyncExecuteProcess`
 
@@ -586,8 +595,8 @@ POST /api/v1/Chores
 * **Tasks run in order, every one of them, whatever the earlier ones did:**
   * each task commits when it ends;
   * a task's `ProcessError` (or other abort) keeps its changes;
-  * only `ProcessRollback` undoes the task's changes, and on a cluster an
-    [error of the cluster](#execution-statuses-and-error-logs): what the task lacks then is not of its own doing.
+  * only `ProcessRollback` undoes the task's changes, a commit in its middle that failed, and on a
+    cluster an [error of the cluster](#execution-statuses-and-error-logs): what the task lacks then is not of its own doing.
 * **Commit mode.** `SingleCommit` and `MultipleCommit` behave alike here (they differ in TM1 only
   in when other users see the changes).
 * **Result.** `tm1.Execute` returns `204`, or `500` ("Chore execution finished with errors.")
