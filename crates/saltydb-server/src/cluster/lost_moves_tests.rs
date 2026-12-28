@@ -8,6 +8,7 @@ use super::lost_tests::*;
 use super::number_tests::stopped;
 use super::*;
 use saltydb_core::ops::NamedCells;
+use std::sync::atomic::AtomicU64;
 
 /// Has `node` lead a group it has a member of.
 fn lead(all: &[&Node], node: &Node, group: Group) {
@@ -492,11 +493,12 @@ fn runs_that_clear_cubes_while_a_node_is_lost_are_whole() {
     let b = all.remove(1);
     let [a, c] = &all[..] else { unreachable!() };
     let over = AtomicBool::new(false);
+    let done = [const { AtomicU64::new(0) }; 2];
     std::thread::scope(|s| {
-        let runs = |node, cubes: Vec<&str>| {
+        let runs = |node, cubes: Vec<&str>, i: usize| {
             let node: &Node = node;
             let cubes: Vec<String> = cubes.into_iter().map(String::from).collect();
-            let (db, over) = (node.get("P").unwrap(), &over);
+            let (db, over, done) = (node.get("P").unwrap(), &over, &done[i]);
             s.spawn(move || {
                 let (mut tried, mut made, mut count, mut ended) = (100.0, 0.0, 0, 0);
                 while !over.load(Ordering::Acquire) {
@@ -505,7 +507,10 @@ fn runs_that_clear_cubes_while_a_node_is_lost_are_whole() {
                     let p = Process { prolog: cubes.iter().map(of).collect(), ..Process::new("Clears") };
                     let env = Env::new(std::env::temp_dir(), "ann");
                     match saltydb_ti::execute_definition(db, &p, &[], &env) {
-                        Ok(o) if o.status == Status::CompletedSuccessfully => (made, count) = (tried, count + 1),
+                        Ok(o) if o.status == Status::CompletedSuccessfully => {
+                            (made, count) = (tried, count + 1);
+                            done.fetch_add(1, Ordering::AcqRel);
+                        }
                         Ok(o) => assert_eq!(o.status, Status::Aborted, "{:?}", o.log),
                         Err(e) => assert!(matches!(e, Error::Cluster { .. }), "{e}"),
                     }
@@ -515,13 +520,21 @@ fn runs_that_clear_cubes_while_a_node_is_lost_are_whole() {
                 (tried, made, count, ended)
             })
         };
-        let two = runs(c, vec![&k0, &k1]);
-        let one = runs(a, vec![&k2]);
-        std::thread::sleep(Duration::from_secs(1));
+        let two = runs(c, vec![&k0, &k1], 0);
+        let one = runs(a, vec![&k2], 1);
+        // (So many more made by each, however busy the machine: one that
+        // stands still is seen.)
+        let more = |what: &str| {
+            let at = || done.each_ref().map(|n| n.load(Ordering::Acquire));
+            let before = at();
+            let go_on = || at().iter().zip(before).all(|(now, was)| *now >= was + 4);
+            wait_long(what, go_on, || format!("{before:?}, then {:?}\n{}", at(), said(&[a, c])));
+        };
+        more("writes before the loss");
         stopped(b);
         std::thread::sleep(Duration::from_secs(1));
         declare(a, 2, SENTENCE).unwrap_or_else(|e| panic!("{}", e.message));
-        std::thread::sleep(Duration::from_secs(1));
+        more("writes after it");
         over.store(true, Ordering::Release);
         let (two, one) = (two.join().unwrap(), one.join().unwrap());
         two_copies_each(&[a, c], &["P"], &[1, 3]);

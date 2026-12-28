@@ -1,5 +1,6 @@
 //! The number a node's data folders keep: what starts on them and what is refused.
 
+use super::founding_tests::wait_long;
 use super::tests::*;
 use super::*;
 use crate::config::Config;
@@ -79,11 +80,13 @@ pub(super) fn stopped(registry: Arc<Registry>) {
     let members: Vec<Weak<()>> =
         registry.cluster().map_or(Vec::new(), |c| c.working.lock().values().cloned().collect());
     drop(registry);
-    wait_for(|| {
-        databases.iter().all(|d| d.strong_count() == 0)
-            && members.iter().all(|m| m.strong_count() == 0)
-            && cluster.iter().all(|c| c.strong_count() == 0)
-    });
+    // (Longer than a request to another node may take that is under way.)
+    let left = || {
+        let databases: usize = databases.iter().map(Weak::strong_count).sum();
+        let members: usize = members.iter().map(Weak::strong_count).sum();
+        (databases, members, cluster.iter().map(Weak::strong_count).sum::<usize>())
+    };
+    wait_long("the end of a node that was stopped", || left() == (0, 0, 0), || format!("{:?}", left()));
 }
 
 /// The folder `p` of database P of node a, a cluster of its own, with a cell

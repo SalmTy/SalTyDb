@@ -165,24 +165,24 @@ impl Cluster {
         );
         let on = on.map_or(String::new(), |n| self.spoken_of(n));
         let why = match why {
-                Why::OnlyCopy => format!("node {} had its only copy. {restore}", lost.name),
-                Why::MostGone(n) => format!(
-                    "it had {n} copies and most of them are gone. The copy on node {on} may lack changes that were acknowledged. {restore}"
-                ),
-                Why::Changed => format!(
-                    "its copies were being changed or were changed since, and it cannot be shown that the copy on node {on} has every change that was acknowledged. {restore}"
-                ),
-                Why::NotWhole => {
-                    format!("the copy on node {on} was not complete (it was being brought up to date). {restore}")
-                }
-                Why::Leaves => {
-                    format!("node {on} was being removed from the cluster when node {} was lost. {restore}", lost.name)
-                }
-                Why::Damaged(what) => format!("on node {on}, {what}. {restore}"),
-                Why::Stopped(e) => format!(
-                    "the copy on node {on} has stopped ({e}). Mend the disk, start node {on} again and send the request again."
-                ),
-            };
+            Why::OnlyCopy => format!("node {} had its only copy. {restore}", lost.name),
+            Why::MostGone(n) => format!(
+                "it had {n} copies and most of them are gone. The copy on node {on} may lack changes that were acknowledged. {restore}"
+            ),
+            Why::Changed => format!(
+                "its copies were being changed or were changed since, and it cannot be shown that the copy on node {on} has every change that was acknowledged. {restore}"
+            ),
+            Why::NotWhole => {
+                format!("the copy on node {on} was not complete (it was being brought up to date). {restore}")
+            }
+            Why::Leaves => {
+                format!("node {on} was being removed from the cluster when node {} was lost. {restore}", lost.name)
+            }
+            Why::Damaged(what) => format!("on node {on}, {what}. {restore}"),
+            Why::Stopped(e) => format!(
+                "the copy on node {on} has stopped ({e}). Mend the disk, start node {on} again and send the request again."
+            ),
+        };
         Some((group_name(&p.db, p.group), why))
     }
 

@@ -520,6 +520,7 @@ fn a_late_page_of_a_move_does_not_reach_the_next_one() {
 fn a_move_that_waited_for_another_holds_the_cube() {
     let dir = tempfile::tempdir().unwrap();
     let mut c = DatabaseConfig::in_dir("D", dir.path());
+    c.engine.lock_lease_seconds = 600; // (As in `node`.)
     c.storage.sync_mode = SyncMode::Never;
     c.sharding.shards = 3;
     let db = Database::open(c).unwrap();

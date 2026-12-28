@@ -6,6 +6,7 @@ use super::founding_tests::*;
 use super::number_tests::{started, stopped};
 use super::*;
 use serde_json::Value;
+use std::sync::atomic::AtomicU64;
 
 pub(super) type Node = Arc<Registry>;
 
@@ -476,11 +477,12 @@ fn every_write_acknowledged_is_there_after_a_loss() {
     let over = AtomicBool::new(false);
     let shard = |k: &str| a.get("P").unwrap().model().cube(k).unwrap().shard();
     assert!(shard("K0") != shard("K1"));
+    let done = [const { AtomicU64::new(0) }; 2];
     std::thread::scope(|s| {
         // (What was tried last and what was acknowledged last.)
-        let writes = |node, cubes: &'static [&'static str]| {
+        let writes = |node, cubes: &'static [&'static str], i: usize| {
             let node: &Node = node;
-            let (db, over) = (node.get("P").unwrap(), &over);
+            let (db, over, done) = (node.get("P").unwrap(), &over, &done[i]);
             s.spawn(move || {
                 let (mut tried, mut made, mut count) = (100.0, 0.0, 0);
                 while !over.load(Ordering::Acquire) {
@@ -489,19 +491,28 @@ fn every_write_acknowledged_is_there_after_a_loss() {
                     let of = |k: &&str| Op::WriteCells { cube: k.to_string(), cells: vec![cell(tried)] };
                     if db.execute(cubes.iter().map(of).collect()).is_ok() {
                         (made, count) = (tried, count + 1);
+                        done.fetch_add(1, Ordering::AcqRel);
                     }
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 (tried, made, count)
             })
         };
-        let two = writes(a, &["K0", "K1"]);
-        let one = writes(c, &["K2"]);
-        std::thread::sleep(Duration::from_secs(1));
+        let two = writes(a, &["K0", "K1"], 0);
+        let one = writes(c, &["K2"], 1);
+        // (So many more made by each, however busy the machine: one that
+        // stands still is seen.)
+        let more = |what: &str| {
+            let at = || done.each_ref().map(|n| n.load(Ordering::Acquire));
+            let before = at();
+            let go_on = || at().iter().zip(before).all(|(now, was)| *now >= was + 4);
+            wait_long(what, go_on, || format!("{before:?}, then {:?}\n{}", at(), said(&[a, c])));
+        };
+        more("writes before the loss");
         stopped(b);
         std::thread::sleep(Duration::from_secs(1));
         declare(c, 2, SENTENCE).unwrap_or_else(|e| panic!("{}", e.message));
-        std::thread::sleep(Duration::from_secs(1));
+        more("writes after it");
         over.store(true, Ordering::Release);
         let (two, one) = (two.join().unwrap(), one.join().unwrap());
         two_copies_each(&[a, c], &["P"], &[1, 3]);
