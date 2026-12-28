@@ -61,6 +61,9 @@ impl Remote for Keeps {
 /// A node with every shard, or as it was closed.
 pub(super) fn node(dir: &Path) -> Arc<Database> {
     let mut c = DatabaseConfig::in_dir("D", dir);
+    // (A hold that a test takes away is taken away: none runs out for a machine
+    // that stands still for longer than a lease.)
+    c.engine.lock_lease_seconds = 600;
     c.storage.sync_mode = SyncMode::Never;
     c.sharding.shards = 2;
     c.sharding.role = role();

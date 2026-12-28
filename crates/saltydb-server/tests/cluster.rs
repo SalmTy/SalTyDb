@@ -1902,8 +1902,13 @@ fn cubes_move_between_shards() {
     let q = "SELECT {[Region].[Region].[Total], [Region].[Region].[R7]} ON 0, {[Measure].[Measure].[Sales], [Measure].[Measure].[Double], [Measure].[Measure].[Note]} ON 1 FROM [Mover]";
     let total = 300 * 301 / 2;
     let want = vec![json!(total), json!(8), json!(total * 2), json!(16), json!(""), json!("seven")];
+    // (A node's own copy hears of a write through another with the leader's next
+    // heartbeat.)
     for n in &nodes {
-        assert_eq!(n.mdx(q), want);
+        wait_for("the cells before the move", || match n.mdx(q) {
+            v if v == want => Ok(()),
+            v => Err(format!("{v:?}")),
+        });
     }
     // Moved from another node than the one leading it, while every node
     // keeps reading it and one writer tries to write (it waits, then its

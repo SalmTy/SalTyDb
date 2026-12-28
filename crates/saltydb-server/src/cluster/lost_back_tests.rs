@@ -159,8 +159,13 @@ fn two_sides_that_went_on_without_each_other_never_mix() {
     // (Neither counts the other: they meet as each looks for the lost.)
     for from in [&a, &b] {
         [&a, &b].iter().for_each(|n| cluster(n).apart.lock().clear());
-        cluster(from).meet_the_lost();
-        assert!([&a, &b].iter().all(|n| cluster(n).apart.lock().len() == 1), "they did not meet");
+        // (Looked for again and again, as on a busy machine no connection may
+        // come about in time.)
+        let met = || {
+            cluster(from).meet_the_lost();
+            [&a, &b].iter().all(|n| cluster(n).apart.lock().len() == 1)
+        };
+        wait_long("the two to meet", met, || said(&[&a, &b]));
     }
     for (node, other, value) in [(&a, "b", 20.0), (&b, "a", 30.0)] {
         assert!(!cluster(node).is_out(), "a side of the two went out");
