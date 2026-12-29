@@ -885,6 +885,9 @@ impl Principal {
     fn routed_together<R>(&self, f: impl FnOnce() -> R) -> R {
         match &self.home {
             Some(db) => db.routed(|| crate::rules::with_remote_memo(f)),
+            // (By whom the thread's reads go: a transaction's, which sees
+            // its own changes.)
+            None if crate::rules::is_routed() => crate::rules::with_remote_memo(f),
             None => f(),
         }
     }
@@ -1696,7 +1699,8 @@ impl CellSecurity<'_> {
     pub fn asks_elsewhere(&self) -> bool {
         let slot = self.rights.borrow();
         let rights = slot.as_ref().expect("rights");
-        self.principal.home.is_some() && !rights.stored && !rights.untold && !self.groups.is_empty()
+        let elsewhere = self.principal.home.is_some() || crate::rules::is_routed();
+        elsewhere && !rights.stored && !rights.untold && !self.groups.is_empty()
     }
 
     /// Works out the rights at many cells together, before each is asked

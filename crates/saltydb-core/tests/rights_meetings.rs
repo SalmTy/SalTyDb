@@ -98,9 +98,19 @@ const LOOP: &str = "['a', 'loop'] = N: ['loop'] + 1; ['hide'] = N: IF(['loop'] >
 struct Elsewhere {
     totals: AtomicU64,
     told: AtomicU64,
+    asked: AtomicU64,
 }
 
 impl CellRouter for Elsewhere {
+    fn read_telling(
+        &self,
+        model: &Model,
+        cube: &Cube,
+        at: saltydb_core::places::Places,
+    ) -> Result<Vec<(CellValue, bool)>> {
+        self.asked.fetch_add(1, Ordering::Relaxed);
+        rules::read_telling(model, cube, &at.refs())
+    }
     fn read(&self, model: &Model, cube: &Cube, at: &[u32]) -> Result<CellValue> {
         model.read_cell(cube, at)
     }
@@ -150,6 +160,36 @@ fn a_total_where_members_meet_in_a_cube_of_another_node_is_told() {
         }
         rules::with_remote_memo(|| assert_eq!(levels(&db), TOLD, "in a query"));
     });
+}
+
+/// The rights at many cells, asked for ahead where the thread's reads go by a
+/// router (a change set's), are one round trip to the node that leads the cube
+/// their rules read, not one a cell.
+#[test]
+fn rights_at_many_cells_are_asked_of_another_node_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = wharf(dir.path());
+    let right = |at: &str| format!("S: IF(DB('Far', '{at}', 'on') > 0, 'NONE', 'READ');");
+    rules(
+        &db,
+        "}CellSecurity_Deck",
+        &format!("['s1'] = {} ['s2'] = {} ['s3'] = {}", right("a"), right("b"), right("c")),
+    );
+    db.execute(vec![Op::CreateGroup { name: "Hold".into() }]).unwrap();
+    db.write_cell("Far", &["b".into(), "on".into()], 1.0).unwrap();
+    let node = Elsewhere::default();
+    rules::with_router(&node, || {
+        let model = db.model();
+        let deck = model.cube("Deck").unwrap();
+        let user = Principal::new("u".into(), vec!["Crew".into(), "Hold".into()], false);
+        let rights = user.cell_security(&model, deck).unwrap();
+        let cells = ["s1", "s2", "s3"].map(|s| model.resolve(deck, &[s.into(), "load".into()]).unwrap());
+        assert!(rights.asks_elsewhere());
+        rights.read_ahead(cells.iter().map(Vec::as_slice));
+        let levels = cells.each_ref().map(|c| rights.level(c));
+        assert_eq!(levels, [Some(Level::Read), Some(Level::None), Some(Level::Read)]);
+    });
+    assert_eq!(node.asked.load(Ordering::Relaxed), 1);
 }
 
 /// A rule at a consolidation reads a leaf's own cell where the member it

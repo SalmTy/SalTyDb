@@ -1475,8 +1475,9 @@ fn not_found(reply: &Reply, req: &Request) -> bool {
 }
 
 fn dispatch_once(db: &mut dyn Backend, svc: &Services, req: &Request) -> Reply {
-    // (A request of a change set has no database of its own to say.)
-    let home = db.database().cloned().or_else(|| (svc.resolve)(&svc.database).ok());
+    // (A request of a change set has none to say: rights are asked as its
+    // transaction reads, with the changes before it: see `batch::run_group`.)
+    let home = db.database().cloned();
     let as_of = |identity: &crate::auth::Identity, db: &Option<Arc<Database>>| {
         std::rc::Rc::new(match db {
             Some(db) => identity.principal_in(db),

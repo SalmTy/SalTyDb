@@ -641,6 +641,62 @@ fn the_copy_of_a_cube_that_is_moved_is_nobodys_to_read() {
     }
 }
 
+/// A right given by a rule that reads a cube of another node goes, in a change
+/// set, by the change set's own changes of that cube, through whichever node it
+/// is sent: the gate shut in it refuses the write after it, and one opened in
+/// it lets the write through. What it has not changed goes by the cells there.
+#[test]
+fn a_right_in_a_change_set_goes_by_what_the_change_set_changed() {
+    let cl = Cluster::start(1);
+    let _ = secured(&cl);
+    let update = |cube: &str, (r, v): (&str, i64)| {
+        let updates = json!([{ "Tuple": [r, "v"], "Value": v }]);
+        json!({
+            "id": cube, "method": "POST", "atomicityGroup": "g", "headers": { "Content-Type": "application/json" },
+            "url": format!("Cubes('{cube}')/{SCHEMA_ALIAS}.UpdateCells"), "body": { "Updates": updates },
+        })
+    };
+    let cell = |cube: &str| {
+        let holder = cl.db(cl.leader(cube));
+        let model = holder.model();
+        let c = model.cube(cube).unwrap();
+        model.read_cell(c, &model.resolve(c, &["r1".into(), "v".into()]).unwrap()).unwrap()
+    };
+    for (n, node) in cl.nodes.iter().enumerate() {
+        for user in ["kim", "ada"] {
+            let send = |gate: (&str, i64), pier: i64| {
+                let requests = [update("Gate", gate), update("Pier", ("r1", pier))];
+                let body = json!({ "requests": requests });
+                until("the change set", || {
+                    let (status, v) = node.call((user, "pw"), "POST", "$batch", &body);
+                    assert_eq!(status, 200, "{v}");
+                    let of = |i: usize| v["responses"][i]["status"].as_u64().unwrap();
+                    if of(0) == 503 || of(1) == 503 {
+                        Err(v.to_string())
+                    } else {
+                        Ok(([of(0), of(1)], v))
+                    }
+                })
+            };
+            let what = format!("{user} at {}", node.id);
+            cl.put(n, "Gate", &["r1", "v"], json!(0));
+            cl.put(n, "Pier", &["r1", "v"], json!(1));
+            let (status, text) = send(("r1", 1), 5);
+            assert_eq!(status, [424, 400], "{what} shuts the gate: {text}");
+            assert_eq!([cell("Gate"), cell("Pier")], [0.0.into(), 1.0.into()], "{what}: nothing is done");
+            cl.put(n, "Gate", &["r1", "v"], json!(1));
+            // (Shut before the change set, which changes another cell of the
+            // gate's cube: known where that cube is led alone.)
+            let (status, text) = send(("r2", 0), 5);
+            assert_eq!(status, [424, 400], "{what} finds the gate shut: {text}");
+            assert_eq!(cell("Pier"), 1.0.into(), "{what}: nothing is done");
+            let (status, text) = send(("r1", 0), 5);
+            assert!(status.iter().all(|s| *s < 300), "{what} opens the gate: {text}");
+            assert_eq!([cell("Gate"), cell("Pier")], [0.0.into(), 5.0.into()], "{what}: both are done");
+        }
+    }
+}
+
 /// A commit in two phases that was decided and whose node then died is
 /// finished by another one: the membership and the right it wrote, and the
 /// cells its shard held that another right is read from, count at the nodes

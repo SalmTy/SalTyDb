@@ -567,17 +567,25 @@ fn run_group(
     let mut txn = db.begin();
     let mut replies: Vec<Reply> = Vec::with_capacity(group.len());
     let mut local = outcomes.clone();
-    let (((), made), on_sessions) = crate::rest::ended::sessions_put_off(|| {
-        noting_cellsets(|| {
-            for sub in group {
-                let reply = run(&mut txn, svc, sub, roots, &local, budget);
-                record(&mut local, &sub.id, &reply);
-                let failed = reply.status >= 400;
-                replies.push(reply);
-                if failed {
-                    break;
-                }
+    // (What rules read of cubes on other nodes is read there, with what the
+    // change set has changed of them: a right that such a rule gives was that
+    // of before the change set, where another node leads the cube it reads.)
+    let reads = txn.run_reads();
+    let mut in_turn = || {
+        for sub in group {
+            let reply = run(&mut txn, svc, sub, roots, &local, budget);
+            record(&mut local, &sub.id, &reply);
+            let failed = reply.status >= 400;
+            replies.push(reply);
+            if failed {
+                break;
             }
+        }
+    };
+    let (((), made), on_sessions) = crate::rest::ended::sessions_put_off(|| {
+        noting_cellsets(|| match &reads {
+            Some(reads) => saltydb_core::rules::with_router(reads, in_turn),
+            None => in_turn(),
         })
     });
     let undone = || {

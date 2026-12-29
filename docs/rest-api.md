@@ -702,7 +702,9 @@ SalTyDB extensions (TM1 rejects these, OData 4.01 defines them):
 * `"atomicityGroup": "g"`: adjacent requests of the same group run in one transaction. Later
   requests see earlier ones, and the group is logged as a single record. If any request fails,
   nothing in the group is applied: the failing request keeps its error and the others get `424`.
-  Cell values written in the group become readable once it commits.
+  Cell values written in the group become readable once it commits. A right that a rule gives goes
+  by the changes the group has made before the request, also on a cluster where another node leads
+  the cube the rule reads.
 
 ## Headers of answers
 

@@ -59,6 +59,11 @@ pub fn with_router<R>(router: &dyn CellRouter, f: impl FnOnce() -> R) -> R {
     crate::scoped(&CHECKED_HERE, false, f)
 }
 
+/// Whether a router serves this thread's `DB()` reads.
+pub(crate) fn is_routed() -> bool {
+    ROUTER.with(|r| r.get()).is_some()
+}
+
 /// Where a thread's work stands to the router that serves `DB()`.
 ///
 /// A router that can be shared (a database's) goes with work handed to
