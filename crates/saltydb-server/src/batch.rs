@@ -503,6 +503,8 @@ thread_local! {
     /// thread (`None`: none is running): see `run_group`.
     pub(crate) static MADE: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
     /// Whether this thread runs a batch in a batch (see `one_level_down`).
+    /// (The threads that read for a batch are not told: a batch is none of
+    /// the reads they are given.)
     pub(crate) static NESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -666,6 +668,13 @@ fn run(
     // A batch in a batch is run, as on the reference server (one level down
     // at most: deeper is refused).
     if path.trim_matches('/').eq_ignore_ascii_case("$batch") {
+        // (Posted, as one of its own is. A `GET` of it was taken for a read
+        // that may run on another thread, which is not told that it is in a
+        // batch in a batch: whether a third level was run went by the thread
+        // that came to it.)
+        if sub.method != "POST" {
+            return Reply::error(405, "278", format!("{} not allowed on $batch.", sub.method));
+        }
         let Some(db) = backend.database().cloned() else { return bad("$batch requests cannot be nested here") };
         let Some(reply) =
             one_level_down(|| execute(&db, svc, Some("application/json"), &sub.body, roots, MAX_NESTED_REQUESTS))

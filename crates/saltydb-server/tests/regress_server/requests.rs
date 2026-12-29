@@ -581,3 +581,40 @@ fn the_first_document_makes_its_folder() {
     assert_eq!(s.get(&content).text, "wading");
     assert!(folder.join("plover.txt.blb").exists());
 }
+
+/// A batch in a batch is posted, one level down at most, by whichever thread
+/// it is come to. (Asked for by `GET` under its whole address it was a read, run
+/// at once with others: what it held was done on a thread kept for reads, and
+/// refused on the batch's own.)
+#[test]
+fn a_batch_in_a_batch_is_posted() {
+    let s = serve();
+    small(&s);
+    let head = json!({ "Content-Type": "application/json" });
+    let batch = |id: usize, method: &str, url: &str, requests: Value| json!({ "id": id.to_string(), "method": method, "url": url, "headers": head, "body": { "requests": requests } });
+    let makes = |name: String| json!([{ "id": "1", "method": "POST", "url": "Dimensions", "headers": head, "body": { "Name": name } }]);
+    let made = |name: &str| s.get(&format!("Dimensions('{name}')")).status;
+    let path = "/api/v1/$batch";
+    for method in ["GET", "PUT", "PATCH", "DELETE"] {
+        let of = |i: usize| batch(i, method, path, makes(format!("{method}{i}")));
+        let v = s.ok("POST", "$batch", json!({ "requests": (0..8).map(of).collect::<Vec<_>>() }));
+        for (i, answer) in v["responses"].as_array().unwrap().iter().enumerate() {
+            assert_eq!(
+                (answer["status"].as_u64(), made(&format!("{method}{i}"))),
+                (Some(405), 404),
+                "{method}: {answer}"
+            );
+        }
+    }
+    for url in ["$batch", path] {
+        let name = |what: &str| format!("{what}{}", url.len());
+        // One level down it is run; two, it is not, whatever is beside it.
+        let third = |i: usize| batch(i, "POST", url, makes(name(&format!("Third{i}"))));
+        let mut inner: Vec<Value> = (0..4).map(third).collect();
+        inner.push(makes(name("Second"))[0].clone());
+        inner[4]["id"] = json!("last");
+        s.ok("POST", "$batch", json!({ "requests": [batch(1, "POST", url, json!(inner))] }));
+        assert_eq!(made(&name("Second")), 200);
+        (0..4).for_each(|i| assert_eq!(made(&name(&format!("Third{i}"))), 404));
+    }
+}
