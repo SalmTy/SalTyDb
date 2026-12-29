@@ -410,6 +410,14 @@ struct Fleet {
     _turn: Turn,
 }
 
+/// A node's slot, also where a thread of the test failed as it held it: a
+/// cluster that is dropped as its test fails stops its nodes. (It failed once
+/// more there, which ends the whole program, with the tests beside it and
+/// without a word: what a test says is shown once it is over.)
+fn slot(of: &Mutex<Option<Arc<Node>>>) -> std::sync::MutexGuard<'_, Option<Arc<Node>>> {
+    of.lock().unwrap_or_else(|held| held.into_inner())
+}
+
 impl Drop for Fleet {
     fn drop(&mut self) {
         // (Of a test that failed: what every node was at.)
@@ -485,7 +493,7 @@ impl Fleet {
     }
 
     fn start(&self, me: usize) -> Arc<Node> {
-        assert!(self.slots[me].lock().unwrap().is_none(), "node {} is running", IDS[me]);
+        assert!(slot(&self.slots[me]).is_none(), "node {} is running", IDS[me]);
         let registry = Arc::new(Registry::open(&self.config(me)).unwrap());
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
@@ -513,29 +521,33 @@ impl Fleet {
             server,
             agent: http::config().timeout_global(Some(Duration::from_secs(60))).build().new_agent(),
         });
-        *self.slots[me].lock().unwrap() = Some(node.clone());
+        *slot(&self.slots[me]) = Some(node.clone());
         node
     }
 
     /// A running node.
     #[track_caller]
     fn n(&self, me: usize) -> Arc<Node> {
-        self.slots[me].lock().unwrap().clone().unwrap_or_else(|| panic!("node {} is not running", IDS[me]))
+        // (Said once the slot is let go of.)
+        let node = slot(&self.slots[me]).clone();
+        let Some(node) = node else { panic!("node {} is not running", IDS[me]) };
+        node
     }
 
     fn up(&self) -> Vec<Arc<Node>> {
-        self.slots.iter().filter_map(|s| s.lock().unwrap().clone()).collect()
+        self.slots.iter().filter_map(|s| slot(s).clone()).collect()
     }
 
     /// Stops a node as a server is stopped (its logs closed in order).
     fn stop(&self, me: usize) {
-        let node = self.slots[me].lock().unwrap().take().unwrap_or_else(|| panic!("node {} is not running", IDS[me]));
+        let node = slot(&self.slots[me]).take();
+        let Some(node) = node else { panic!("node {} is not running", IDS[me]) };
         node.halt();
         std::thread::sleep(Duration::from_millis(700));
     }
 
     fn stop_all(&self) {
-        let nodes: Vec<Arc<Node>> = self.slots.iter().filter_map(|s| s.lock().unwrap().take()).collect();
+        let nodes: Vec<Arc<Node>> = self.slots.iter().filter_map(|s| slot(s).take()).collect();
         if nodes.is_empty() {
             return;
         }
@@ -647,7 +659,7 @@ impl Fleet {
 
     /// The data folder of a stopped node, removed.
     fn wipe(&self, me: usize) {
-        assert!(self.slots[me].lock().unwrap().is_none(), "node {} is running", IDS[me]);
+        assert!(slot(&self.slots[me]).is_none(), "node {} is running", IDS[me]);
         let deadline = Instant::now() + Duration::from_secs(10);
         while let Err(e) = std::fs::remove_dir_all(self.folder(me)) {
             if e.kind() == std::io::ErrorKind::NotFound {
@@ -3687,6 +3699,22 @@ fn the_target_shards_leader_killed_while_a_cube_moves() {
     fleet.all_own("K0", "R0", "Sales", 1.0);
 }
 
+/// A test that asks for a node that does not run fails by itself: the cluster it
+/// drops stops its nodes, and the program goes on with the other tests.
+#[test]
+fn a_node_that_does_not_run_fails_the_one_test_that_asks_for_it() {
+    let fleet = Fleet::new(3, 3);
+    let asked = || std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(fleet.n(1)))).unwrap_err();
+    let taken = || {
+        let _held = fleet.slots[1].lock();
+        panic!("a thread fails as it holds a slot");
+    };
+    asked();
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(taken)).unwrap_err();
+    asked();
+    assert!(fleet.up().is_empty());
+}
+
 /// Hazard: the node running a move killed in the middle of it, then the
 /// moved cube's rules, elements and cells changed: every node agrees on
 /// the cube, which keeps every cell, and a second move of it succeeds.
@@ -3701,9 +3729,13 @@ fn the_mover_killed_then_the_cubes_model_changed() {
     let cat = fleet.leader(None);
     let mover = fleet.others(cat)[1];
     std::thread::scope(|sc| {
-        sc.spawn(|| {
-            fleet.n(mover).call("POST", "/Cubes('K2')/saltydb.MoveToShard", Some(json!({ "Shard": (from + 1) % 3 })))
+        // (The thread may begin late, and look for a node that is gone.)
+        let (moves, begun) = (fleet.n(mover), std::sync::mpsc::channel());
+        sc.spawn(move || {
+            begun.0.send(()).unwrap();
+            moves.call("POST", "/Cubes('K2')/saltydb.MoveToShard", Some(json!({ "Shard": (from + 1) % 3 })))
         });
+        begun.1.recv().unwrap();
         std::thread::sleep(Duration::from_millis(40));
         fleet.crash(mover);
     });
@@ -4171,7 +4203,7 @@ fn a_node_stopped_while_it_installs_a_catalog_snapshot_after_deletes() {
         let node = fleet.start(2);
         std::thread::sleep(Duration::from_millis(20 * round));
         drop(node);
-        fleet.slots[2].lock().unwrap().take().unwrap().halt();
+        slot(&fleet.slots[2]).take().unwrap().halt();
         std::thread::sleep(Duration::from_millis(300));
     }
     fleet.start(2);

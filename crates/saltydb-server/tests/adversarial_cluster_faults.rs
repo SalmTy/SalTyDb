@@ -401,6 +401,14 @@ struct Fleet {
     _turn: Turn,
 }
 
+/// A node's slot, also where a thread of the test failed as it held it: a
+/// cluster that is dropped as its test fails stops its nodes. (It failed once
+/// more there, which ends the whole program, with the tests beside it and
+/// without a word: what a test says is shown once it is over.)
+fn slot(of: &Mutex<Option<Arc<Node>>>) -> std::sync::MutexGuard<'_, Option<Arc<Node>>> {
+    of.lock().unwrap_or_else(|held| held.into_inner())
+}
+
 impl Drop for Fleet {
     fn drop(&mut self) {
         // (Of a test that failed: what every node was at.)
@@ -476,7 +484,7 @@ impl Fleet {
     }
 
     fn start(&self, me: usize) -> Arc<Node> {
-        assert!(self.slots[me].lock().unwrap().is_none(), "node {} is running", IDS[me]);
+        assert!(slot(&self.slots[me]).is_none(), "node {} is running", IDS[me]);
         let registry = Arc::new(Registry::open(&self.config(me)).unwrap());
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
@@ -502,29 +510,33 @@ impl Fleet {
             server,
             agent: http::config().timeout_global(Some(Duration::from_secs(60))).build().new_agent(),
         });
-        *self.slots[me].lock().unwrap() = Some(node.clone());
+        *slot(&self.slots[me]) = Some(node.clone());
         node
     }
 
     /// A running node.
     #[track_caller]
     fn n(&self, me: usize) -> Arc<Node> {
-        self.slots[me].lock().unwrap().clone().unwrap_or_else(|| panic!("node {} is not running", IDS[me]))
+        // (Said once the slot is let go of.)
+        let node = slot(&self.slots[me]).clone();
+        let Some(node) = node else { panic!("node {} is not running", IDS[me]) };
+        node
     }
 
     fn up(&self) -> Vec<Arc<Node>> {
-        self.slots.iter().filter_map(|s| s.lock().unwrap().clone()).collect()
+        self.slots.iter().filter_map(|s| slot(s).clone()).collect()
     }
 
     /// Stops a node as a server is stopped (its logs closed in order).
     fn stop(&self, me: usize) {
-        let node = self.slots[me].lock().unwrap().take().unwrap_or_else(|| panic!("node {} is not running", IDS[me]));
+        let node = slot(&self.slots[me]).take();
+        let Some(node) = node else { panic!("node {} is not running", IDS[me]) };
         node.halt();
         std::thread::sleep(Duration::from_millis(700));
     }
 
     fn stop_all(&self) {
-        let nodes: Vec<Arc<Node>> = self.slots.iter().filter_map(|s| s.lock().unwrap().take()).collect();
+        let nodes: Vec<Arc<Node>> = self.slots.iter().filter_map(|s| slot(s).take()).collect();
         if nodes.is_empty() {
             return;
         }
@@ -636,7 +648,7 @@ impl Fleet {
 
     /// The data folder of a stopped node, removed.
     fn wipe(&self, me: usize) {
-        assert!(self.slots[me].lock().unwrap().is_none(), "node {} is running", IDS[me]);
+        assert!(slot(&self.slots[me]).is_none(), "node {} is running", IDS[me]);
         let deadline = Instant::now() + Duration::from_secs(10);
         while let Err(e) = std::fs::remove_dir_all(self.folder(me)) {
             if e.kind() == std::io::ErrorKind::NotFound {
@@ -2296,7 +2308,7 @@ fn a_follower_stopped_while_it_takes_a_snapshot() {
         let node = fleet.start(2);
         std::thread::sleep(Duration::from_millis(30 * round));
         drop(node);
-        fleet.slots[2].lock().unwrap().take().unwrap().halt();
+        slot(&fleet.slots[2]).take().unwrap().halt();
         std::thread::sleep(Duration::from_millis(300));
     }
     fleet.start(2);
@@ -3540,7 +3552,7 @@ fn a_node_stopped_while_it_installs_a_snapshot_of_runs_starts_again() {
         std::fs::remove_dir_all(fleet.folder(2)).unwrap();
         copy_dir(was.path(), &fleet.folder(2)).unwrap();
     }
-    fleet.slots[2].lock().unwrap().take().unwrap().halt();
+    slot(&fleet.slots[2]).take().unwrap().halt();
     // (Whatever of the stopped node was still at work has ended.)
     std::thread::sleep(Duration::from_millis(3000));
     match Registry::open(&fleet.config(2)) {
