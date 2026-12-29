@@ -94,8 +94,13 @@ pub fn stage_detached(model: &mut Model, op: &Op) -> Result<()> {
 /// sandbox, was then kept from the staged model for the published one: after
 /// a transaction rolled back, a thread gave a total worked out as if a rule
 /// the transaction had removed were gone.)
+///
+/// The cells of an attribute cube are a dimension's: writing them changes the
+/// model. (Taken for cells, a rate written so by a transaction rolled back was
+/// in the totals everybody was given.)
 pub(super) fn stage(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_limit: usize, now: u64) -> Result<()> {
-    let cells = op.cells_of().is_some() || matches!(op, Op::SandboxWrite { .. });
+    let cells =
+        op.cells_of().is_some_and(|cube| !is_attribute_object_name(cube)) || matches!(op, Op::SandboxWrite { .. });
     if cells || op.leaves_cells() {
         return stage_on(model, op, effects, cache_limit, now);
     }

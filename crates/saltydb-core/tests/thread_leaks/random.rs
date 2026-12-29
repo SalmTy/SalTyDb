@@ -3,19 +3,22 @@
 //! in transactions that are committed, rolled back or fail; each value read is
 //! the one worked out here from what was written.
 
+use crate::keys::RATES;
 use crate::kit::{clean, open, read, rules, sandbox_write, seen_in, write, Kit};
 use saltydb_core::{Model, Op};
 
 const LEAVES: [&str; 4] = ["q1", "q2", "q3", "q4"];
 const USERS: [&str; 2] = ["rowan", "sorrel"];
 
-/// What a database holds: the cells of Z and Y, the weights of the total, and
-/// by what the rules of Y multiply Z (0: Y has none).
+/// What a database holds: the cells of Z and Y, the weights of the total, the
+/// rates (an attribute) by which X multiplies Y, and by what the rules of Y
+/// multiply Z (0: Y has none).
 #[derive(Clone, Default)]
 struct State {
     z: [f64; 4],
     y: [f64; 4],
     weights: [f64; 4],
+    rates: [f64; 4],
     factor: f64,
     /// Cells of Z changed in each user's sandbox.
     sand: [[Option<f64>; 4]; 2],
@@ -33,6 +36,10 @@ impl State {
 
     fn total(&self, user: Option<usize>) -> f64 {
         (0..4).map(|q| self.weights[q] * self.y(q, user)).sum()
+    }
+
+    fn rated_total(&self, user: Option<usize>) -> f64 {
+        (0..4).map(|q| self.weights[q] * self.rates[q] * self.y(q, user)).sum()
     }
 
     fn most(&self, user: Option<usize>) -> f64 {
@@ -55,8 +62,8 @@ fn check(kit: &Kit, model: &Model, state: &State, user: Option<usize>, chance: &
     for _ in 0..3 {
         let q = chance.of(4);
         let (at, want) = match chance.of(4) {
-            0 => ([LEAVES[q], "w"], state.y(q, user)),
-            1 => (["QT", "w"], state.total(user)),
+            0 => ([LEAVES[q], "w"], state.rates[q] * state.y(q, user)),
+            1 => (["QT", "w"], state.rated_total(user)),
             2 => ([LEAVES[q], "x"], state.total(user) * 1000.0 + state.most(user)),
             _ => (["QT", "x"], (state.total(user) * 1000.0 + state.most(user)) * state.weights.iter().sum::<f64>()),
         };
@@ -68,13 +75,16 @@ fn check(kit: &Kit, model: &Model, state: &State, user: Option<usize>, chance: &
 fn run(seed: u64, steps: usize) {
     let mut chance = Chance(seed);
     let kits = [open("East", &LEAVES, &["X", "Y", "Z"]), open("West", &LEAVES, &["X", "Y", "Z"])];
-    let mut states = [(); 2].map(|()| State { weights: [1.0; 4], ..State::default() });
+    let mut states = [(); 2].map(|()| State { weights: [1.0; 4], rates: [1.0; 4], ..State::default() });
     for kit in &kits {
+        let kind = saltydb_core::AttributeKind::Numeric;
+        kit.run(vec![Op::AddAttribute { dimension: "Q".into(), name: "Rate".into(), kind }]);
+        LEAVES.iter().for_each(|q| kit.put(RATES, [q, "Rate"], 1.0));
         kit.run(vec![rules(
             "X",
-            "['w'] = N: DB('Y', !Q, 'v');\n\
+            "['w'] = N: DB('Y', !Q, 'v') * ATTRN('Q', !Q, 'Rate');\n\
              ['x'] = N: DB('Y','QT','v') * 1000 + CONSOLIDATEDMAX(0, 'Y', 'QT', 'v');\n\
-             ['v'] = N: IF(['QT','w'] > 1000000, 1, CONTINUE);",
+             ['v'] = N: IF(['QT','w'] > 1000000000, 1, CONTINUE);",
         )]);
         USERS.iter().for_each(|u| kit.sandbox(u, "Plan"));
     }
@@ -87,7 +97,11 @@ fn run(seed: u64, steps: usize) {
         let mut ops = Vec::new();
         for _ in 0..1 + chance.of(3) {
             let (q, value) = (chance.of(4), (1 + chance.of(50)) as f64);
-            match chance.of(5) {
+            match chance.of(6) {
+                5 => {
+                    next.rates[q] = value;
+                    ops.push(write(&model, RATES, [LEAVES[q], "Rate"], value));
+                }
                 0 => {
                     next.z[q] = value;
                     ops.push(write(&model, "Z", [LEAVES[q], "v"], value));

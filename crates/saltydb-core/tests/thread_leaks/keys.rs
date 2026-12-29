@@ -253,3 +253,71 @@ fn a_cell_of_another_node_is_asked_for_again_by_the_next_query() {
     }
     clean();
 }
+
+pub const RATES: &str = "}ElementAttributes_Q";
+
+/// Cubes X and Y whose total goes by attribute `Rate` of the elements.
+fn rated(name: &str) -> crate::kit::Kit {
+    let kit = open(name, &["q1", "q2"], &["X", "Y"]);
+    kit.run(vec![
+        Op::AddAttribute { dimension: "Q".into(), name: "Rate".into(), kind: saltydb_core::AttributeKind::Numeric },
+        rules(
+            "X",
+            "['w'] = N: DB('Y', !Q, 'v') * ATTRN('Q', !Q, 'Rate');\n['x'] = N: IF(['QT','w'] > 1000, 1, CONTINUE);",
+        ),
+    ]);
+    kit.put("Y", ["q1", "v"], 1.0);
+    kit.put(RATES, ["q1", "Rate"], 2.0);
+    kit
+}
+
+/// An attribute written as a cell of its attribute cube changes the dimension,
+/// not a cell: a transaction that writes one, then a cell whose rules look at a
+/// total, and is rolled back, leaves nobody that total. (The model it staged had
+/// the number of the one it began on. The total worked out with its rate was kept
+/// for this thread, and, where the thread had read another cell of the cube
+/// before, in the cube for everyone.)
+#[test]
+fn an_attribute_written_as_a_cell_and_rolled_back_is_in_no_total() {
+    for read_before in [None, Some(["QT", "w"]), Some(["q1", "w"]), Some(["QT", "x"])] {
+        for one_by_one in [true, false] {
+            let what = format!("read before: {read_before:?}, one by one: {one_by_one}");
+            let kit = rated("Rated");
+            if let Some(at) = read_before {
+                read(&kit.db.model(), "X", at);
+            }
+            {
+                let model = kit.db.model();
+                let ops = [write(&model, RATES, ["q1", "Rate"], 50.0), write(&model, "X", ["q1", "x"], 5.0)];
+                let mut tx = kit.db.begin();
+                for ops in ops.chunks(if one_by_one { 1 } else { 2 }) {
+                    tx.execute(ops.to_vec()).unwrap();
+                }
+                assert_eq!(read(&tx.model(), "X", ["QT", "w"]), 50.0, "{what}");
+            }
+            let model = kit.db.model();
+            let elsewhere = std::thread::spawn(move || read(&model, "X", ["QT", "w"])).join().unwrap();
+            let here = read(&kit.db.model(), "X", ["QT", "w"]);
+            assert_eq!((here, elsewhere), (2.0, 2.0), "{what}: on this thread, on another");
+            kit.put(RATES, ["q1", "Rate"], 3.0);
+            assert_eq!(read(&kit.db.model(), "X", ["QT", "w"]), 3.0, "{what}");
+            clean();
+        }
+    }
+}
+
+/// The same where the transaction fails after it.
+#[test]
+fn an_attribute_written_by_a_transaction_that_fails_is_in_no_total() {
+    let kit = rated("Unrated");
+    assert_eq!(read(&kit.db.model(), "X", ["q1", "w"]), 2.0);
+    let model = kit.db.model();
+    let ops = vec![
+        write(&model, RATES, ["q1", "Rate"], 50.0),
+        write(&model, "X", ["q1", "x"], 5.0),
+        Op::DeleteCube { name: "Nowhere".into() },
+    ];
+    assert!(kit.db.execute(ops).is_err());
+    assert_eq!(read(&kit.db.model(), "X", ["QT", "w"]), 2.0);
+    clean();
+}
