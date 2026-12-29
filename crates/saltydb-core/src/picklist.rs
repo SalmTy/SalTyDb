@@ -19,7 +19,7 @@
 //! A user who may
 //! not read the cube's control cube is shown no picklist of its cells (of
 //! the attribute neither), as on the reference server; a value written is
-//! held to the cell's list all the same (see [`refuses`]).
+//! held to the cell's list all the same (see [`Sources::refuses`]).
 
 use std::sync::Arc;
 
@@ -89,6 +89,9 @@ pub struct Sources<'a> {
     /// dimension in the cube and the element (its attribute was read, and
     /// its definition looked up, for every cell).
     attributes: Mutex<FxHashMap<(usize, ElementId), Option<List>>>,
+    /// The definitions the control cube holds for cells asked about ahead (see
+    /// `read_ahead`).
+    ahead: Mutex<FxHashMap<Box<[ElementId]>, CellValue>>,
 }
 
 impl<'a> Sources<'a> {
@@ -126,7 +129,62 @@ impl<'a> Sources<'a> {
             with_attribute,
             lists: Mutex::new(FxHashMap::default()),
             attributes: Mutex::new(FxHashMap::default()),
+            ahead: Mutex::new(FxHashMap::default()),
         })
+    }
+
+    /// The lists the values written to a cube's cells are held to (see
+    /// [`Sources::refuses`]).
+    pub fn held_to(model: &'a Model, cube: &Cube, filter: &'a dyn MemberFilter) -> Option<Self> {
+        Self::of(model, cube, filter, false)
+    }
+
+    /// Whether the control cube's definitions rest on cells of other nodes.
+    pub fn asks_elsewhere(&self) -> bool {
+        self.control.is_some_and(|(pc, _)| {
+            crate::rules::is_routed()
+                && crate::rules::routed(|r| r.is_some_and(|r| crate::rules::rules_read_elsewhere(r, self.model, pc)))
+        })
+    }
+
+    /// Reads what the control cube holds for `cells` together: where its rules
+    /// read a cube of another node each was a round trip. (What does not come
+    /// now is asked for again with its cell.)
+    pub fn read_ahead<'k>(&self, cells: impl Iterator<Item = &'k [ElementId]>) {
+        let Some((pc, value)) = self.control else { return };
+        let keys: Vec<Vec<ElementId>> = cells.map(|k| k.iter().copied().chain([value]).collect()).collect();
+        let refs: Vec<&[ElementId]> = keys.iter().map(Vec::as_slice).collect();
+        let read = || crate::rules::with_remote_memo(|| self.model.read_many(pc, &refs));
+        if let (Ok(definitions), None) = crate::unreached::apart(|| crate::unreached::heard(read)) {
+            self.ahead.lock().extend(keys.into_iter().map(Vec::into_boxed_slice).zip(definitions));
+        }
+    }
+
+    /// Whether a cell has a picklist without the value (nothing, an empty cell,
+    /// is in every list). The list is the cell's whether or not the user may
+    /// read the control cube (as on the reference server: a value is refused
+    /// for a list the user is not shown), of the elements they may read.
+    ///
+    /// An error where the list is not known, as what it goes by is on another
+    /// node that did not answer, or the request has been cancelled: a value that
+    /// cannot be checked is not written. (It was taken, as for a cell without a
+    /// list.)
+    pub fn refuses(&self, coords: &[ElementId], value: &CellValue) -> Result<bool> {
+        let (text, number) = match value {
+            CellValue::Number(n) => (String::new(), Some(*n)),
+            CellValue::String(t) => (t.trim().to_lowercase(), None),
+        };
+        if number == Some(0.0) || number.is_none() && text.is_empty() {
+            return Ok(false);
+        }
+        let list = self.at(coords)?;
+        crate::cancel::check()?;
+        Ok(list.is_some_and(|list| {
+            !list.iter().any(|v| match number {
+                Some(n) => v.trim().parse() == Ok(n),
+                None => v.trim().to_lowercase() == text,
+            })
+        }))
     }
 
     /// The picklist values of the cell at `coords`, if it has a picklist. An
@@ -147,7 +205,8 @@ impl<'a> Sources<'a> {
             let mut k = Vec::with_capacity(coords.len() + 1);
             k.extend_from_slice(coords);
             k.push(value);
-            if let Ok(CellValue::String(def)) = self.model.read_cell(pc, &k) {
+            let known = self.ahead.lock().get(&k[..]).cloned();
+            if let Ok(CellValue::String(def)) = known.map_or_else(|| self.model.read_cell(pc, &k), Ok) {
                 if let Some(v) = self.list(&def) {
                     return Some(v);
                 }
@@ -201,27 +260,6 @@ impl<'a> Sources<'a> {
         self.lists.lock().insert(def.into(), made.clone());
         made
     }
-}
-
-/// Whether a cell has a picklist without the value (nothing, an empty cell,
-/// is in every list). The list is the cell's whether or not the user may
-/// read the control cube (as on the reference server: a value is refused
-/// for a list the user is not shown), of the elements they may read.
-pub fn refuses(model: &Model, cube: &Cube, coords: &[ElementId], value: &CellValue, filter: &dyn MemberFilter) -> bool {
-    let (text, number) = match value {
-        CellValue::Number(n) => (String::new(), Some(*n)),
-        CellValue::String(t) => (t.trim().to_lowercase(), None),
-    };
-    if number == Some(0.0) || number.is_none() && text.is_empty() {
-        return false;
-    }
-    let list = Sources::of(model, cube, filter, false).and_then(|s| s.list_at(coords));
-    list.is_some_and(|list| {
-        !list.iter().any(|v| match number {
-            Some(n) => v.trim().parse() == Ok(n),
-            None => v.trim().to_lowercase() == text,
-        })
-    })
 }
 
 /// The user of a filter with nothing hidden from them, and without private

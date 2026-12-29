@@ -523,10 +523,10 @@ fn update_cellset_as(
             None => Err(Reply::no_content()),
         };
         let principal = crate::rest::principal();
-        let picklist_filter = picklists.then(|| {
-            let (_, target_model, _) = set.expect("picklists implies target");
-            saltydb_core::security::ElementFilter::new(target_model, &principal)
-        });
+        let picklist_filter = set
+            .filter(|_| picklists)
+            .map(|(_, m, c)| (m, c, saltydb_core::security::ElementFilter::new(m, &principal)));
+        let lists = picklist_filter.as_ref().and_then(|(m, c, f)| saltydb_core::picklist::Sources::held_to(m, c, f));
         // In a `PATCH`, as on the reference server: a cube read with its
         // values masked is refused 67 before any value is looked at (as the
         // cube's update action is), and no cell of a cube read but not
@@ -619,7 +619,7 @@ fn update_cellset_as(
                 {
                     let locks = locks.as_ref().map_err(Clone::clone)?;
                     if let Some(body) = list.take() {
-                        crate::rest::rights_ahead(target_model, target_cube, body, |u| {
+                        crate::rest::asked_ahead(target_model, target_cube, body, lists.as_ref(), |u| {
                             let at = cells.coords(u.get("Ordinal")?.as_u64()? as usize)?.to_vec();
                             cs.addresses(target_model, target_cube, &at).then_some(at)
                         });
@@ -637,10 +637,10 @@ fn update_cellset_as(
             }
             reached |= e.writes.iter().any(|w| *cell_coords != *w.coords);
             if let [w] = e.writes.as_slice() {
-                if let Some(filter) = &picklist_filter {
-                    if *cell_coords == *w.coords
-                        && saltydb_core::picklist::refuses(target_model, target_cube, &w.coords, &w.value, filter)
-                    {
+                if let Some(lists) = &lists {
+                    // (On a cluster by the cells the lists go by, wherever
+                    // they are.)
+                    if *cell_coords == *w.coords && principal.routed(|| lists.refuses(&w.coords, &w.value))? {
                         // (The reference server's text, as it is: no sentence;
                         // its code 243 for a `PATCH`.)
                         return Err(code("243", "ValueNotInPickList"));

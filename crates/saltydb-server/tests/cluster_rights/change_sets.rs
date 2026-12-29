@@ -6,6 +6,8 @@
 
 use super::*;
 
+#[path = "picklists.rs"]
+mod picklists;
 #[path = "sandboxes.rs"]
 mod sandboxes;
 

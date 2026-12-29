@@ -3,6 +3,7 @@
 use super::*;
 use saltydb_core::database::CellLocks;
 use saltydb_core::name::names_equal;
+use saltydb_core::picklist::Sources;
 
 /// Resolves a cell address given as the reference server `Tuple@odata.bind` element paths
 /// (any order) or a `Tuple` array of element names in cube order.
@@ -180,13 +181,24 @@ pub(crate) fn check_target(
 }
 
 /// The rights on the cells a list of updates writes (`cell`: the one an
-/// update names), asked for together before `check_target` asks about each:
+/// update names), and the picklists the values are held to (`lists`), asked for
+/// together before `check_target` and `check_picklist` ask about each:
 /// where a rule that gives them reads a cube another node leads, that was a
 /// round trip a value. (The list is gone through once more for it, there
 /// alone. What is wrong with it is told as its updates are taken.)
-pub(crate) fn rights_ahead(model: &Model, cube: &Cube, body: &[u8], cell: impl Fn(&Value) -> Option<Vec<ElementId>>) {
+pub(crate) fn asked_ahead(
+    model: &Model,
+    cube: &Cube,
+    body: &[u8],
+    lists: Option<&Sources<'_>>,
+    cell: impl Fn(&Value) -> Option<Vec<ElementId>>,
+) {
     let p = principal();
-    let Some(security) = p.cell_security(model, cube).filter(|s| s.asks_elsewhere()) else { return };
+    let security = p.cell_security(model, cube).filter(|s| s.asks_elsewhere());
+    let lists = lists.filter(|l| p.routed(|| l.asks_elsewhere()));
+    if security.is_none() && lists.is_none() {
+        return;
+    }
     let mut cells = Vec::new();
     let _ = read_list(body, Some("Updates"), true, |event| {
         match event {
@@ -195,7 +207,12 @@ pub(crate) fn rights_ahead(model: &Model, cube: &Cube, body: &[u8], cell: impl F
         }
         Ok(())
     });
-    security.read_ahead(cells.iter().map(Vec::as_slice));
+    if let Some(security) = security {
+        security.read_ahead(cells.iter().map(Vec::as_slice));
+    }
+    if let Some(lists) = lists {
+        p.routed(|| lists.read_ahead(cells.iter().map(Vec::as_slice)));
+    }
 }
 
 /// Whether the caller may write the totals a value is spread by way of.
@@ -274,31 +291,18 @@ pub(crate) fn spread_capabilities(model: &Model, cube: &Cube, coords: &[ElementI
 
 /// A value written to a cell itself must be in the cell's picklist, if it
 /// has one (as on the reference server: what a process writes, or what a
-/// spread leaves in other cells, is not asked).
-fn check_picklist(
-    model: &Model,
-    cube: &Arc<Cube>,
-    target: Option<Vec<ElementId>>,
-    writes: &[saltydb_core::CellWrite],
-) -> R<()> {
-    match (target, writes) {
-        (Some(at), [w])
-            if w.coords == at
-                && saltydb_core::picklist::refuses(
-                    model,
-                    cube,
-                    &at,
-                    &w.value,
-                    &saltydb_core::security::ElementFilter::new(model, &crate::rest::principal()),
-                ) =>
-        {
-            Err(match w.value {
-                CellValue::String(_) => Reply::error(400, "285", "The value is not one of the cell's picklist values."),
-                CellValue::Number(_) => Reply::error(400, "243", "The value is not one of the cell's picklist values."),
-            })
-        }
-        _ => Ok(()),
+/// spread leaves in other cells, is not asked). Refused too where the list
+/// is not known, as another node does not answer.
+fn check_picklist(lists: Option<&Sources<'_>>, at: &[ElementId], writes: &[saltydb_core::CellWrite]) -> R<()> {
+    let (Some(lists), [w]) = (lists, writes) else { return Ok(()) };
+    // (On a cluster by the cells the list goes by, wherever they are.)
+    if w.coords != at || !principal().routed(|| lists.refuses(at, &w.value))? {
+        return Ok(());
     }
+    Err(match w.value {
+        CellValue::String(_) => Reply::error(400, "285", "The value is not one of the cell's picklist values."),
+        CellValue::Number(_) => Reply::error(400, "243", "The value is not one of the cell's picklist values."),
+    })
 }
 
 /// Cell reads for data spreading (the shard leader's data in a cluster).
@@ -762,13 +766,14 @@ pub(super) fn updates_cells(name: &str) -> bool {
 /// by update as the body is read (see `read_list`): each update a tree of
 /// its own, not the whole body (15 to 20 times its bytes), the writes
 /// gathered and made in one transaction once all of it is read.
-struct CellUpdates<'a> {
+struct CellUpdates<'a, 'l> {
     db: &'a dyn Backend,
     model: &'a Model,
     cube: &'a Arc<Cube>,
     user: String,
     holds: Option<Arc<saltydb_core::spread::Holds>>,
-    picklists: bool,
+    /// What the values are held to, if any cell of the cube has a picklist.
+    lists: Option<&'a Sources<'l>>,
     writes: Vec<saltydb_core::CellWrite>,
     hold_ops: Vec<Op>,
     locks: CellLocks,
@@ -777,15 +782,20 @@ struct CellUpdates<'a> {
     /// A value reached a cell other than the one it was written to.
     reached: bool,
     /// The body with the list of updates, until a value of it has its cell
-    /// asked about by itself (see `rights_ahead`).
+    /// asked about by itself (see `asked_ahead`).
     body: Option<&'a [u8]>,
 }
 
-impl<'a> CellUpdates<'a> {
-    fn new(db: &'a dyn Backend, model: &'a Model, cube: &'a Arc<Cube>, body: Option<&'a [u8]>) -> R<CellUpdates<'a>> {
+impl<'a, 'l> CellUpdates<'a, 'l> {
+    fn new(
+        db: &'a dyn Backend,
+        model: &'a Model,
+        cube: &'a Arc<Cube>,
+        lists: Option<&'a Sources<'l>>,
+        body: Option<&'a [u8]>,
+    ) -> R<CellUpdates<'a, 'l>> {
         let user = principal().user.clone();
         let holds = model.holds(&user, cube.name()).cloned();
-        let picklists = saltydb_core::picklist::has_sources(model, cube);
         let locks = CellLocks::of(model, cube)?;
         Ok(CellUpdates {
             db,
@@ -793,7 +803,7 @@ impl<'a> CellUpdates<'a> {
             cube,
             user,
             holds,
-            picklists,
+            lists,
             writes: Vec::new(),
             hold_ops: Vec::new(),
             locks,
@@ -905,13 +915,13 @@ impl<'a> CellUpdates<'a> {
         let (model, cube) = (self.model, self.cube);
         // (A number for a leaf: written as it is, and asked about with the
         // others as they are written.)
-        if self.holds.is_none() && !self.picklists && is_plain(model, cube, &at, &value)? {
+        if self.holds.is_none() && self.lists.is_none() && is_plain(model, cube, &at, &value)? {
             self.writes.push(saltydb_core::CellWrite { coords: at, value });
             return Ok(1);
         }
         if let Some(body) = self.body.take() {
             // (Of an entry of `Update` its first cell: see `entry`.)
-            rights_ahead(model, cube, body, |u| {
+            asked_ahead(model, cube, body, self.lists, |u| {
                 let cell = u.get("Cells").and_then(|cells| cells.get(0)).unwrap_or(u);
                 resolve_tuple(model, cube, cell).ok()
             });
@@ -923,7 +933,7 @@ impl<'a> CellUpdates<'a> {
         let e = saltydb_core::spread::expand(model, &*source, cube, at.clone(), value, holds, reference)?;
         check_totals(model, cube, &self.locks, &e)?;
         self.reached |= e.writes.iter().any(|w| w.coords != at);
-        check_picklist(model, cube, self.picklists.then_some(at), &e.writes)?;
+        check_picklist(self.lists, &at, &e.writes)?;
         let written = e.writes.len();
         self.writes.extend(e.writes);
         if let Some(change) = e.holds {
@@ -973,7 +983,10 @@ pub(super) fn update_cells(db: &mut dyn Backend, model: &Model, cube: &Arc<Cube>
     if principal().masks_values(model, cube.name()) {
         return Err(Error::denied(Denial::NoWrite).into());
     }
-    let mut u = CellUpdates::new(&*db, model, cube, Some(body))?;
+    let p = principal();
+    let filter = saltydb_core::security::ElementFilter::new(model, &p);
+    let lists = Sources::held_to(model, cube, &filter);
+    let mut u = CellUpdates::new(&*db, model, cube, lists.as_ref(), Some(body))?;
     if cells {
         let listed = read_list(body, Some("Updates"), false, |event| match event {
             None => {
@@ -1049,7 +1062,10 @@ fn update_cellset_cell(db: &mut dyn Backend, model: &Model, cs: &Cellset, u: &Va
     if !cs.addresses(model, &cube, &at) {
         return Err(bad_request("The cell is no longer in the cube: run the query again."));
     }
-    let mut updates = CellUpdates::new(&*db, model, &cube, None)?;
+    let p = principal();
+    let filter = saltydb_core::security::ElementFilter::new(model, &p);
+    let lists = Sources::held_to(model, &cube, &filter);
+    let mut updates = CellUpdates::new(&*db, model, &cube, lists.as_ref(), None)?;
     let reference = match u.get("ReferenceCell@odata.bind") {
         // (No cell named: no reference.)
         Some(Value::Array(none)) if none.is_empty() => None,

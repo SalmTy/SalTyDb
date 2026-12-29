@@ -269,8 +269,8 @@ fn a_picklist_of_a_subset_offers_no_element_that_is_gone() {
         let list = r.cells.into_iter().next().unwrap().picklist.map(|p| p.join(",")).unwrap_or_default();
         let c = model.cube("C").unwrap();
         let coords = model.resolve(c, &specs(&["a1", "x", "z1"])).unwrap();
-        let refused = ["z1", "z2", "z3"]
-            .map(|name| saltydb_core::picklist::refuses(model, c, &coords, &CellValue::String(name.into()), filter));
+        let lists = saltydb_core::picklist::Sources::held_to(model, c, filter).unwrap();
+        let refused = ["z1", "z2", "z3"].map(|name| lists.refuses(&coords, &CellValue::String(name.into())).unwrap());
         (list, refused)
     };
     let both = || {
