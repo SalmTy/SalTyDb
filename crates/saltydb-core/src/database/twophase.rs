@@ -57,7 +57,7 @@ fn began_ns(txid: &str) -> Option<u128> {
 /// kept says whether it was committed, and "no decision" is not "never
 /// decided" (robustness X4). Decisions a shard holding the transaction
 /// prepared has yet to acknowledge are not let go (see `let_go`): this is
-/// for a shard the decision did not name (its prepare got no answer).
+/// for whoever asks without knowing of such a shard.
 pub(super) fn decision_may_be_gone(model: &Model, txid: &str) -> bool {
     if model.decisions_dropped == 0 || model.decisions.get(txid).is_some() {
         return false;
@@ -829,24 +829,24 @@ impl Database {
             if age < RESOLVE_AFTER_MS || !remote.serves_reads(self.name(), p.shard) {
                 continue;
             }
-            let closes = p.writes.iter().any(|w| w.closes);
             let op = match model.decisions.get(txid) {
                 Some(true) => Op::CommitTx { txid: txid.clone(), shard: p.shard },
                 Some(false) => Op::AbortTx { txid: txid.clone(), shard: p.shard },
-                // (Not aborted: left prepared, for someone to look at.)
-                // (What closes a cube is always ended: no write of the cube is
-                // taken until then. Its commit would name this shard, and is
-                // kept until this shard has it no more: there was none.)
-                None if !closes && decision_may_be_gone(&model, txid) => {
-                    static TOLD: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new());
-                    let mut told = TOLD.lock();
-                    if !told.contains(txid) {
-                        told.push(txid.clone());
-                        tracing::error!(%txid, shard = p.shard, "two-phase commit: a prepared transaction is older than the decisions the catalog keeps: whether it was committed is not known, and it is left prepared");
-                    }
-                    continue;
-                }
+                // (However many decisions the catalog has let go of since. A
+                // commit names every shard that prepared, this one with them,
+                // and is kept until this shard has the transaction no more: one
+                // it still has was not committed. Left prepared, it held up
+                // every writer of its cubes for good: with 100,000 commits in
+                // an hour, any whose node stopped as it was to be decided.)
                 None if age >= ABORT_AFTER_MS => {
+                    // (Unless this shard acknowledged the commit and went on
+                    // from a copy without it, once a node was declared lost:
+                    // its cells here are of the changes that were given up
+                    // then. Told, as the other shards have theirs.)
+                    if owners::losses(&model) > 0 && decision_may_be_gone(&model, txid) {
+                        let cubes: Vec<&str> = p.writes.iter().map(|w| w.cube.as_str()).collect();
+                        tracing::error!(%txid, shard = p.shard, ?cubes, "two-phase commit: a transaction without a decision is ended, and nothing of it written to these cubes: if it was committed before a node was declared lost, its cells here are among the changes that were missing then");
+                    }
                     // (With the staging cube of a move that is given up, so that
                     // its switch finds none however late it comes: this decision
                     // is let go of once so many others were made after it, and
@@ -854,7 +854,7 @@ impl Database {
                     let closed = p.writes.iter().filter(|w| w.closes);
                     let staged = closed.flat_map(|w| moves::staging_of(&model, &w.cube));
                     let decide =
-                        Op::DecideTx { txid: txid.clone(), commit: false, shards: vec![p.shard], uncommitted: closes };
+                        Op::DecideTx { txid: txid.clone(), commit: false, shards: vec![p.shard], uncommitted: true };
                     let ops = std::iter::once(decide).chain(staged.map(|name| Op::DeleteCube { name })).collect();
                     match remote.execute(self.name(), None, ops) {
                         Ok(_) => Op::AbortTx { txid: txid.clone(), shard: p.shard },

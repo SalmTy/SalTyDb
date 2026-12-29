@@ -57,6 +57,58 @@ fn an_abort_is_known_however_many_commits_came_after() {
     assert!(db.model().dimension("Region").unwrap().lookup("Region", "Late").is_err());
 }
 
+/// The node of a transaction is gone between the prepare and the decision, and
+/// so many others are committed that the catalog has let go of some made since:
+/// the shard's leader ends the transaction all the same, and its cubes take
+/// writes. A commit would name the shard, and be kept until the shard has the
+/// transaction no more. (It was left prepared, as one that may have been
+/// committed: a cube it owned took no write any more, for good, also after a
+/// restart, and none came to own any of its cubes.)
+#[test]
+fn a_transaction_without_a_decision_ends_among_many_decisions() {
+    /// (A node that ends what it finds prepared when the test has it do so.)
+    struct Asked {
+        node: Arc<super::orders::Keeps>,
+    }
+    impl Remote for Asked {
+        fn serves_reads(&self, _: &str, _: u32) -> bool {
+            std::thread::current().name() != Some("saltydb-resolve")
+        }
+        forward!(node: execute_as lock_cube unlock_cube renew_cube cube_cells cube_cell_count shard_applied_everywhere read_cells leader_committed leaf_cells);
+    }
+    for owned in [true, false] {
+        let began = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos() - 60_000_000_000;
+        let gone = format!("S-{began:x}-0");
+        let dir = tempfile::tempdir().unwrap();
+        let (mut db, keeps) = leader(dir.path());
+        db.execute(vec![cell(&db, "Sales", "North", 1.0)]).unwrap();
+        let Op::WriteCells { cells, .. } = cell(&db, "Sales", "North", 11.0) else { unreachable!() };
+        let mut writes = vec![super::super::twophase::named(&db.model(), "Sales", &cells, false).unwrap()];
+        writes[0].held = owned;
+        // (Forty seconds ago, by a node nobody asks for anything, so that
+        // nothing is resolved yet.)
+        drop(db);
+        db = node(dir.path());
+        let (lsn, at) = (db.applied_lsn(Some(0)) + 1, ShardWrite { catalog_lsn: db.last_lsn(), incarnations: vec![] });
+        let prepare = Op::PrepareTx { txid: gone.clone(), shard: 0, writes };
+        db.apply_shard_entry(0, lsn, (now_ms() - 40_000) * 1000, &at, &[prepare]).unwrap().unwrap();
+        keeps.goes_on_with(&db);
+        db.set_remote(Arc::new(Asked { node: keeps }));
+        super::moves::decisions_let_go(&db);
+        assert_eq!((db.prepared_transactions(), db.transaction_decision(&gone)), (1, None));
+        db.resolve_prepared();
+        assert_eq!((db.prepared_transactions(), db.transaction_decision(&gone)), (0, Some(false)), "owned: {owned}");
+        db.execute(vec![cell(&db, "Sales", "North", 2.0)]).unwrap();
+        let mut t = db.begin();
+        t.lock_cube("Sales").unwrap();
+        drop(t);
+        // The node comes back with its commit.
+        let late = Op::DecideTx { txid: gone, commit: true, shards: vec![0], uncommitted: false };
+        assert!(db.execute(vec![late]).unwrap_err().to_string().contains("already aborted"));
+        assert_eq!(units(&db, "North"), 2.0);
+    }
+}
+
 /// What a commit in two phases costs beside few decisions kept and beside as
 /// many as are kept: `cargo test --release -p saltydb-core --lib -- --ignored
 /// --nocapture what_a_commit_costs_beside_the_decisions_kept`.

@@ -184,7 +184,7 @@ fn a_move_waits_for_prepared_writes_of_its_cube() {
 
 /// So many decisions made, commits and aborts, that the catalog has let go of
 /// some of either of the last hour.
-fn decisions_let_go(db: &Database) {
+pub(super) fn decisions_let_go(db: &Database) {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
     let decided = (0..2 * super::super::twophase::KEEP_DECISIONS + 2).map(|n| Op::DecideTx {
         txid: format!("B-{now:x}-{n}"),
