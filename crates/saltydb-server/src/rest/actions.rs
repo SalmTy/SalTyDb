@@ -308,7 +308,10 @@ pub(crate) fn spread_source<'a>(
 ) -> Box<dyn saltydb_core::spread::SpreadSource + 'a> {
     match db.database() {
         Some(d) => Box::new(saltydb_core::DatabaseSource { db: d, model }),
-        None => Box::new(saltydb_core::spread::LocalSource(model)),
+        None => match db.reads() {
+            Some(reads) => Box::new(saltydb_core::SpreadReads { reads, model }),
+            None => Box::new(saltydb_core::spread::LocalSource(model)),
+        },
     }
 }
 

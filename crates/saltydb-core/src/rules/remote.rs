@@ -37,6 +37,12 @@ pub trait CellRouter: Sync {
     /// Whether this node holds the current data of a cube (its changes are
     /// visible to the consolidation cache).
     fn local(&self, cube: &Cube) -> bool;
+    /// Before a query takes the snapshot it reads: has the copies this node
+    /// keeps of `cubes` come as far as their leaders are, where the query
+    /// will read them here. (Taken before, the snapshot is of what they were.)
+    fn come_up(&self, _model: &Model, _cubes: &[Arc<Cube>]) -> Result<()> {
+        Ok(())
+    }
     /// The router as something work handed to another thread can keep and
     /// ask there (`context::Carried`); `None`: it stays on its thread.
     fn shared(&self) -> Option<Arc<dyn CellRouter + Send + Sync>> {
@@ -62,6 +68,24 @@ pub fn with_router<R>(router: &dyn CellRouter, f: impl FnOnce() -> R) -> R {
 /// Whether a router serves this thread's `DB()` reads.
 pub(crate) fn is_routed() -> bool {
     ROUTER.with(|r| r.get()).is_some()
+}
+
+/// What `f` makes of this thread's router, where it reads `cube` from another
+/// node (or refuses to); `None`: the cells of the model here are the ones to
+/// read. What reads cells outside a rule, with no source of its own to ask,
+/// asks here first: a query in a change set read the copy of another node's
+/// cube that was not here, and was told that its cells are empty.
+pub(crate) fn elsewhere<R>(cube: &Cube, f: impl FnOnce(&dyn CellRouter) -> R) -> Option<R> {
+    if !is_routed() {
+        return None;
+    }
+    routed(|r| r.filter(|r| !r.local(cube)).map(f))
+}
+
+/// Has the copies here come up to their leaders before a snapshot is taken
+/// of them: see [`CellRouter::come_up`].
+pub(crate) fn come_up(model: &Model, cubes: &[Arc<Cube>]) -> Result<()> {
+    routed(|r| r.map_or(Ok(()), |r| r.come_up(model, cubes)))
 }
 
 /// Where a thread's work stands to the router that serves `DB()`.

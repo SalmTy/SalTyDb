@@ -409,6 +409,49 @@ fn the_other_databases_cubes_read_at_either_node_are_its_own() {
     }
 }
 
+/// West's cubes asked in a change set of east that has changed east's cubes of
+/// the same names are west's at every node, by whichever node they are led:
+/// their values, a cell of theirs in a formula, and which of their cells a
+/// rule gives, where that goes by another cube.
+#[test]
+fn a_change_set_reads_the_other_databases_cubes_as_they_are() {
+    let cl = model();
+    let rule = "['r1'] = N: IF(DB('C0', 'r2', !M) = 200, STET, 1);";
+    cl.n(0).ok(W, "PATCH", "Cubes('C1')", json!({ "Rules": rule }));
+    cl.settle();
+    let write = |cube: &str, v: i64| {
+        let updates = json!([{ "Tuple": ["r1", "v"], "Value": v }, { "Tuple": ["r2", "v"], "Value": v }]);
+        (format!("Cubes('{cube}')/{SCHEMA_ALIAS}.UpdateCells"), json!({ "Updates": updates }))
+    };
+    let ask = |mdx: String| ("ExecuteMDX?$expand=Cells($select=Value,RuleDerived)".to_string(), json!({ "MDX": mdx }));
+    let there = "WITH MEMBER [M].[M].[There] AS [west].[C1].([M].[M].[v]) \
+         SELECT {[M].[M].[There]} ON 0, {[R].[R].[r1], [R].[R].[Tot]} ON 1 FROM [C0]";
+    for (i, n) in cl.nodes.iter().enumerate() {
+        let sent =
+            [write("C0", 7), write("C1", 8), ask(grid("[west].[C0]")), ask(grid("[west].[C1]")), ask(there.into())];
+        let requests: Vec<Value> = sent
+            .into_iter()
+            .enumerate()
+            .map(|(k, (url, body))| {
+                json!({
+                    "id": k.to_string(), "method": "POST", "atomicityGroup": "g", "url": url, "body": body,
+                    "headers": { "Content-Type": "application/json" },
+                })
+            })
+            .collect();
+        let v = n.ok(E, "POST", "$batch", json!({ "requests": requests }));
+        let cells = |k: usize, what: &str| -> Vec<Value> {
+            let of = &v["responses"][k];
+            assert_eq!(of["status"], 201, "node {}: {of}", IDS[i]);
+            of["body"]["Cells"].as_array().unwrap().iter().map(|c| c[what].clone()).collect()
+        };
+        assert_eq!(cells(2, "Value"), nums(&[100, 200, 600]), "node {}", IDS[i]);
+        assert_eq!(cells(3, "Value"), nums(&[110, 210, 630]), "node {}", IDS[i]);
+        assert!(cells(3, "RuleDerived").iter().all(|r| *r == false), "node {}", IDS[i]);
+        assert_eq!(cells(4, "Value"), nums(&[110, 630]), "node {}", IDS[i]);
+    }
+}
+
 /// A sandbox of the same name in both databases, with other values: a
 /// query of west's cube asked at east in east's sandbox reads west's base
 /// data, on whichever node leads the cube (as a query of another

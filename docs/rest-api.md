@@ -702,9 +702,21 @@ SalTyDB extensions (TM1 rejects these, OData 4.01 defines them):
 * `"atomicityGroup": "g"`: adjacent requests of the same group run in one transaction. Later
   requests see earlier ones, and the group is logged as a single record. If any request fails,
   nothing in the group is applied: the failing request keeps its error and the others get `424`.
-  Cell values written in the group become readable once it commits. A right that a rule gives goes
+  Others see what the group has written once it commits. A right that a rule gives goes
   by the changes the group has made before the request, also on a cluster where another node leads
   the cube the rule reads.
+
+  On a cluster a group may be sent to any node, and reads (queries, cellsets, views, sets, subsets,
+  picklists, drills, traced cells, spreading) what a single server would give. A node that keeps no
+  copy of a cube's cells asks the node that leads them, and lays the group's own writes over what
+  it is told. It cannot do that for a total, or for a cell a rule gives, that rests on what the
+  group has changed: such a read is refused with `503`, and the group with it. The answer names the
+  shard: send the group to a node that holds it (`saltydb.ClusterStatus`), or read after the group.
+  A right that rests on such a cell is refused the same way, without the cube's name: no write is
+  taken, and no cell shown or hidden, by a right that is not known. Where every node keeps a copy
+  of every shard (`Replicas` no fewer than the nodes) nothing is refused so. In a sandbox, on a
+  node that keeps no copy, the `Updateable` mark of a cell changed in the sandbox (`0x10`) goes by an
+  empty base, in a group and outside one.
 
 ## Headers of answers
 

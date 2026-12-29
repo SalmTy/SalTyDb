@@ -892,8 +892,9 @@ impl Principal {
         }
     }
 
-    /// Runs reads of security cubes in the principal's database.
-    fn routed<R>(&self, f: impl FnOnce() -> R) -> R {
+    /// Runs reads in the principal's database: on a cluster, what rules and
+    /// queries read of other nodes' cubes is read there.
+    pub fn routed<R>(&self, f: impl FnOnce() -> R) -> R {
         match &self.home {
             Some(db) => db.routed(f),
             None => f(),

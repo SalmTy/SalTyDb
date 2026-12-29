@@ -503,7 +503,7 @@ impl<'a> Evaluator<'a> {
     /// blocks (a leaf grid is then one scan of its region), a quarter as
     /// large with NON EMPTY (a block's values are held beside what is kept).
     fn grid_batch(&self, cube: &Cube, non_empty: bool) -> usize {
-        if self.source.is_some_and(|s| s.is_remote(self.model, cube)) {
+        if self.read_elsewhere(cube) {
             PREFETCH_BATCH
         } else if non_empty {
             LOCAL_GRID_BATCH / 4

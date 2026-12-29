@@ -76,7 +76,7 @@ pub(crate) fn allowed_scripts(
     if hidden {
         return Vec::new();
     }
-    let scripts = drill::scripts(model, cube, coords);
+    let scripts = principal().routed(|| drill::scripts(model, cube, coords));
     if scripts.is_empty() {
         return scripts;
     }
@@ -99,7 +99,8 @@ pub(crate) fn has_allowed_scripts(
     if hidden {
         return false;
     }
-    let processes: Vec<String> = drill::names(model, cube, coords)
+    let processes: Vec<String> = principal()
+        .routed(|| drill::names(model, cube, coords))
         .into_iter()
         .map(|name| format!("{}{name}", drill::PROCESS_PREFIX))
         .filter(|process| model.process(process).is_ok())

@@ -218,6 +218,12 @@ impl Cellset {
     /// reader of the rules alone works no picklist out: those of a million
     /// cells took half a second and 80 MB).
     pub fn complete_flags(&self, model: &saltydb_core::Model, need: Need) {
+        // (A rule that leaves some cells as stored, and a picklist's subset,
+        // may go by cubes of other nodes.)
+        crate::rest::principal().routed(|| self.complete_flags_here(model, need));
+    }
+
+    fn complete_flags_here(&self, model: &saltydb_core::Model, need: Need) {
         if need != Need::NOTHING {
             self.complete_writes(model);
         }
@@ -290,6 +296,15 @@ impl Cellset {
     /// `Updateable`, which says whether a cell has a picklist, worked out
     /// the picklists of a million cells to show a hundred.)
     pub fn complete_flags_of(
+        &self,
+        model: &saltydb_core::Model,
+        need: Need,
+        cells: impl ExactSizeIterator<Item = usize>,
+    ) {
+        crate::rest::principal().routed(|| self.complete_flags_of_here(model, need, cells));
+    }
+
+    fn complete_flags_of_here(
         &self,
         model: &saltydb_core::Model,
         need: Need,

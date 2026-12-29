@@ -1081,7 +1081,26 @@ impl<'a> Evaluator<'a> {
         }
         match self.source {
             Some(s) => s.read_cell(self.model, cube, ids),
-            None => self.model.read_cell(cube, ids),
+            None => crate::rules::elsewhere(cube, |r| r.read(self.model, cube, ids))
+                .unwrap_or_else(|| self.model.read_cell(cube, ids)),
+        }
+    }
+
+    /// Whether the cells of a cube are read from another node: by the source,
+    /// or where there is none, by the thread's router.
+    fn read_elsewhere(&self, cube: &Cube) -> bool {
+        match self.source {
+            Some(s) => s.is_remote(self.model, cube),
+            None => crate::rules::elsewhere(cube, |_| ()).is_some(),
+        }
+    }
+
+    /// A cell at totals made for the query, where the cube's cells are.
+    fn read_total(&self, cube: &Cube, ids: &[ElementId], totals: &crate::rules::Totals) -> Result<CellValue> {
+        match self.source {
+            Some(s) => s.read_total(self.model, cube, ids, totals),
+            None => crate::rules::elsewhere(cube, |r| r.read_total(self.model, cube, ids, totals))
+                .unwrap_or_else(|| crate::rules::read_total(self.model, cube, ids, totals)),
         }
     }
 
@@ -1089,7 +1108,12 @@ impl<'a> Evaluator<'a> {
     fn read_block(&self, cube: &Cube, coords: &[&[ElementId]]) -> Result<Vec<CellValue>> {
         match self.source {
             Some(source) => source.read_cells_ref(self.model, cube, coords),
-            None => self.model.read_many(cube, coords),
+            None => {
+                let there = crate::rules::elsewhere(cube, |r| {
+                    r.read_many(self.model, cube, crate::places::Places::of(coords)?)
+                });
+                there.unwrap_or_else(|| self.model.read_many(cube, coords))
+            }
         }
     }
 

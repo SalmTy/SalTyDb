@@ -18,6 +18,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[path = "cluster_rights/change_sets.rs"]
+mod change_sets;
+
 const DB: &str = "harbor";
 const IDS: [&str; 3] = ["a", "b", "c"];
 const ADMIN: (&str, &str) = ("admin", "admin-pw");
@@ -40,7 +43,7 @@ struct Cluster {
     _rt: tokio::runtime::Runtime,
     nodes: Vec<Node>,
     _dir: tempfile::TempDir,
-    _turn: std::sync::MutexGuard<'static, ()>,
+    _turn: Option<std::sync::MutexGuard<'static, ()>>,
 }
 
 fn config(me: usize, dir: &Path, peers: &[u16], replicas: u32) -> Config {
@@ -87,13 +90,27 @@ fn basic((user, password): (&str, &str)) -> String {
 impl Cluster {
     fn start(replicas: u32) -> Cluster {
         let turn = TURNS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cl = Cluster::beside(&IDS, replicas);
+        cl._turn = Some(turn);
+        cl
+    }
+
+    /// A cluster of these nodes, or a single server, beside one that has the
+    /// turn.
+    fn beside(ids: &[&'static str], replicas: u32) -> Cluster {
         let dir = tempfile::tempdir().unwrap();
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap();
-        let peers: Vec<u16> = IDS.iter().map(|_| free_port()).collect();
+        let peers: Vec<u16> = ids.iter().map(|_| free_port()).collect();
         let start = |me: usize| {
-            let registry = Arc::new(Registry::open(&config(me, dir.path(), &peers, replicas)).unwrap());
-            until("the cluster node", || registry.start_cluster().map_err(|e| e.to_string()));
-            saltydb_server::testkit::node_started(&registry);
+            let mut config = config(me, dir.path(), &peers, replicas);
+            if ids.len() == 1 {
+                config.cluster = None;
+            }
+            let registry = Arc::new(Registry::open(&config).unwrap());
+            if ids.len() > 1 {
+                until("the cluster node", || registry.start_cluster().map_err(|e| e.to_string()));
+                saltydb_server::testkit::node_started(&registry);
+            }
             let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
             let port = listener.local_addr().unwrap().port();
             listener.set_nonblocking(true).unwrap();
@@ -103,15 +120,15 @@ impl Cluster {
                 axum::serve(listener, router(served)).await.unwrap();
             });
             Node {
-                id: IDS[me],
+                id: ids[me],
                 registry,
                 origin: format!("http://127.0.0.1:{port}"),
                 server,
                 cookies: Mutex::default(),
             }
         };
-        let nodes = (0..IDS.len()).map(start).collect();
-        let cl = Cluster { _rt: rt, nodes, _dir: dir, _turn: turn };
+        let nodes = (0..ids.len()).map(start).collect();
+        let cl = Cluster { _rt: rt, nodes, _dir: dir, _turn: None };
         cl.model();
         cl
     }
@@ -137,7 +154,7 @@ impl Cluster {
         }
         self.settle();
         let shard = self.shard("Pier");
-        if self.shard("Gate") == shard {
+        if self.nodes.len() > 1 && self.shard("Gate") == shard {
             self.move_to("Gate", (shard + 1) % 3);
         }
         for (r, v) in [("r1", 1), ("r2", 2), ("r3", 3)] {

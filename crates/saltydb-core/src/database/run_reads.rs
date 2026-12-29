@@ -1,4 +1,4 @@
-//! The cells a process run reads on a cluster.
+//! The cells a process run, or a change set of a batch, reads on a cluster.
 //!
 //! A run reads cells by many roads: cell by cell, as a view of a cube or its
 //! stored cells, through rules that read other cubes. It sees its own changes
@@ -8,6 +8,9 @@
 //! the shard's leader. And where both are needed, the run's changes and cells
 //! this node has no copy of, a stored cell is put together from the two, and
 //! anything more is refused: read from the copy that is not here it was 0.
+//!
+//! A change set's queries and rules read by it as the thread's router (see
+//! `rules::elsewhere`), and what it refuses refuses the change set.
 
 use super::*;
 use crate::places::Places;
@@ -17,11 +20,17 @@ use crate::unreached::noted;
 /// shard's leader was when it was asked.
 const CATCH_UP_FOR: Duration = Duration::from_secs(10);
 
+/// How long a query waits for it where its leader can be asked instead.
+const SHORT_WAIT: Duration = Duration::from_millis(250);
+
 /// The reads of a run: its database, and the model the run's changes are
 /// changes of.
 pub struct RunReads<D> {
     db: D,
     of: Arc<ReadsOf>,
+    /// Whether they are those of a change set, which a user sent, not of a
+    /// process's run.
+    change_set: bool,
 }
 
 /// What the reads of a run go by.
@@ -113,41 +122,58 @@ impl<D: std::ops::Deref<Target = Database> + Sync> RunReads<D> {
 
     /// A cell as the run sees it.
     fn cell(&self, model: &Model, cube: &Cube, coords: &[ElementId]) -> Result<CellValue> {
-        let one =
-            |mut read: Vec<CellValue>| read.pop().ok_or_else(|| Error::Remote("remote read returned no value".into()));
-        if self.here(cube) {
-            return one(model.read_many(cube, &[coords])?);
-        }
-        if self.as_others_see_it(model, cube) {
-            return one(self.db.read_remote(cube, Places::one(coords))?);
-        }
-        if self.db.shards.is_local(cube.shard()) {
-            self.catch_up(cube)?;
-            return one(model.read_many(cube, &[coords])?);
-        }
-        // A stored cell: the run's, else the leader's.
+        let read = self.many(model, cube, &[coords])?.pop();
+        read.ok_or_else(|| Error::Remote("remote read returned no value".into()))
+    }
+
+    /// Cells of a cube the run has changed (or what its rules read) and this
+    /// node has no copy of: stored cells, the run's, else the leader's, those
+    /// asked for together.
+    fn put_together(&self, model: &Model, cube: &Cube, coords: &[&[ElementId]]) -> Result<Vec<CellValue>> {
         let dims = model.cube_dims(cube)?;
-        let total = dims.iter().zip(coords).any(|(d, id)| {
-            d.element(*id).is_none_or(|_| d.element_type(*id) == crate::dimension::ElementType::Consolidated)
-        });
-        if total || cube.adds() || self.other_rules(model, cube) || model.rule_applies(cube, coords)? {
+        let total = |coords: &[ElementId]| {
+            dims.iter().zip(coords).any(|(d, id)| {
+                d.element(*id).is_none_or(|_| d.element_type(*id) == crate::dimension::ElementType::Consolidated)
+            })
+        };
+        if coords.iter().any(|c| total(c))
+            || cube.adds()
+            || self.other_rules(model, cube)
+            || model.rules_apply(cube, coords)?.contains(&true)
+        {
             return Err(self.elsewhere(cube));
-        }
-        if let Some(own) = cube.written(coords) {
-            return Ok(own);
         }
         let base = self.of.base.read().clone();
         let then = base.cube_dimensions(base.cube(cube.name())?)?;
-        let at: Option<Vec<ElementId>> =
-            then.iter().zip(dims.iter()).zip(coords).map(|((then, now), id)| then.element_as_in(now, *id)).collect();
-        match at {
-            Some(at) => one(self.db.read_remote(cube, Places::one(&at))?),
-            // (An element the run added: nothing is stored at it yet.)
-            None if matches!(Cube::classify(&dims, coords), crate::cube::CellKind::String) => {
-                Ok(CellValue::String(String::new()))
+        let mut read = Vec::with_capacity(coords.len());
+        let (mut asked, mut places) = (Vec::new(), Places::with_capacity(dims.len(), coords.len()));
+        for coords in coords {
+            if let Some(own) = cube.written(coords) {
+                read.push(own);
+                continue;
             }
-            None => Ok(CellValue::Number(0.0)),
+            let at: Option<Vec<ElementId>> = then
+                .iter()
+                .zip(dims.iter())
+                .zip(*coords)
+                .map(|((then, now), id)| then.element_as_in(now, *id))
+                .collect();
+            if let Some(at) = at {
+                asked.push(read.len());
+                places.push(&at)?;
+            }
+            // (An element the run added: nothing is stored at it yet.)
+            read.push(match Cube::classify(&dims, coords) {
+                crate::cube::CellKind::String => CellValue::String(String::new()),
+                _ => CellValue::Number(0.0),
+            });
         }
+        if !asked.is_empty() {
+            for (i, v) in asked.into_iter().zip(self.db.read_remote(cube, places)?) {
+                read[i] = v;
+            }
+        }
+        Ok(read)
     }
 
     /// [`Self::cell`], as a run reads one after another.
@@ -169,7 +195,7 @@ impl<D: std::ops::Deref<Target = Database> + Sync> RunReads<D> {
             self.catch_up(cube)?;
             return model.read_many(cube, coords);
         }
-        coords.iter().map(|c| self.cell(model, cube, c)).collect()
+        self.put_together(model, cube, coords)
     }
 
     /// As [`Self::many`], for a right: with each cell, whether it rests on
@@ -181,7 +207,8 @@ impl<D: std::ops::Deref<Target = Database> + Sync> RunReads<D> {
             }
             if !self.db.shards.is_local(cube.shard()) {
                 // (Stored cells: they rest on nothing.)
-                return coords.rows().map(|c| Ok((self.cell(model, cube, c)?, false))).collect();
+                let read = self.put_together(model, cube, &coords.refs())?;
+                return Ok(read.into_iter().map(|v| (v, false)).collect());
             }
             self.catch_up(cube)?;
         }
@@ -250,7 +277,21 @@ impl<D: std::ops::Deref<Target = Database> + Sync> RunReads<D> {
         }
     }
 
+    /// Why a cell is not read. (A change set's user is not told the cube: it
+    /// may be one that a rule reads and the user may not see.)
     fn elsewhere(&self, cube: &Cube) -> Error {
+        if self.change_set {
+            let e = noted::<()>(Err(Error::Cluster {
+                sent: true,
+                message: format!(
+                    "The change set reads cells that rest on what it has changed (a total, or a cell a rule gives), \
+                     and this node keeps no copy of the others they rest on. Send it to a node that holds shard {} \
+                     (saltydb.ClusterStatus says which), or read them once it is committed.",
+                    cube.shard()
+                ),
+            }));
+            return e.expect_err("an error");
+        }
         let e = noted::<()>(Err(Error::Cluster {
             sent: false,
             message: format!(
@@ -267,20 +308,22 @@ impl<D: std::ops::Deref<Target = Database> + Sync> RunReads<D> {
     /// Waits until this node's copy of the cube's shard has all that the
     /// shard's leader has now.
     fn catch_up(&self, cube: &Cube) -> Result<()> {
+        self.catch_up_within(cube, CATCH_UP_FOR)
+    }
+
+    fn catch_up_within(&self, cube: &Cube, limit: Duration) -> Result<()> {
         let (db, shard) = (&*self.db, cube.shard());
         // (No cell is asked for, but how far the leader is.)
         db.read_remote(cube, Places::with_capacity(cube.dimensions().len(), 0))?;
         let _waiting = crate::cancel::waiting_for(|| format!("this node's copy of shard {shard} to catch up"));
-        let deadline = std::time::Instant::now() + CATCH_UP_FOR;
+        let deadline = std::time::Instant::now() + limit;
         while db.visible_lsn(shard) < db.seen_lsn(shard) {
             crate::cancel::check()?;
             if std::time::Instant::now() >= deadline {
+                let of = if self.change_set { String::new() } else { format!(" (cube '{}')", cube.name()) };
                 return noted(Err(Error::Cluster {
                     sent: false,
-                    message: format!(
-                        "this node's copy of shard {shard} (cube '{}') does not catch up with its leader",
-                        cube.name()
-                    ),
+                    message: format!("this node's copy of shard {shard}{of} does not catch up with its leader"),
                 }));
             }
             std::thread::sleep(Duration::from_millis(1));
@@ -331,7 +374,75 @@ impl<D: std::ops::Deref<Target = Database> + Sync> crate::rules::CellRouter for 
 
     fn shared(&self) -> Option<Arc<dyn crate::rules::CellRouter + Send + Sync>> {
         let db = Database::shared(&self.db)?;
-        Some(Arc::new(RunReads { db, of: self.of.clone() }))
+        Some(Arc::new(RunReads { db, of: self.of.clone(), change_set: self.change_set }))
+    }
+
+    fn come_up(&self, model: &Model, cubes: &[Arc<Cube>]) -> Result<()> {
+        for cube in cubes {
+            if self.here(cube) || !self.db.shards.is_local(cube.shard()) {
+                continue;
+            }
+            // (One that others read as the run does is asked of its leader
+            // where the copy here takes longer.)
+            if !self.as_others_see_it(model, cube) {
+                self.catch_up(cube)?;
+            } else if let Err(e) = crate::unreached::apart(|| self.catch_up_within(cube, SHORT_WAIT)) {
+                if matches!(e, Error::Cancelled) {
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// How cells are spread by what is read in a change set: see [`RunReads`].
+pub struct SpreadReads<'a, D> {
+    pub reads: RunReads<D>,
+    pub model: &'a Model,
+}
+
+impl<D: std::ops::Deref<Target = Database> + Sync> SpreadReads<'_, D> {
+    fn numbers(read: Vec<CellValue>) -> Vec<f64> {
+        read.into_iter().map(|v| v.as_number().unwrap_or(0.0)).collect()
+    }
+}
+
+impl<D: std::ops::Deref<Target = Database> + Sync> crate::spread::SpreadSource for SpreadReads<'_, D> {
+    fn value(&self, cube: &Cube, coords: &[ElementId]) -> Result<f64> {
+        Ok(self.reads.cell(self.model, cube, coords)?.as_number().unwrap_or(0.0))
+    }
+
+    fn values(&self, cube: &Cube, cells: &[&[ElementId]]) -> Result<Vec<f64>> {
+        self.reads.many(self.model, cube, cells).map(Self::numbers)
+    }
+
+    fn leaves(&self, cube: &Cube, under: &[ElementId]) -> Result<Vec<(Vec<ElementId>, f64)>> {
+        Ok(self.leaves_many(cube, &[under])?.pop().expect("one list a cell"))
+    }
+
+    fn leaves_many(&self, cube: &Cube, unders: &[&[ElementId]]) -> Result<Vec<Vec<(Vec<ElementId>, f64)>>> {
+        let reads = &self.reads;
+        if !reads.here(cube) {
+            // (The cells stored, whatever its rules are.)
+            if !cube.is_private() && !reads.reshaped(self.model, cube) {
+                return crate::spread::SpreadSource::leaves_many(
+                    &DatabaseSource { db: &reads.db, model: self.model },
+                    cube,
+                    unders,
+                );
+            }
+            reads.whole(cube)?;
+        }
+        crate::spread::stored_leaves_many(self.model, cube, unders)
+    }
+
+    fn ruled(&self, cube: &Cube, coords: &[ElementId]) -> Result<bool> {
+        crate::rules::with_router(&self.reads, || self.model.rule_applies(cube, coords))
+    }
+
+    fn ruled_many(&self, cube: &Cube, cells: &[&[ElementId]]) -> Result<Vec<bool>> {
+        crate::rules::with_router(&self.reads, || self.model.rules_apply(cube, cells))
     }
 }
 
@@ -369,7 +480,22 @@ impl<'a> Transaction<'a> {
     /// `None` on a database of its own, where every cell is here.
     pub fn run_reads(&self) -> Option<RunReads<&'a Database>> {
         let db: &'a Database = self.db;
-        db.config.sharding.role.is_some().then(|| RunReads { db, of: self.reads_of.clone() })
+        db.config.sharding.role.is_some().then(|| RunReads { db, of: self.reads_of.clone(), change_set: false })
+    }
+
+    /// [`Self::run_reads`], of a change set.
+    pub fn change_set_reads(&self) -> Option<RunReads<&'a Database>> {
+        self.run_reads().map(|r| RunReads { change_set: true, ..r })
+    }
+
+    /// Whether the transaction has changed nothing so far: what it reads is
+    /// what anyone reads.
+    pub fn untouched(&self) -> bool {
+        self.ops.is_empty()
+            && self.private.is_empty()
+            && self.cleared.is_empty()
+            && self.effects.is_empty()
+            && !self.staged_model
     }
 
     /// Makes sure that every cell of a cube can be read from this

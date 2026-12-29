@@ -382,3 +382,57 @@ fn a_router_that_can_be_shared_goes_with_the_work() {
 fn read_under(model: &Model, router: &Router) -> (Vec<CellValue>, rules::stats::Stats) {
     read(model, &totals(model), Some(router))
 }
+
+/// A router whose node's copies are behind until it is asked to have them come
+/// up: then a cell of `Rates` that others wrote is here.
+struct Behind {
+    db: std::sync::Arc<Database>,
+    of: Router,
+}
+
+impl CellRouter for Behind {
+    fn read(&self, model: &Model, cube: &Cube, coords: &[ElementId]) -> Result<CellValue> {
+        self.of.read(model, cube, coords)
+    }
+    fn read_many(&self, model: &Model, cube: &Cube, coords: saltydb_core::places::Places) -> Result<Vec<CellValue>> {
+        self.of.read_many(model, cube, coords)
+    }
+    fn read_total(&self, model: &Model, cube: &Cube, at: &[ElementId], totals: &rules::Totals) -> Result<CellValue> {
+        self.of.read_total(model, cube, at, totals)
+    }
+    fn local(&self, cube: &Cube) -> bool {
+        self.of.local(cube)
+    }
+    fn come_up(&self, model: &Model, cubes: &[std::sync::Arc<Cube>]) -> Result<()> {
+        assert!(cubes.iter().any(|c| c.name() == "Rates"), "every cube the query reads is named");
+        let coords = model.resolve(model.cube("Rates")?, &["e3".into(), "e0".into()])?;
+        let cells = vec![CellWrite { coords, value: CellValue::Number(1000.0) }];
+        self.db.execute(vec![Op::WriteCells { cube: "Rates".into(), cells }]).map(drop)
+    }
+}
+
+/// A query that has no source of its own reads its cells by the thread's
+/// router: a cube of another node is asked for there, its tuples and its empty
+/// rows too, and the copies here come up to their leaders before the query
+/// takes the snapshot it reads. (A query in a change set read the copies here
+/// as they were, those without a cell among them.)
+#[test]
+fn a_query_without_a_source_reads_by_the_threads_router() {
+    use saltydb_core::mdx::{self, AllowAll, MdxOptions};
+    let (_d, db) = build();
+    let text =
+        "SELECT NON EMPTY {[A].[A].[e3]} * {[B].[B].[e0]} ON 0, {[M].[M].[Revenue], [M].[M].[Units]} ON 1 FROM [Big]";
+    let query = mdx::parse_query(text).unwrap();
+    let cells = |router: &dyn CellRouter| {
+        let r = rules::with_router(router, || mdx::execute(&db.model(), &query, MdxOptions::default(), &AllowAll));
+        let r = r.unwrap();
+        (0..r.cells.len()).map(|i| r.cells.get(i).unwrap().value).collect::<Vec<_>>()
+    };
+    let far = Router::of(&["Big", "Rates"]);
+    let was = cells(&far);
+    assert_eq!(was.len(), 2);
+    assert!(far.asked() + far.trips.load(std::sync::atomic::Ordering::Relaxed) > 0, "the other node was not asked");
+    let now = cells(&Behind { db: db.clone(), of: Router::of(&[]) });
+    assert_ne!(now[0], was[0], "the copy was read as it was before it came up");
+    assert_eq!(now, cells(&Router::of(&[])));
+}

@@ -567,13 +567,23 @@ fn run_group(
     let mut txn = db.begin();
     let mut replies: Vec<Reply> = Vec::with_capacity(group.len());
     let mut local = outcomes.clone();
-    // (What rules read of cubes on other nodes is read there, with what the
-    // change set has changed of them: a right that such a rule gives was that
-    // of before the change set, where another node leads the cube it reads.)
-    let reads = txn.run_reads();
+    // (The cells of cubes on other nodes are read there, with what the change
+    // set has changed of them: by rules, and by whatever reads cells without
+    // a source of its own, as queries do. A right given by such a rule was that
+    // of before the change set, and a query of such a cube found it empty.)
+    let reads = txn.change_set_reads();
     let mut in_turn = || {
         for sub in group {
-            let reply = run(&mut txn, svc, sub, roots, &local, budget);
+            // (What could not be read ends the change set, whatever the
+            // request made of it: no right, no picklist, an empty subset.)
+            let unreached = saltydb_core::unreached::Unreached::default();
+            let installed = reads.is_some().then(|| unreached.installed());
+            let mut reply = run(&mut txn, svc, sub, roots, &local, budget);
+            drop(installed);
+            if let Some(why) = unreached.told().filter(|_| reply.status != 503) {
+                let why = why.strip_prefix("Cluster: ").unwrap_or(&why);
+                reply = Reply { denied: reply.denied, ..Reply::error(503, "503", why) };
+            }
             record(&mut local, &sub.id, &reply);
             let failed = reply.status >= 400;
             replies.push(reply);

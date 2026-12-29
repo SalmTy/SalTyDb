@@ -317,11 +317,7 @@ impl<'a> Evaluator<'a> {
                 grid::next_index(&mut idx, of.iter().map(|x| x.len()));
             }
         }
-        let value = match self.source {
-            Some(s) => s.read_total(self.model, cube, &ids, &totals)?,
-            None => crate::rules::read_total(self.model, cube, &ids, &totals)?,
-        };
-        Ok(Some(V::from(value)))
+        Ok(Some(V::from(self.read_total(cube, &ids, &totals)?)))
     }
 
     /// The members of a set per cube position, for `aggregate_cell`: the

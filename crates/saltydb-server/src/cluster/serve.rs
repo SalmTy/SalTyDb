@@ -1111,14 +1111,16 @@ pub(super) fn answer(cluster: &Cluster, msg: Msg, to: NodeId) -> Result<Msg> {
                         pin.run(|| {
                             let p = identity.principal_in(&d);
                             let filter = saltydb_core::security::ElementFilter::new(&m, &p);
-                            mdx::execute_taken(&m, &query, opts, &filter, Some(&*d), Some(&*others), Some(taken))
+                            d.routed(|| {
+                                mdx::execute_taken(&m, &query, opts, &filter, Some(&*d), Some(&*others), Some(taken))
+                            })
                         })
                     })
                 }
                 None => pin.run(|| {
                     let p = identity.principal_in(&db);
                     let filter = saltydb_core::security::ElementFilter::new(&model, &p);
-                    mdx::execute_taken(&model, &query, opts, &filter, Some(&*db), Some(&*others), None)
+                    db.routed(|| mdx::execute_taken(&model, &query, opts, &filter, Some(&*db), Some(&*others), None))
                 }),
             };
             let result = match (result, unserved.get()) {

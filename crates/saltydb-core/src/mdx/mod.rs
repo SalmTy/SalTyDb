@@ -78,9 +78,15 @@ pub fn execute_taken(
         Some(t) => t.install(),
         None => {
             let cubes = read_set(model, cube, query);
+            crate::rules::come_up(model, &cubes)?;
             crate::cube::Snapshot::capture_consistent(&cubes).install()
         }
     };
+    // (By a router of the thread, where the query has no source of its own:
+    // decided once where each cube is read, as a source's reads are.)
+    if source.is_none() && crate::rules::is_routed() && crate::ReadPin::current().is_none() {
+        return crate::ReadPin::default().run(|| crate::rules::with_remote_memo(run));
+    }
     crate::rules::with_remote_memo(run)
 }
 

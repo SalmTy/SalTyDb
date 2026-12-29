@@ -566,6 +566,11 @@ impl<'a> Evaluator<'a> {
         if ctx.len() < n || !self.note_axes(ctx, factored.iter().flatten().filter_map(|s| s.first())) {
             return Ok(None);
         }
+        // (The cells that can be non-zero are another node's to list: none
+        // is here, and every tuple was left out.)
+        if self.read_elsewhere(cube) {
+            return Ok(None);
+        }
         let sizes: Vec<u128> =
             factored.iter().map(|f| f.iter().fold(1u128, |a, s| a.saturating_mul(s.len() as u128))).collect();
         let total = sizes.iter().fold(1u128, |a, s| a.saturating_mul(*s));

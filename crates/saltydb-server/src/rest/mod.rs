@@ -37,6 +37,7 @@ pub(crate) mod ended;
 mod graph;
 mod render;
 mod tags;
+mod within;
 mod writes;
 pub(crate) use actions::*;
 pub(crate) use address::names_nothing;
@@ -49,6 +50,7 @@ pub(crate) use elsewhere::{in_database, streamed_in};
 pub(crate) use graph::*;
 pub(crate) use render::*;
 use tags::{with_etag, Tags};
+use within::{InSession, Sandboxed};
 use writes::*;
 pub(crate) use writes::{bind_path, refuse_signs};
 
@@ -294,6 +296,8 @@ thread_local! {
     static PLAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static COMPACT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static COMPACT_WRITTEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Why the request could not read what it shows as nothing (see `not_read`).
+    static NOT_READ: std::cell::RefCell<Option<Error>> = const { std::cell::RefCell::new(None) };
     /// Where the request's attributes come from, when not from their
     /// dimensions alone.
     static ATTRIBUTES: std::cell::RefCell<Option<Attributes>> = const { std::cell::RefCell::new(None) };
@@ -882,6 +886,17 @@ pub trait Backend {
     fn settings_of(&self) -> Option<&Database> {
         self.inner()?.settings_of()
     }
+    /// How cells are read in a change set of a clustered database, whose
+    /// cells may be on other nodes; `None` where the model has them all, or
+    /// where `database` reads them.
+    fn reads(&self) -> Option<saltydb_core::RunReads<&Database>> {
+        self.inner()?.reads()
+    }
+    /// The database of a change set that has changed nothing so far: it
+    /// reads what a request on its own does.
+    fn untouched(&self) -> Option<&Database> {
+        self.inner()?.untouched()
+    }
     /// The sandbox the request works in, as (owner, name).
     fn sandbox(&self) -> Option<(String, String)> {
         self.inner()?.sandbox()
@@ -922,6 +937,18 @@ impl Backend for saltydb_core::Transaction<'_> {
     }
     fn settings_of(&self) -> Option<&Database> {
         Some(saltydb_core::Transaction::database(self))
+    }
+    fn read_cell(&self, model: &Model, cube: &Cube, coords: &[ElementId]) -> saltydb_core::Result<CellValue> {
+        match Backend::reads(self) {
+            Some(reads) => saltydb_core::mdx::CellSource::read_cell(&reads, model, cube, coords),
+            None => model.read_cell(cube, coords),
+        }
+    }
+    fn reads(&self) -> Option<saltydb_core::RunReads<&Database>> {
+        self.change_set_reads()
+    }
+    fn untouched(&self) -> Option<&Database> {
+        saltydb_core::Transaction::untouched(self).then(|| saltydb_core::Transaction::database(self))
     }
 }
 
@@ -1474,7 +1501,17 @@ fn not_found(reply: &Reply, req: &Request) -> bool {
     }
 }
 
+/// Told of an error met on the way to an answer that shows nothing in its
+/// place: one of the cluster (a node that does not answer) is the answer then.
+/// (Any other is the model's: a subset whose expression is wrong is empty.)
+fn not_read(e: Error) {
+    if e.of_the_cluster() {
+        NOT_READ.with(|n| *n.borrow_mut() = Some(e));
+    }
+}
+
 fn dispatch_once(db: &mut dyn Backend, svc: &Services, req: &Request) -> Reply {
+    NOT_READ.with(|n| n.borrow_mut().take());
     // (A request of a change set has none to say: rights are asked as its
     // transaction reads, with the changes before it: see `batch::run_group`.)
     let home = db.database().cloned();
@@ -1518,6 +1555,9 @@ fn dispatch_once(db: &mut dyn Backend, svc: &Services, req: &Request) -> Reply {
         Ok(Some((owner, name))) => run(&mut Sandboxed { inner: &mut secured, owner, name }),
         Err(reply) => reply,
     });
+    if let Some(e) = NOT_READ.with(|n| n.borrow_mut().take()).filter(|_| req.method == "GET" && reply.status < 400) {
+        reply = Reply::from(e);
+    }
     drop(scope);
     // A streamed body is written later, on another thread: as this request.
     if let Body::Stream(f) = &reply.body {
@@ -1546,104 +1586,6 @@ fn sandbox_of(db: &dyn Backend, req: &Request) -> Result<Option<(String, String)
         Some(s) => Ok(Some((s.owner.clone(), s.name.clone()))),
         // (A bad request, as the reference server answers it, not a missing resource.)
         None => Err(Reply::error(400, "248", format!("Sandbox \"{name}\" not found.")).retried_if_behind()),
-    }
-}
-
-/// A request of a session that has subsets of its own: the model it sees
-/// holds them.
-struct InSession<'a> {
-    inner: &'a mut dyn Backend,
-    subsets: crate::session_subsets::Entries,
-    /// The view of the model last asked for.
-    seen: std::cell::RefCell<Option<(Arc<Model>, Arc<Model>)>>,
-}
-
-impl Backend for InSession<'_> {
-    fn model(&self) -> Arc<Model> {
-        let base = self.inner.model();
-        let mut seen = self.seen.borrow_mut();
-        if let Some((of, view)) = seen.as_ref() {
-            if Arc::ptr_eq(of, &base) {
-                return view.clone();
-            }
-        }
-        let view = Arc::new(base.with_session_subsets(&self.subsets));
-        *seen = Some((base, view.clone()));
-        view
-    }
-    fn execute(&mut self, ops: Vec<Op>) -> saltydb_core::Result<()> {
-        self.inner.execute(ops)
-    }
-    fn inner(&self) -> Option<&dyn Backend> {
-        Some(&*self.inner)
-    }
-    fn session_subsets(&self) -> crate::session_subsets::Entries {
-        self.subsets.clone()
-    }
-}
-
-/// A request made inside a sandbox: it reads the model as the sandbox
-/// shows it, and its cell writes go to the sandbox.
-struct Sandboxed<'a> {
-    inner: &'a mut dyn Backend,
-    owner: String,
-    name: String,
-}
-
-impl Backend for Sandboxed<'_> {
-    fn model(&self) -> Arc<Model> {
-        let model = self.inner.model();
-        match model.sandbox(&self.owner, &self.name) {
-            Some(s) => {
-                // On a cluster, this node's copies of the cubes the sandbox
-                // lies over first take in what it has seen written (the
-                // overlays read their base as it is when they are made: a
-                // write made through this node a moment before showed
-                // through as the value before it).
-                if let Some(db) = self.inner.database() {
-                    for base in s.cubes().iter().filter_map(|c| model.cube(c).ok()) {
-                        let _ = db.serves_reads(base);
-                    }
-                }
-                s.view(&model)
-            }
-            None => model,
-        }
-    }
-    fn execute(&mut self, ops: Vec<Op>) -> saltydb_core::Result<()> {
-        let mut out = Vec::with_capacity(ops.len());
-        for op in ops {
-            out.push(match op {
-                Op::WriteCells { cube, cells } if !cube.starts_with('}') => {
-                    Op::SandboxWrite { owner: self.owner.clone(), name: self.name.clone(), cube, cells }
-                }
-                Op::IncrementCells { cube, .. } if !cube.starts_with('}') => {
-                    return Err(Error::invalid(format!("cells of '{cube}' cannot be incremented inside a sandbox")));
-                }
-                other => other,
-            });
-        }
-        self.inner.execute(out)
-    }
-    fn inner(&self) -> Option<&dyn Backend> {
-        Some(&*self.inner)
-    }
-    fn read_cell(&self, model: &Model, cube: &Cube, coords: &[ElementId]) -> saltydb_core::Result<CellValue> {
-        // The sandbox lies over the cube's cells: where they are not here,
-        // the node that has them answers through its copy of the sandbox.
-        if let Some(db) = self.inner.database().filter(|db| !db.serves_reads(cube)) {
-            let base = self.inner.model();
-            let sandbox =
-                base.sandbox(&self.owner, &self.name).ok_or_else(|| Error::not_found("Sandbox", self.name.clone()))?;
-            return Ok(db
-                .read_remote_in_sandbox(cube, saltydb_core::places::Places::one(coords), sandbox)?
-                .pop()
-                .unwrap_or(CellValue::Number(0.0)));
-        }
-        model.read_cell(cube, coords)
-    }
-    fn sandbox(&self) -> Option<(String, String)> {
-        Some((self.owner.clone(), self.name.clone()))
     }
 }
 

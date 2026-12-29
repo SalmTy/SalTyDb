@@ -332,9 +332,13 @@ fn execute_query(
     });
     // Where the query's reads are served is decided once for all of it.
     let pin = saltydb_core::ReadPin::default();
+    // (A change set that has changed nothing yet asks as a request on its own
+    // does, where the cells are not here.)
+    let asks = target.as_deref().or_else(|| db.untouched());
     let result = match (&target, &svc.cluster) {
         // MDX pushdown: the leader of the cube's shard materializes the cellset.
-        (Some(t), Some(cluster)) if !pin.run(|| t.serves_reads(&cube)) => {
+        (_, Some(cluster)) if asks.is_some_and(|t| !pin.run(|| t.serves_reads(&cube))) => {
+            let t = asks.expect("a database to ask");
             // (The request's sandbox and session subsets are its own
             // database's: another database's cube is read without them,
             // as where this node reads it.)
@@ -362,17 +366,23 @@ fn execute_query(
                     pin.run(|| {
                         let p = identity.principal_in(&d);
                         let filter = saltydb_core::security::ElementFilter::new(&m, &p);
-                        mdx::execute_taken(&m, &q, opts_mdx, &filter, Some(&*d), Some(&*others), Some(taken))
+                        d.routed(|| {
+                            mdx::execute_taken(&m, &q, opts_mdx, &filter, Some(&*d), Some(&*others), Some(taken))
+                        })
                     })
                 })
             }
             None => pin.run(|| {
                 let p = crate::rest::principal();
                 let filter = saltydb_core::security::ElementFilter::new(&model, &p);
-                mdx::execute_taken(&model, &query, opts_mdx, &filter, Some(&**t), Some(&*others), None)
+                // (By the database's router: which rows of a large grid can hold
+                // something is asked of the rules, and those may read cubes that
+                // are on other nodes.)
+                t.routed(|| mdx::execute_taken(&model, &query, opts_mdx, &filter, Some(&**t), Some(&*others), None))
             }),
         },
-        // Inside a transaction: this node's model, local cells.
+        // Inside a change set: its own model, and the cells as it reads them
+        // (by the thread's router on a cluster: see `batch::run_group`).
         (None, _) => {
             let p = crate::rest::principal();
             let filter = saltydb_core::security::ElementFilter::new(&model, &p);

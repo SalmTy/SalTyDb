@@ -870,14 +870,21 @@ impl Node {
                     // Dynamic subsets list their current members, worked
                     // out as the caller may see them (a top count or a
                     // filter over hidden members would shape the list).
-                    Some(expr) => saltydb_core::mdx::execute_set(
-                        model,
-                        expr,
-                        saltydb_core::mdx::MdxOptions::default(),
-                        &saltydb_core::security::ElementFilter::new(model, &principal()),
-                    )
-                    .map(|a| a.tuples.iter().filter_map(|t| t.first().map(|m| m.name.to_string())).collect())
-                    .unwrap_or_default(),
+                    // (Cells it goes by may be on other nodes.)
+                    Some(expr) => principal()
+                        .routed(|| {
+                            saltydb_core::mdx::execute_set(
+                                model,
+                                expr,
+                                saltydb_core::mdx::MdxOptions::default(),
+                                &saltydb_core::security::ElementFilter::new(model, &principal()),
+                            )
+                        })
+                        .map(|a| a.tuples.iter().filter_map(|t| t.first().map(|m| m.name.to_string())).collect())
+                        .unwrap_or_else(|e| {
+                            super::not_read(e);
+                            Vec::new()
+                        }),
                 };
                 let shared: Arc<str> = h.as_str().into();
                 Nav::Many(

@@ -536,7 +536,7 @@ impl std::fmt::Debug for Database {
 }
 
 mod twophase;
-pub use run_reads::RunReads;
+pub use run_reads::{RunReads, SpreadReads};
 
 /// The `SetHierarchyProperties` op taking a dimension's default hierarchy
 /// properties from `}HierarchyProperties` (`hierarchy0`), when it changes

@@ -401,8 +401,7 @@ impl<'a> Evaluator<'a> {
         // As a total of the cube is worked out, where it can be. (The
         // leaves' cells of another node's cube without rules add up to the
         // same, and are read ahead together.)
-        let apart =
-            self.source.is_some_and(|s| s.is_remote(self.model, target)) && self.model.compiled_rules(target).is_none();
+        let apart = self.read_elsewhere(target) && self.model.compiled_rules(target).is_none();
         if !apart {
             if self.collecting.is_some() {
                 return Ok(V::Empty);
@@ -411,10 +410,7 @@ impl<'a> Evaluator<'a> {
             for (p, meet) in met.iter().filter(|(_, meet)| meet.total.alone().is_none()) {
                 totals[*p] = Some(meet.total.clone());
             }
-            return Ok(V::from(match self.source {
-                Some(s) => s.read_total(self.model, target, &ids, &totals)?,
-                None => crate::rules::read_total(self.model, target, &ids, &totals)?,
-            }));
+            return Ok(V::from(self.read_total(target, &ids, &totals)?));
         }
         // Leaf by leaf: every combination, where several dimensions meet.
         let mut at = vec![0usize; met.len()];
