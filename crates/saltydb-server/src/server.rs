@@ -1798,8 +1798,9 @@ impl Beside {
         Beside::Here(Box::new(packer), 0)
     }
 
-    /// Moves the compressor to a thread of its own, if one may be had.
-    fn part(&mut self) {
+    /// Moves the compressor to a thread of its own, one of `threads`, if one
+    /// may be had.
+    fn part_on(&mut self, threads: &Arc<crate::thread_pool::Threads>) {
         use std::sync::atomic::Ordering;
         let limit = (std::thread::available_parallelism().map_or(4, |n| n.get()) / 2).max(1);
         if BESIDE.fetch_add(1, Ordering::AcqRel) >= limit {
@@ -1816,7 +1817,7 @@ impl Beside {
         let theirs = held.clone();
         let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(8);
         let (tell, told) = std::sync::mpsc::channel();
-        let started = COMPRESSORS.run(move || {
+        let started = threads.run(move || {
             // (Taken back: no thread was to be had then.)
             let Some(mut packer) = theirs.lock().take() else { return };
             let result = (|| {
@@ -1856,7 +1857,7 @@ impl std::io::Write for Beside {
             packer.write_all(buf)?;
             *n = n.saturating_add(buf.len());
             if *n >= BESIDE_FROM_BYTES && *n < usize::MAX / 2 {
-                self.part();
+                self.part_on(&COMPRESSORS);
             }
             return Ok(buf.len());
         }

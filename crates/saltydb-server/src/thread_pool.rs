@@ -65,6 +65,12 @@ impl Threads {
         self.state.lock().started
     }
 
+    /// Threads waiting for a job.
+    #[cfg(test)]
+    pub(crate) fn waiting(&self) -> usize {
+        self.state.lock().idle
+    }
+
     fn work(&self) {
         while let Some(job) = self.next() {
             job();

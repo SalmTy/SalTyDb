@@ -107,11 +107,64 @@ fn a_streamed_body_that_fails_ends_in_an_error() {
     }
 }
 
-/// One large body after another is compressed on the threads the first ones
-/// made: each is its own whole, also after one that broke off amid its
-/// writing, and one whose reader went away.
+/// One large body after another is compressed on one thread, also after one
+/// that fails.
 #[test]
-fn large_bodies_are_compressed_on_threads_used_again() {
+fn compressors_run_on_a_thread_used_again() {
+    use std::io::Write;
+    /// Keeps what it is given, or fails at once.
+    struct Kept(Arc<parking_lot::Mutex<Vec<(std::thread::ThreadId, Vec<u8>)>>>, bool);
+    impl Write for Kept {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.1 {
+                return Err(std::io::Error::other("it fails"));
+            }
+            self.0.lock().push((std::thread::current().id(), buf.to_vec()));
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl Packer for Kept {
+        fn end(self: Box<Self>) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let rest = || {
+        assert!(std::time::Instant::now() < until, "waited too long");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    };
+    // (Threads of the test's own: others' bodies are compressed meanwhile.)
+    let threads = crate::thread_pool::Threads::new("test-compress", std::time::Duration::from_secs(60));
+    let kept = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    for n in 0..24u8 {
+        let fails = n % 3 == 1;
+        let mut body = Beside::new(Kept(kept.clone(), fails));
+        // (Those of other tests may have all the places there are.)
+        body.part_on(&threads);
+        while matches!(body, Beside::Here(..)) {
+            rest();
+            body.part_on(&threads);
+        }
+        let written = (0..4).try_for_each(|_| body.write_all(&[n; 100]));
+        assert_eq!(written.and_then(|()| body.end()).is_err(), fails, "{n}");
+        while threads.waiting() != 1 {
+            rest();
+        }
+    }
+    let kept = kept.lock();
+    let on: std::collections::HashSet<_> = kept.iter().map(|(on, _)| *on).collect();
+    assert_eq!((threads.started(), on.len(), on.contains(&std::thread::current().id())), (1, 1, false));
+    let whole: Vec<u8> = kept.iter().flat_map(|(_, bytes)| bytes.clone()).collect();
+    assert_eq!(whole, (0..24).filter(|n| n % 3 != 1).flat_map(|n| [n; 400]).collect::<Vec<u8>>());
+}
+
+/// Each of many large bodies is its own whole, also after one that broke off
+/// amid its writing, and one whose reader went away.
+#[test]
+fn large_bodies_one_after_another_are_each_their_own() {
     let body = |n: usize| -> Vec<u8> { (0..300_000).flat_map(|i| format!("{n}:{i};").into_bytes()).collect() };
     let streamed = |n: usize, breaks_off: bool| {
         let bytes = body(n);
@@ -129,7 +182,6 @@ fn large_bodies_are_compressed_on_threads_used_again() {
         )
     };
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-    let before = COMPRESSORS.started();
     for n in 0..24 {
         let coding = [Coding::Gzip, Coding::Brotli(1)][n % 2];
         match n % 4 {
@@ -145,10 +197,7 @@ fn large_bodies_are_compressed_on_threads_used_again() {
             }
         }
     }
-    // (No more at once than half the processors: see `BESIDE`.)
-    let limit = (std::thread::available_parallelism().map_or(4, |n| n.get()) / 2).max(1);
-    let made = COMPRESSORS.started() - before;
-    assert!((1..=limit).contains(&made), "{made} threads for 24 bodies");
+    assert!(COMPRESSORS.started() > 0, "none was compressed on a thread of theirs");
 }
 
 /// A streamed body is written on one of the runtime's threads for work
