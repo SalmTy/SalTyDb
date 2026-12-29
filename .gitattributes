@@ -18,3 +18,4 @@
 *.sdcp binary
 *.sdrun binary
 *.sdflt binary
+*.sdtl binary
