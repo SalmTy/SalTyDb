@@ -35,13 +35,39 @@ impl Served {
 /// system picks (bound here and handed to the server: no other program can
 /// take it in between).
 pub fn serve(config: &Config) -> Served {
+    serve_on(config, RequestThreads::Any)
+}
+
+/// The threads a test's server runs its requests on.
+#[derive(Clone, Copy, Debug)]
+pub enum RequestThreads {
+    /// As many as it takes.
+    Any,
+    /// So many, kept for as long as the test may last: requests share them.
+    Kept(usize),
+    /// Each request on a new one.
+    New,
+}
+
+/// `serve`, its requests on these threads.
+pub fn serve_on(config: &Config, threads: RequestThreads) -> Served {
     let registry = Arc::new(Registry::open(config).expect("the test's databases open"));
     let listener = TcpListener::bind("127.0.0.1:0").expect("a port of this machine");
     let port = listener.local_addr().expect("the listener's address").port();
     listener.set_nonblocking(true).expect("a listener that does not block");
     let app = router(registry.clone());
+    let mut runtime = tokio::runtime::Builder::new_multi_thread();
+    match threads {
+        RequestThreads::Any => {}
+        RequestThreads::Kept(n) => {
+            runtime.max_blocking_threads(n).thread_keep_alive(std::time::Duration::from_secs(600));
+        }
+        RequestThreads::New => {
+            runtime.thread_keep_alive(std::time::Duration::ZERO);
+        }
+    }
     std::thread::spawn(move || {
-        tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("a runtime").block_on(async move {
+        runtime.enable_all().build().expect("a runtime").block_on(async move {
             let listener = tokio::net::TcpListener::from_std(listener).expect("the listener, for the runtime");
             // (The server's own accept loop, as the program serves.)
             crate::serve::serve(
@@ -55,6 +81,22 @@ pub fn serve(config: &Config) -> Served {
         });
     });
     Served { port, registry }
+}
+
+/// Requests whose path holds this end in a panic, amid their work.
+static PANIC_AT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Has every request whose path holds `text` end in a panic from here on.
+pub fn panic_at(text: &str) {
+    *PANIC_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(text.to_string());
+}
+
+/// Asked by each request once all it has on its thread is there.
+pub(crate) fn may_panic(path: &str) {
+    let asked = PANIC_AT.lock().unwrap_or_else(|e| e.into_inner()).as_deref().is_some_and(|text| path.contains(text));
+    if asked {
+        panic!("a test asks for a panic at {path}");
+    }
 }
 
 /// What the bodies of every user's requests hold of their shares together

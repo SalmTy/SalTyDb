@@ -741,14 +741,13 @@ impl Transaction<'_> {
         let kept: Vec<Arc<Cube>> =
             self.owned.iter().filter(|c| locked.contains(&NameKey::new(c.name()))).cloned().collect();
         let (mut owned_at, losses) = (self.owned_at.clone(), self.losses);
-        owners::WRITTEN_AT.take();
-        let done = std::mem::replace(self, stand_in).commit();
+        let (done, written) = owners::noting_writes(|| std::mem::replace(self, stand_in).commit());
         let mut next = self.db.begin();
         next.id = id;
         // (What it wrote of them itself is no change by others. Where a
         // shard's leader did not say where in its log, it may be taken for
         // one, and the next commit that writes the cube is refused.)
-        owned_at.extend(owners::WRITTEN_AT.take());
+        owned_at.extend(written);
         (next.owned_at, next.losses) = (owned_at, losses);
         self.reads_of.goes_on_from(next.base.clone());
         next.reads_of = self.reads_of.clone();

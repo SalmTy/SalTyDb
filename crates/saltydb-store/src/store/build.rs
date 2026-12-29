@@ -230,6 +230,12 @@ thread_local! {
     static CHECK_NOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Whether they are (see `CHECK_NOW`).
+#[doc(hidden)]
+pub fn checking_now() -> bool {
+    CHECK_NOW.get()
+}
+
 /// Runs `f` with every run file it opens checked whole first.
 pub fn checking_run_files<T>(f: impl FnOnce() -> T) -> T {
     struct Reset(bool);

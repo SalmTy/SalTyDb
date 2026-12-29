@@ -514,7 +514,9 @@ fn failed_dependency(sub: &Sub, outcomes: &HashMap<String, (u16, Option<String>)
 thread_local! {
     /// The cellsets made by the requests of the change set running on this
     /// thread (`None`: none is running): see `run_group`.
-    static MADE: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+    pub(crate) static MADE: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+    /// Whether this thread runs a batch in a batch (see `one_level_down`).
+    pub(crate) static NESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Notes a cellset made by a request of the change set running here.
@@ -530,7 +532,7 @@ pub(crate) fn made_in_change_set(id: &str) {
 /// let go when the change set is undone (its queries answered "not run",
 /// `424`; a cellset of a cube the change set made, and then took back,
 /// was kept and listed among the user's).
-fn noting_cellsets<T>(run: impl FnOnce() -> T) -> (T, Vec<String>) {
+pub(crate) fn noting_cellsets<T>(run: impl FnOnce() -> T) -> (T, Vec<String>) {
     struct Reset(Option<Vec<String>>);
     impl Drop for Reset {
         fn drop(&mut self) {
@@ -738,10 +740,7 @@ fn run(
 
 /// Runs `f` as the batch in a batch on this thread: `None`, without running
 /// it, within one already.
-fn one_level_down<R>(f: impl FnOnce() -> R) -> Option<R> {
-    thread_local! {
-        static NESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    }
+pub(crate) fn one_level_down<R>(f: impl FnOnce() -> R) -> Option<R> {
     let nested = saltydb_core::Scoped::set(&NESTED, true);
     (!nested.before()).then(f)
 }

@@ -81,7 +81,10 @@ impl ShardExecutor {
                     loop {
                         let job = rx.recv();
                         match job {
-                            Ok(job) => job(),
+                            Ok(job) => {
+                                job();
+                                crate::kept_threads::handed_back("a shard's worker");
+                            }
                             Err(_) => return, // executor dropped
                         }
                     }

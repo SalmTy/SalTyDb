@@ -341,6 +341,7 @@ pub fn spawn_scheduler(
                     run(&db, &logs, &chore, "Admin", true, None)
                 };
                 drop(registration);
+                saltydb_core::kept_threads::handed_back("the scheduler of chores");
                 if let Err(e) = result {
                     tracing::error!(chore = %chore.name, status = e.status, "scheduled chore failed");
                 }

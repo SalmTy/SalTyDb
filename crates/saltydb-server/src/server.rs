@@ -232,6 +232,7 @@ impl Registry {
     /// Opens (and recovers) every configured database.
     pub fn open(config: &Config) -> saltydb_core::Result<Registry> {
         config.validate()?;
+        crate::kept_threads::look_after_requests();
         let default = NameKey::new(config.default_database());
         let mut databases = IndexMap::new();
         // (Before any database is opened: nothing is written to a folder
@@ -1013,7 +1014,7 @@ async fn respond(
                             // (Closed never: the registry keeps it.)
                             false => registry.write_threads.clone().acquire_owned().await.ok(),
                         };
-                        let reply = tokio::task::spawn_blocking(move || {
+                        let reply = crate::kept_threads::blocking(move || {
                             let reply = work.run();
                             drop(held);
                             reply
@@ -1234,7 +1235,7 @@ async fn authenticate(
         return crate::auth::Outcome::Denied(busy);
     };
     let (hosted, headers) = (hosted.clone(), headers.clone());
-    tokio::task::spawn_blocking(move || {
+    crate::kept_threads::blocking(move || {
         crate::auth::authenticate(&hosted.db, &hosted.sessions, &hosted.jwks, &headers, peer)
     })
     .await
@@ -1632,7 +1633,9 @@ fn response_from(
             // it on: the body ends at once, told in the event log, rather
             // than the server ending on a panic.)
             match tokio::runtime::Handle::try_current() {
-                Ok(runtime) => drop(runtime.spawn_blocking(write)),
+                Ok(runtime) => {
+                    drop(runtime.spawn_blocking(move || saltydb_core::kept_threads::work("a request thread", write)))
+                }
                 Err(_) => {
                     if let Err(e) = std::thread::Builder::new().name("saltydb-stream".into()).spawn(write) {
                         tracing::error!(error = %e, "no thread to write a response on: it ends empty");
@@ -2181,7 +2184,7 @@ impl AsyncJobs {
         let jobs = self.jobs.clone();
         let job_id = id.clone();
         let memory = self.memory;
-        tokio::task::spawn_blocking(move || {
+        crate::kept_threads::blocking(move || {
             // (A streamed body is kept as what it wrote: what it would
             // write is otherwise unknown, and it may hold the whole
             // cellset it writes from.)

@@ -29,6 +29,8 @@ pub struct Carried {
     /// database whose cells were worked out on the pool's threads read
     /// this node's copy of cubes that other nodes hold.)
     router: Option<std::sync::Arc<dyn crate::rules::CellRouter + Send + Sync>>,
+    /// The thread the work is on.
+    of: std::thread::ThreadId,
 }
 
 impl Carried {
@@ -42,6 +44,7 @@ impl Carried {
             unreached: crate::unreached::current(),
             hop: crate::rules::hop_from_here(),
             router: crate::rules::router_to_carry(),
+            of: std::thread::current().id(),
         }
     }
 
@@ -49,22 +52,24 @@ impl Carried {
     /// snapshot and where it reads, acting for its user. What the thread
     /// was doing before is put back afterwards.
     pub fn run<R>(self, f: impl FnOnce() -> R) -> R {
-        let Carried { token, read_at, pin, user, unreached, hop, router } = self;
+        let Carried { token, read_at, pin, user, unreached, hop, router, of } = self;
         // (Under the router, the work is this thread's own: `Hop::Here`.)
         let f = move || match router {
             Some(router) => crate::rules::hopped(crate::rules::Hop::Here, || {
                 crate::rules::with_router(&*router, || crate::rules::with_remote_memo(f))
             }),
-            None => crate::rules::hopped(hop, f),
+            // (A part done by its caller after all has the caller's router.)
+            None if of == std::thread::current().id() => crate::rules::hopped(hop, f),
+            None => crate::rules::without_router(|| crate::rules::hopped(hop, f)),
         };
         let _token = crate::cancel::installed(token);
         let _unreached = crate::unreached::install(unreached);
-        crate::audit::acting_as(user, || {
-            crate::cube::reading_at(read_at, || match pin {
-                Some(pin) => pin.run(f),
-                None => f(),
-            })
-        })
+        // (Each as the work has it, also where it has none: what the thread
+        // had of another's was left in place then.)
+        let _user = crate::audit::installed(user);
+        let _read_at = crate::cube::reading_at(read_at);
+        let _pin = crate::ReadPin::installed(pin);
+        f()
     }
 }
 
@@ -108,6 +113,7 @@ mod tests {
             unreached: Some(Default::default()),
             hop: crate::rules::hop_from_here(),
             router: None,
+            of: std::thread::current().id(),
         };
         std::thread::spawn(move || {
             let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

@@ -85,7 +85,28 @@ pub fn stage_detached(model: &mut Model, op: &Op) -> Result<()> {
     stage(model, op, &mut effects, 1, now_ms())
 }
 
+/// Stages an operation on `model`: a model of its own from then on, of a
+/// generation no other has, until it is published with the next one of its
+/// database.
+///
+/// (It had the generation of the model it was copied from. What a thread
+/// keeps by generation, as what a cube's rules lead to, and the view of a
+/// sandbox, was then kept from the staged model for the published one: after
+/// a transaction rolled back, a thread gave a total worked out as if a rule
+/// the transaction had removed were gone.)
 pub(super) fn stage(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_limit: usize, now: u64) -> Result<()> {
+    let cells = op.cells_of().is_some() || matches!(op, Op::SandboxWrite { .. });
+    if cells || op.leaves_cells() {
+        return stage_on(model, op, effects, cache_limit, now);
+    }
+    model.generation = scratch_generation();
+    let staged = stage_on(model, op, effects, cache_limit, now);
+    // (And another than it had half way.)
+    model.generation = scratch_generation();
+    staged
+}
+
+fn stage_on(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_limit: usize, now: u64) -> Result<()> {
     if model.has_locks() {
         check_dimension_lock(model, op)?;
     }

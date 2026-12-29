@@ -20,9 +20,25 @@ const FINISH_DECIDED_AFTER: Duration = Duration::from_millis(250);
 
 thread_local! {
     /// Where in its shard's log each cube was written that this thread wrote
-    /// through the cluster since this was last taken (see
-    /// `Transaction::commit_and_continue`).
-    pub(super) static WRITTEN_AT: std::cell::RefCell<HashMap<NameKey, u64>> = Default::default();
+    /// through the cluster, while that is asked for (see `noting_writes`).
+    pub(crate) static WRITTEN_AT: std::cell::RefCell<Option<HashMap<NameKey, u64>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f`, and says where in their shards' logs it wrote which cubes
+/// through the cluster (see `Transaction::commit_and_continue`).
+pub(crate) fn noting_writes<R>(f: impl FnOnce() -> R) -> (R, HashMap<NameKey, u64>) {
+    let _noting = crate::ScopedRef::set(&WRITTEN_AT, Some(HashMap::new()));
+    let done = f();
+    (done, WRITTEN_AT.take().unwrap_or_default())
+}
+
+/// Notes writes made through the cluster, where that is asked for.
+pub(super) fn note_written(cubes: impl IntoIterator<Item = (NameKey, u64)>) {
+    WRITTEN_AT.with_borrow_mut(|w| {
+        if let Some(w) = w {
+            w.extend(cubes);
+        }
+    });
 }
 
 /// The questions how far the catalog is, by number: one at a time.

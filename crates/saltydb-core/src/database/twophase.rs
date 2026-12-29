@@ -578,11 +578,9 @@ impl Database {
         } else {
             prepared.into_iter().map(commit).collect()
         };
-        owners::WRITTEN_AT.with_borrow_mut(|w| {
-            for (shard, lsn) in written.into_iter().flatten() {
-                w.extend(cubes[&shard].iter().map(|c| (c.clone(), lsn)));
-            }
-        });
+        for (shard, lsn) in written.into_iter().flatten() {
+            owners::note_written(cubes[&shard].iter().map(|c| (c.clone(), lsn)));
+        }
         unseen.map_or(Ok(lsn), Err)
     }
 
@@ -1196,7 +1194,7 @@ mod tests {
         let remote = Arc::new(AnswerLost { refuse: Some(1), ..AnswerLost::new(&db) });
         db.set_remote(remote.clone());
         let holder = Holder { tx: 9, owns: vec![Owned { cube: "Sales".into(), at: 0 }], losses: 0 };
-        let _restore = RestoreHolder(CURRENT_HOLDER.with(|h| h.replace(holder)));
+        let _for = crate::ScopedRef::set(&CURRENT_HOLDER, holder);
         let failed = db.run_two_phase(Vec::new(), shards);
         assert!(matches!(failed, Err(Error::LockTimeout(_))), "{failed:?}");
         assert_eq!(*remote.holders.lock(), [9, 9], "a prepare was sent for no transaction");

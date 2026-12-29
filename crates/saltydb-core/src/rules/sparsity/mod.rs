@@ -143,24 +143,16 @@ pub(super) fn nonzero_keys(
     let single: Vec<bool> = region.iter().map(|r| r.as_ref().is_some_and(|s| s.len() <= 1)).collect();
     let out = loop {
         rounds += 1;
-        IN_PROGRESS.with(|p| {
-            p.borrow_mut().push(Frame {
-                key: busy,
-                parts: parts.clone(),
-                single: single.clone(),
-                approx: fresh.clone(),
-                reentered: false,
-            })
+        let round = Round::begin(Frame {
+            key: busy,
+            parts: parts.clone(),
+            single: single.clone(),
+            approx: fresh.clone(),
+            reentered: false,
         });
-        let mark = FRAMES_USED.with(|u| u.borrow().len());
+        let mark = round.mark;
         let r = nonzero_keys_uncached(model, cube, compiled, dims, region, depth, dense);
-        let frame = IN_PROGRESS.with(|p| {
-            let frame = p.borrow_mut().pop().expect("frame pushed");
-            if p.borrow().is_empty() {
-                CHOICES.with(|c| c.borrow_mut().clear());
-            }
-            frame
-        });
+        let frame = round.end();
         // Approximations used below this frame: our own are resolved by the
         // loop, enclosing ones taint the result.
         let used: Vec<(usize, u64, bool)> = FRAMES_USED.with(|u| u.borrow_mut().split_off(mark));

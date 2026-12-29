@@ -1066,7 +1066,7 @@ pub(in crate::rules) fn seen_seeds_key(g: &Gen, region: &Region) -> Option<SeenS
 }
 
 /// Forgets the seeds noted for a fixpoint when it ends, however it ends.
-pub(in crate::rules) struct SeenSeedsGuard(pub(super) (usize, u64, bool));
+pub(in crate::rules) struct SeenSeedsGuard(pub(in crate::rules) (usize, u64, bool));
 
 impl Drop for SeenSeedsGuard {
     fn drop(&mut self) {

@@ -685,6 +685,7 @@ pub(super) fn serve(
             msg => handle(&cluster, msg, caller.to.number),
         });
         let reply = reply.unwrap_or_else(|e| Msg::Error(e.sent()));
+        saltydb_core::kept_threads::handed_back("a thread that answers a node");
         if write_msg(&mut s, &reply).is_err() {
             return;
         }

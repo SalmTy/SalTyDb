@@ -282,19 +282,41 @@ thread_local! {
     static SESSIONS: std::cell::RefCell<Option<Arc<crate::auth::Sessions>>> = const { std::cell::RefCell::new(None) };
     static PLAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static COMPACT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static COMPACT_WRITTEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static COMPACT_WRITTEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Where the request's attributes come from, when not from their
     /// dimensions alone.
     static ATTRIBUTES: std::cell::RefCell<Option<Attributes>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Whether each of a request's thread-locals is as on a new thread (see
+/// `kept_threads`).
+pub(crate) struct Left {
+    pub(crate) principal: bool,
+    pub(crate) sessions: bool,
+    pub(crate) plain: bool,
+    pub(crate) compact: bool,
+    pub(crate) compact_written: bool,
+    pub(crate) attributes: bool,
+}
+
+pub(crate) fn left() -> Left {
+    Left {
+        principal: PRINCIPAL.with_borrow(Option::is_none),
+        sessions: SESSIONS.with_borrow(Option::is_none),
+        plain: !PLAIN.get(),
+        compact: !COMPACT.get(),
+        compact_written: !COMPACT_WRITTEN.get(),
+        attributes: ATTRIBUTES.with_borrow(Option::is_none),
+    }
 }
 
 /// What attributes are rendered from beside the values written to their
 /// dimensions: the cells of the request's model, for rules of attribute
 /// cubes.
 #[derive(Clone)]
-struct Attributes {
-    model: Arc<Model>,
-    db: Option<Arc<Database>>,
+pub(crate) struct Attributes {
+    pub(crate) model: Arc<Model>,
+    pub(crate) db: Option<Arc<Database>>,
 }
 
 impl Attributes {
@@ -314,7 +336,7 @@ fn compact_format() -> bool {
     COMPACT.with(|c| c.get())
 }
 
-fn with_compact<T>(compact: bool, f: impl FnOnce() -> T) -> T {
+pub(crate) fn with_compact<T>(compact: bool, f: impl FnOnce() -> T) -> T {
     saltydb_core::scoped(&COMPACT, compact, f)
 }
 
@@ -324,7 +346,7 @@ pub(crate) fn plain_metadata() -> bool {
     PLAIN.with(|p| p.get())
 }
 
-fn with_plain<T>(plain: bool, f: impl FnOnce() -> T) -> T {
+pub(crate) fn with_plain<T>(plain: bool, f: impl FnOnce() -> T) -> T {
     saltydb_core::scoped(&PLAIN, plain, f)
 }
 
@@ -344,14 +366,14 @@ pub(crate) fn with_principal<T>(p: saltydb_core::security::Principal, f: impl Fn
 /// the thread a streamed body is written on (after the dispatch, elsewhere:
 /// without it, security would not apply there). Put back when dropped, a
 /// panic included (the thread serves other requests after).
-struct RequestScope {
+pub(crate) struct RequestScope {
     _principal: saltydb_core::ScopedRef<Option<std::rc::Rc<saltydb_core::security::Principal>>>,
     _sessions: saltydb_core::ScopedRef<Option<Arc<crate::auth::Sessions>>>,
     _attributes: saltydb_core::ScopedRef<Option<Attributes>>,
 }
 
 impl RequestScope {
-    fn enter(
+    pub(crate) fn enter(
         principal: std::rc::Rc<saltydb_core::security::Principal>,
         sessions: Option<Arc<crate::auth::Sessions>>,
         attributes: Option<Attributes>,
@@ -1589,8 +1611,13 @@ fn dispatch_secured(db: &mut dyn Backend, svc: &Services, req: &Request) -> Repl
     let compact = format
         .as_deref()
         .map_or(req.conditions.compact, |f| f.contains(&format!("{}.compact=v0", crate::compat::SCHEMA_ALIAS)));
-    COMPACT_WRITTEN.with(|c| c.set(false));
-    let mut reply = match with_compact(compact, || with_plain(metadata_none || compact, || dispatch_if(db, svc, req))) {
+    let _written = saltydb_core::Scoped::set(&COMPACT_WRITTEN, false);
+    let answer = || {
+        #[cfg(feature = "test-support")]
+        crate::testkit::may_panic(req.path);
+        dispatch_if(db, svc, req)
+    };
+    let mut reply = match with_compact(compact, || with_plain(metadata_none || compact, answer)) {
         Ok(r) | Err(r) => r,
     };
     // A single entity's tag is a header too.

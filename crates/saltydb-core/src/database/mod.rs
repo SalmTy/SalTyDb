@@ -378,6 +378,17 @@ impl ReadPin {
         READ_PIN.with(|p| p.borrow().clone())
     }
 
+    /// Has `pin` in force on this thread, or none, until the guard is dropped.
+    pub(crate) fn installed(pin: Option<ReadPin>) -> crate::ScopedRef<Option<ReadPin>> {
+        crate::ScopedRef::set(&READ_PIN, pin)
+    }
+
+    /// Whether both are one query's.
+    #[cfg(test)]
+    pub(crate) fn is(&self, other: &ReadPin) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     /// Runs `f` with this pin in force on the current thread.
     pub fn run<R>(&self, f: impl FnOnce() -> R) -> R {
         crate::scoped_ref(&READ_PIN, Some(self.clone()), f)
@@ -390,7 +401,7 @@ mod decisions;
 pub(crate) use decisions::Decisions;
 mod moves;
 pub use moves::staging_of;
-mod owners;
+pub(crate) mod owners;
 mod remote_noted;
 mod run_reads;
 pub use owners::{Holder, Owned, ShardOwners};
@@ -1106,7 +1117,7 @@ impl Database {
         // then wait for. It was the shard the first try was sent to.)
         self.shards.saw(shard, lsn);
         let cubes = ops.iter().filter_map(Op::cells_of).map(|c| (NameKey::new(c), lsn));
-        owners::WRITTEN_AT.with_borrow_mut(|w| w.extend(cubes));
+        owners::note_written(cubes);
         Ok(lsn)
     }
 
@@ -2001,7 +2012,7 @@ impl Database {
     fn commit_staged_on_cluster(&self, staged: &Model, ops: Vec<Op>, holder: Holder) -> Result<u64> {
         // The shard leaders let the owner's writes through (see
         // [`Transaction::own`]).
-        let _restore = RestoreHolder(CURRENT_HOLDER.with(|h| h.replace(holder)));
+        let _for = crate::ScopedRef::set(&CURRENT_HOLDER, holder);
         if let Some(lsn) = self.commit_staged_two_phase(staged, &ops)? {
             return Ok(lsn);
         }
@@ -2311,18 +2322,7 @@ const MOVED: &str = "moved to another shard";
 thread_local! {
     /// The transaction whose writes the current thread commits through the
     /// cluster (0: none); see [`Remote::execute_as`].
-    static CURRENT_HOLDER: std::cell::RefCell<Holder> = std::cell::RefCell::new(Holder::default());
-}
-
-/// Puts back the holder [`CURRENT_HOLDER`] had when it is dropped (a panic
-/// on the way included).
-struct RestoreHolder(Holder);
-
-impl Drop for RestoreHolder {
-    fn drop(&mut self) {
-        let was = std::mem::take(&mut self.0);
-        CURRENT_HOLDER.with(|h| *h.borrow_mut() = was);
-    }
+    pub(crate) static CURRENT_HOLDER: std::cell::RefCell<Holder> = std::cell::RefCell::new(Holder::default());
 }
 
 /// Says that a thread the database relies on could not be started: without

@@ -14,7 +14,7 @@
 
 use std::collections::VecDeque;
 use std::marker::PhantomData;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -72,6 +72,13 @@ impl Pool {
         POOL.get_or_init(|| Pool::new(crate::numa::cores() * 2))
     }
 
+    /// Whether every thread the pool has waits for a part.
+    #[cfg(test)]
+    pub(crate) fn rests(&self) -> bool {
+        let state = self.state.lock();
+        state.idle == state.threads && state.queue.is_empty()
+    }
+
     /// Threads the pool has now.
     #[cfg(test)]
     pub(crate) fn threads(&self) -> usize {
@@ -109,6 +116,7 @@ impl Pool {
     /// none has come for a while.
     fn serve(&self, first: Job) {
         first();
+        crate::kept_threads::handed_back("a thread for the parts of a work");
         loop {
             let job = {
                 let mut state = self.state.lock();
@@ -126,16 +134,18 @@ impl Pool {
                 }
             };
             job();
+            crate::kept_threads::handed_back("a thread for the parts of a work");
         }
     }
 }
 
-/// The parts of a work still running, and whether one panicked unseen.
+/// The parts of a work still running, and how many panicked and were not
+/// waited for.
 #[derive(Default)]
 struct Running {
     parts: Mutex<usize>,
     none: Condvar,
-    panicked: AtomicBool,
+    panicked: AtomicUsize,
 }
 
 /// Where the parts of one work are started (see [`scope`]).
@@ -177,7 +187,7 @@ where
         let _wait = Wait(&scope.running);
         f(&scope)
     };
-    if scope.running.panicked.load(Ordering::Relaxed) {
+    if scope.running.panicked.load(Ordering::Relaxed) > 0 {
         panic!("a part of a work panicked");
     }
     out
@@ -185,24 +195,26 @@ where
 
 /// A part started with [`spawn`]: on a thread of the pool, or done on the
 /// caller's already (its result is in the slot either way).
-pub struct Part<'scope, T>(Arc<Slot<T>>, PhantomData<&'scope ()>);
+pub struct Part<'scope, T>(Arc<Slot<T>>, Arc<Running>, PhantomData<&'scope ()>);
 
 /// Where a part on a thread leaves its result.
 pub struct Slot<T> {
     result: Mutex<Option<std::thread::Result<T>>>,
     done: Condvar,
-    /// Its result is waited for: a panic is the waiter's to see.
-    joined: AtomicBool,
 }
 
 impl<T> Part<'_, T> {
     /// The part's result (as `ScopedJoinHandle::join`).
     pub fn join(self) -> std::thread::Result<T> {
         let slot = self.0;
-        slot.joined.store(true, Ordering::Relaxed);
         let mut result = slot.result.lock();
         loop {
             if let Some(result) = result.take() {
+                // (Its panic is the waiter's to see, however long before this
+                // it was: the scope panicked too where it came first.)
+                if result.is_err() {
+                    self.1.panicked.fetch_sub(1, Ordering::Relaxed);
+                }
                 return result;
             }
             slot.done.wait(&mut result);
@@ -216,7 +228,7 @@ where
     T: Send + 'scope,
     F: FnOnce() -> T + Send + 'scope,
 {
-    let slot = Arc::new(Slot { result: Mutex::new(None), done: Condvar::new(), joined: AtomicBool::new(false) });
+    let slot = Arc::new(Slot { result: Mutex::new(None), done: Condvar::new() });
     let theirs = slot.clone();
     let running = scope.running.clone();
     // What the calling thread's work is: the part reads at its snapshot, is
@@ -226,8 +238,8 @@ where
     let carried = crate::context::Carried::capture();
     let job: Box<dyn FnOnce() + Send + 'scope> = Box::new(move || {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| carried.run(f)));
-        if result.is_err() && !theirs.joined.load(Ordering::Relaxed) {
-            running.panicked.store(true, Ordering::Relaxed);
+        if result.is_err() {
+            running.panicked.fetch_add(1, Ordering::Relaxed);
         }
         *theirs.result.lock() = Some(result);
         theirs.done.notify_all();
@@ -251,7 +263,7 @@ where
     if let Err(job) = scope.pool.submit(job) {
         job();
     }
-    Part(slot, PhantomData)
+    Part(slot, scope.running.clone(), PhantomData)
 }
 
 /// Does each of `work` with `f`, at the same time: requests to other nodes,
@@ -536,9 +548,15 @@ mod tests {
     #[test]
     fn a_panic_is_seen_and_the_thread_goes_on() {
         let pool = pool(1);
-        let joined = scope_in(pool, |s| spawn(s, || -> u64 { panic!("in a part") }).join());
-        assert!(joined.is_err());
-        std::thread::sleep(Duration::from_millis(50));
+        for wait in [0, 30] {
+            let joined = scope_in(pool, |s| {
+                let part = spawn(s, || -> u64 { panic!("in a part") });
+                std::thread::sleep(Duration::from_millis(wait));
+                part.join()
+            });
+            assert!(joined.is_err());
+            std::thread::sleep(Duration::from_millis(50));
+        }
         let unseen = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             scope_in(pool, |s| {
                 spawn(s, || panic!("in a part"));

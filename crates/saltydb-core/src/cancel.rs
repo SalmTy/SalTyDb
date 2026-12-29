@@ -16,8 +16,9 @@ use crate::error::{Error, Result};
 #[derive(Debug, Default)]
 struct State {
     cancelled: AtomicBool,
-    /// What the work waits for, and since when.
-    waiting: parking_lot::Mutex<Option<(String, Instant)>>,
+    /// What the work waits for, and since when, by number: its parts wait at
+    /// the same time, and none ends in the order they began. The last is told.
+    waiting: parking_lot::Mutex<(u64, Vec<(u64, String, Instant)>)>,
     /// Whose work it is, when it is a user's (what the user's queries hold
     /// together is bounded, see `mdx::query_memory`).
     owner: std::sync::OnceLock<Arc<str>>,
@@ -47,7 +48,7 @@ impl Token {
 
     /// What the work is waiting for right now, and for how long.
     pub fn waiting(&self) -> Option<(String, Duration)> {
-        self.0.waiting.lock().as_ref().map(|(what, since)| (what.clone(), since.elapsed()))
+        self.0.waiting.lock().1.last().map(|(_, what, since)| (what.clone(), since.elapsed()))
     }
 
     /// Says whose work this is (the first owner set stays).
@@ -62,15 +63,20 @@ impl Token {
 }
 
 /// Says what the current thread's work waits for until the guard is
-/// dropped (the wait before it, if any, shows again then). Without a token
+/// dropped (the last of the others that go on, if any, shows then). Without a token
 /// on the thread nothing is recorded and `what` is not called.
 pub fn waiting_for(what: impl FnOnce() -> String) -> Waiting {
     if let Some(hook) = WAIT_HOOK.get() {
         hook(true);
     }
     let Some(token) = current() else { return Waiting(None) };
-    let before = token.0.waiting.lock().replace((what(), Instant::now()));
-    Waiting(Some((token, before)))
+    let what = what();
+    let mut waiting = token.0.waiting.lock();
+    waiting.0 += 1;
+    let number = waiting.0;
+    waiting.1.push((number, what, Instant::now()));
+    drop(waiting);
+    Waiting(Some((token, number)))
 }
 
 /// Takes a guard: at once when `now` gives one, else by `wait`, saying
@@ -140,12 +146,16 @@ pub fn write<'a, T>(
 }
 
 /// See [`waiting_for`].
-pub struct Waiting(Option<(Token, Option<(String, Instant)>)>);
+pub struct Waiting(Option<(Token, u64)>);
 
 impl Drop for Waiting {
     fn drop(&mut self) {
-        if let Some((token, before)) = self.0.take() {
-            *token.0.waiting.lock() = before;
+        if let Some((token, number)) = self.0.take() {
+            // (This wait and no other. Each put back what it had found, and of
+            // two parts whose waits crossed the last to end put back the one
+            // that was over: the work was listed as waiting for it from then
+            // on.)
+            token.0.waiting.lock().1.retain(|(n, _, _)| *n != number);
         }
         if let Some(hook) = WAIT_HOOK.get() {
             hook(false);

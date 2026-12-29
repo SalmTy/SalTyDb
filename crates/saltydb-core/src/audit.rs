@@ -558,6 +558,12 @@ pub fn acting() -> Option<String> {
     ACTOR.with(|a| a.borrow().clone())
 }
 
+/// Makes `user` the one this thread acts for, or nobody, until the guard is
+/// dropped.
+pub(crate) fn installed(user: Option<String>) -> crate::ScopedRef<Option<String>> {
+    crate::ScopedRef::set(&ACTOR, user)
+}
+
 /// Runs `f` acting for `user` when there is one (work handed to another
 /// thread takes its caller's user with it).
 pub fn acting_as<T>(user: Option<String>, f: impl FnOnce() -> T) -> T {

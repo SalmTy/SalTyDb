@@ -37,6 +37,12 @@ pub fn with_router<R>(router: &dyn CellRouter, f: impl FnOnce() -> R) -> R {
     crate::scoped(&CHECKED_HERE, false, f)
 }
 
+/// Runs `f` with no router, whatever the thread had.
+pub(crate) fn without_router<R>(f: impl FnOnce() -> R) -> R {
+    let _router = crate::Scoped::set(&ROUTER, None);
+    crate::scoped(&CHECKED_HERE, false, f)
+}
+
 /// Where a thread's work stands to the router that serves `DB()`.
 ///
 /// A router that can be shared (a database's) goes with work handed to
@@ -98,6 +104,17 @@ thread_local! {
 /// Cells of a batch below which a collecting pass is not worth its while.
 pub(super) const PREFETCH_MIN_CELLS: usize = 4;
 
+/// Runs `f` with the cells of other nodes it reads noted and read as empty,
+/// and gives them, by cube.
+///
+/// (Over with the pass, also where it panics: a thread that went on after it
+/// noted every cell of another node, and read it as empty, for good.)
+pub(super) fn collecting_pass(f: impl FnOnce()) -> FxHashMap<String, Vec<Vec<ElementId>>> {
+    let _collecting = crate::ScopedRef::set(&COLLECTING, Some(FxHashMap::default()));
+    f();
+    COLLECTING.take().unwrap_or_default()
+}
+
 /// Fetches the cells of other nodes that evaluating `f` will read, in one
 /// round trip per cube, before `f` runs for real: `f` is run once with
 /// every such cell not yet known reading as empty while their addresses are
@@ -109,9 +126,7 @@ pub(super) fn prefetch_remote<R>(r: &dyn CellRouter, model: &Model, f: impl Fn()
     if outer || REMOTE_MEMO.with(|m| m.borrow().is_none()) {
         return f();
     }
-    COLLECTING.with(|c| *c.borrow_mut() = Some(FxHashMap::default()));
-    let _ = f();
-    let wanted = COLLECTING.with(|c| c.borrow_mut().take()).unwrap_or_default();
+    let wanted = collecting_pass(|| drop(f()));
     // (Each cube's places as one block: the noted lists go as they are
     // taken in, not copied cell by cell for the message.)
     let mut asks: Vec<(&Arc<Cube>, crate::places::Places)> = Vec::with_capacity(wanted.len());

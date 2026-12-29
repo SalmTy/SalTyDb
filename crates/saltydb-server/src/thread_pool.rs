@@ -62,6 +62,7 @@ impl Threads {
     fn work(&self) {
         while let Some(job) = self.next() {
             job();
+            saltydb_core::kept_threads::handed_back(self.name);
         }
     }
 

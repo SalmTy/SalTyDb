@@ -170,7 +170,7 @@ thread_local! {
     /// ever once a writer has come between the two (a reader does not pass
     /// a waiting writer, and the writer waits for the first read). Nothing
     /// shows it until then; here the second read stops the program at once.
-    static READING: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+    pub(crate) static READING: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 impl<T> ReadMostly<T> {

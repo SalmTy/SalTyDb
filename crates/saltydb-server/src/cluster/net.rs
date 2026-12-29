@@ -111,7 +111,7 @@ impl Net {
             _ => None,
         };
         let asked = Instant::now();
-        let reply = tokio::task::spawn_blocking(move || {
+        let reply = crate::kept_threads::blocking(move || {
             let began = asked.elapsed();
             let reply = cluster.call(target, &msg, true, Wait::For(limit));
             if let Some(vote) = vote {

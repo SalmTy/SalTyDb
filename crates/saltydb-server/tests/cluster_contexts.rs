@@ -17,6 +17,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[path = "cluster_contexts/leaks.rs"]
+mod leaks;
+
 const E: &str = "east";
 const W: &str = "west";
 const IDS: [&str; 3] = ["a", "b", "c"];
@@ -33,6 +36,9 @@ struct Node {
     /// The user and password its requests are sent as (none: no
     /// security).
     as_user: std::sync::Mutex<Option<(String, String)>>,
+    /// The sessions those opened, by database and user (a password's check
+    /// takes its time on purpose).
+    sessions: std::sync::Mutex<std::collections::HashMap<(String, String), String>>,
 }
 
 struct Cluster {
@@ -95,9 +101,20 @@ impl Cluster {
     }
 
     fn of(nodes: usize, secured: bool) -> Cluster {
+        Cluster::on(nodes, secured, 512)
+    }
+
+    /// `of`, the nodes' requests on `threads` threads together.
+    fn on(nodes: usize, secured: bool, threads: usize) -> Cluster {
         let turn = TURNS.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
-        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .max_blocking_threads(threads)
+            .thread_keep_alive(Duration::from_secs(600))
+            .enable_all()
+            .build()
+            .unwrap();
         let peers: Vec<u16> = (0..nodes).map(|_| free_port()).collect();
         let nodes = (0..nodes)
             .map(|me| {
@@ -113,7 +130,13 @@ impl Cluster {
                     axum::serve(listener, router(reg)).await.unwrap();
                 });
                 let as_user = secured.then(|| ("admin".to_string(), ADMIN_PASSWORD.to_string()));
-                Node { registry, origin: format!("http://127.0.0.1:{port}"), server, as_user: as_user.into() }
+                Node {
+                    registry,
+                    origin: format!("http://127.0.0.1:{port}"),
+                    server,
+                    as_user: as_user.into(),
+                    sessions: Default::default(),
+                }
             })
             .collect();
         Cluster { _rt: rt, nodes, _dir: dir, _turn: turn }
@@ -164,14 +187,22 @@ impl Node {
     fn call(&self, db: &str, method: &str, path: &str, body: Value) -> (u16, Value) {
         let url = format!("{}/{db}/api/v1/{path}", self.origin);
         let text = (!body.is_null()).then(|| body.to_string());
-        let auth = self.as_user.lock().unwrap().as_ref().map(|(u, pw)| basic(u, pw));
+        let who = self.as_user.lock().unwrap().clone();
+        let of = who.as_ref().map(|(u, _)| (db.to_string(), u.clone()));
+        let session = of.as_ref().and_then(|of| self.sessions.lock().unwrap().get(of).cloned());
+        let auth = who.map(|(u, pw)| basic(&u, &pw));
         let mut headers = vec![("Content-Type", "application/json")];
-        if let Some(a) = &auth {
-            headers.push(("Authorization", a));
+        match (&session, &auth) {
+            (Some(session), _) => headers.push(("Cookie", session)),
+            (None, Some(auth)) => headers.push(("Authorization", auth)),
+            _ => {}
         }
         let r = http::send(method, &url, &headers, text.as_deref().map(str::as_bytes))
             .unwrap_or_else(|e| panic!("{method} {path}: {e}"));
         let status = r.code();
+        if let (Some(of), Some(opened)) = (of, r.header("Set-Cookie").and_then(|c| c.split(';').next())) {
+            self.sessions.lock().unwrap().insert(of, opened.to_string());
+        }
         let text = r.into_string().unwrap_or_default();
         (status, serde_json::from_str(&text).unwrap_or(Value::String(text)))
     }
@@ -241,7 +272,10 @@ fn model() -> Cluster {
 }
 
 fn model_of(secured: bool) -> Cluster {
-    let cl = Cluster::start(secured);
+    model_on(Cluster::start(secured))
+}
+
+fn model_on(cl: Cluster) -> Cluster {
     let a = cl.n(0);
     for db in [E, W] {
         a.ok(db, "POST", "Dimensions", dimension("R", &["r1", "r2", "r3"]));

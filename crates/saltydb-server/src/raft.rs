@@ -1687,7 +1687,7 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
         let log = self.log.clone();
         // The database may block (fsync, waiting for the catalog): keep it
         // off the runtime's worker threads.
-        tokio::task::spawn_blocking(move || -> Result<(), std::io::Error> {
+        crate::kept_threads::blocking(move || -> Result<(), std::io::Error> {
             for (e, responder) in entries {
                 let e = &e;
                 let index = e.log_id.index;
@@ -1762,7 +1762,7 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
         let meta = meta.clone();
         let staged = self.log.staged.clone();
         let saving = self.log.saving.clone();
-        tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        crate::kept_threads::blocking(move || -> std::io::Result<()> {
             // (No command is still coming where a snapshot was taken.)
             staged.wipe();
             // The snapshot's log id, for the database's position once it
@@ -1826,7 +1826,7 @@ impl RaftSnapshotBuilder<TypeConfig> for SnapshotBuilder {
         let index = loop {
             let db = self.db.upgrade().ok_or_else(|| io("database closed"))?;
             let (target, target_parts, staged) = (building.clone(), parts.clone(), self.log.staged.clone());
-            let built = tokio::task::spawn_blocking(move || {
+            let built = crate::kept_threads::blocking(move || {
                 // Not while a large command's pieces are still coming (see `Staged`).
                 staged.if_none_open(db.applied_lsn(group), || -> saltydb_core::Result<u64> {
                     let Some(shard) = group else {

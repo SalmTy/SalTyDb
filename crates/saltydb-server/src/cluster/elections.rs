@@ -89,7 +89,7 @@ async fn time_the_disk(cluster: Weak<Cluster>, log: LogStore, db: String, saved:
     if let Some((_, took)) = last.filter(|(at, took)| at.elapsed() < (*took).max(TIMED_EVERY)) {
         return took;
     }
-    let took = tokio::task::spawn_blocking(move || log.time_a_write()).await.unwrap_or(saved);
+    let took = crate::kept_threads::blocking(move || log.time_a_write()).await.unwrap_or(saved);
     *last = Some((Instant::now(), took));
     took
 }

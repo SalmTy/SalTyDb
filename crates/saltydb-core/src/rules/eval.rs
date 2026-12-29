@@ -563,6 +563,14 @@ pub(super) const SNAPSHOT_READS_LIMIT: usize = 1 << 16;
 /// with this, 20 MB at most).
 const SNAPSHOT_READS_TEXT: usize = 256;
 
+/// What the cells of a cube no rule gives are kept by: its data and its
+/// dimensions, as a total changes with the elements under it and their
+/// weights. (By the data alone, a thread that had read a total for one query
+/// gave it to the next as it was before a weight was changed.)
+fn stored_stamp(model: &Model, cube: &Cube, version: u64) -> Result<u64> {
+    Ok(mix_version(crate::model::structure_stamp(&model.cube_dims(cube)?), version))
+}
+
 /// Reads a cell for `DB`, remembering it when reading a snapshot.
 pub(super) fn snapshot_read(model: &Model, cube: &Cube, coords: &[ElementId]) -> Result<CellValue> {
     let Some(version) = cube.snapshot_version() else { return model.read_cell(cube, coords) };
@@ -588,9 +596,9 @@ pub(super) fn snapshot_read(model: &Model, cube: &Cube, coords: &[ElementId]) ->
             let key = match model.cube_rules(cube).map(|r| r.compiled(model, cube)) {
                 Some(c) => match c.as_ref() {
                     Ok(c) => rules_stamp(model, cube, c).map(|s| mix_version(s, version)),
-                    Err(_) => Some(version),
+                    Err(_) => Some(stored_stamp(model, cube, version)?),
                 },
-                None => Some(version),
+                None => Some(stored_stamp(model, cube, version)?),
             };
             if in_evaluation {
                 scratch_mut(|s| s.snapshot_keys.push((instance, version, key)));

@@ -863,7 +863,7 @@ pub(crate) const SLICE_LEAVES: usize = 1 << 20;
 thread_local! {
     /// While set, slices of new cells are worked out and not kept (see
     /// [`keeping_none`]).
-    static KEEP_NONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static KEEP_NONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Runs `f` with the slices it works out for new cells kept by nothing,

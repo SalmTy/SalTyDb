@@ -75,7 +75,7 @@ const OTHER: &str = "a piece of a column in another form than its writer takes f
 
 thread_local! {
     /// The most a column read on this thread may hold (`at_most`).
-    static MOST: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+    pub(crate) static MOST: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
 }
 
 /// Runs `read` with every column it reads on this thread held to `most`

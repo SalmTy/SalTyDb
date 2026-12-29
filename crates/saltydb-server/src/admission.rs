@@ -91,7 +91,7 @@ thread_local! {
     /// The admission this thread holds a write's place in, and how many
     /// waits deep it is (its place is given up while that is not zero), and
     /// whether the write is a long one.
-    static PLACE: std::cell::Cell<(*const Admission, u32, bool)> = const { std::cell::Cell::new((std::ptr::null(), 0, false)) };
+    pub(crate) static PLACE: std::cell::Cell<(*const Admission, u32, bool)> = const { std::cell::Cell::new((std::ptr::null(), 0, false)) };
 }
 
 /// The engine's wait hook (see `saltydb_core::cancel::set_wait_hook`): a
