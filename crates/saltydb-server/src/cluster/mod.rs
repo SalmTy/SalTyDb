@@ -271,7 +271,7 @@ enum Msg {
         strict_names: bool,
         /// Whether the cells' rule flags and picklists are worked out with
         /// them (`MdxOptions::cell_flags`): not for a request that shows
-        /// none, which they could refuse.
+        /// its cells without them, which they could refuse.
         cell_flags: bool,
         identity: Option<(String, Vec<String>, bool)>,
         /// The sandbox the query reads through: owner, name and the

@@ -349,10 +349,12 @@ fn execute_query(
             let sandbox = model.seen_through();
             let session_subsets = if database.is_none() { db.session_subsets() } else { Default::default() };
             marked = true;
-            // (That node has the cells the flags go by: it works them out where
-            // this request shows them. Asked for always, a picklist that goes by
-            // a third node that does not answer refused a query of values too.)
-            let opts = saltydb_core::mdx::MdxOptions { cell_flags: shows_flags, ..opts_mdx };
+            // (That node has the cells the flags go by: it works them out, for
+            // this request or for the reader to come where it shows no cells. Not
+            // for one that shows its cells without them: a picklist that goes by a
+            // third node that does not answer refused a query of values too.)
+            let cell_flags = shows_flags || !cells_expanded;
+            let opts = saltydb_core::mdx::MdxOptions { cell_flags, ..opts_mdx };
             t.refuse_if_unfinished(cube.shard()).and_then(|()| {
                 cluster.execute_mdx(t.name(), cube.shard(), text, opts, &model, identity, sandbox, session_subsets)
             })

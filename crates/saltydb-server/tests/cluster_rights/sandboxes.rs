@@ -261,6 +261,10 @@ fn what_is_told_of_cells_in_a_sandbox_is_a_single_servers() {
             let (_, _, body) = made(cube, all);
             asks.push(vec![("POST".into(), format!("ExecuteMDX?{CELLS}"), body)]);
             asks.push(vec![made(cube, all), get(format!("$q/Cells?{shown}"))]);
+            // (Shown without them first: they are left to the second reader.)
+            let (method, _, body) = made(cube, all);
+            let values = "ExecuteMDX?$expand=Cells($select=Value)".to_string();
+            asks.push(vec![(method, values, body), get(format!("$q/Cells?{shown}"))]);
             for i in 0..rows.len() {
                 asks.push(vec![made(cube, all), get(format!("$q/Cells({i})/DrillthroughScripts"))]);
             }
