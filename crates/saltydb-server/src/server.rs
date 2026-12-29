@@ -232,6 +232,7 @@ impl Registry {
     /// Opens (and recovers) every configured database.
     pub fn open(config: &Config) -> saltydb_core::Result<Registry> {
         config.validate()?;
+        crate::kept_threads::look_after_requests();
         let default = NameKey::new(config.default_database());
         let mut databases = IndexMap::new();
         // (Before any database is opened: nothing is written to a folder
@@ -1022,7 +1023,7 @@ async fn respond(
                             // (Closed never: the registry keeps it.)
                             false => registry.write_threads.clone().acquire_owned().await.ok(),
                         };
-                        let reply = tokio::task::spawn_blocking(move || {
+                        let reply = crate::kept_threads::blocking(move || {
                             let reply = work.run();
                             drop(held);
                             reply
@@ -1243,7 +1244,7 @@ async fn authenticate(
         return crate::auth::Outcome::Denied(busy);
     };
     let (hosted, headers) = (hosted.clone(), headers.clone());
-    tokio::task::spawn_blocking(move || {
+    crate::kept_threads::blocking(move || {
         crate::auth::authenticate(&hosted.db, &hosted.sessions, &hosted.jwks, &headers, peer)
     })
     .await
@@ -1641,7 +1642,9 @@ fn response_from(
             // it on: the body ends at once, told in the event log, rather
             // than the server ending on a panic.)
             match tokio::runtime::Handle::try_current() {
-                Ok(runtime) => drop(runtime.spawn_blocking(write)),
+                Ok(runtime) => {
+                    drop(runtime.spawn_blocking(move || saltydb_core::kept_threads::work("a request thread", write)))
+                }
                 Err(_) => {
                     if let Err(e) = std::thread::Builder::new().name("saltydb-stream".into()).spawn(write) {
                         tracing::error!(error = %e, "no thread to write a response on: it ends empty");
@@ -1784,12 +1787,18 @@ const BESIDE_FROM_BYTES: usize = 1 << 20;
 /// that a body is compressed where it is written.
 static BESIDE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// The threads they run on, used again: with the processors taken by other
+/// work a new one began so late that the body waited for it (102 ms for a body
+/// that takes 59 so).
+static COMPRESSORS: std::sync::LazyLock<Arc<crate::thread_pool::Threads>> =
+    std::sync::LazyLock::new(|| crate::thread_pool::Threads::new("saltydb-compress", Duration::from_secs(10)));
+
 /// A streamed body's compressor: on the writing thread at first, then on
 /// one of its own (see `BESIDE_FROM_BYTES`), fed through a short queue of
 /// the writer's blocks.
 enum Beside {
     Here(Box<dyn Packer>, usize),
-    There(std::sync::mpsc::SyncSender<Vec<u8>>, std::thread::JoinHandle<std::io::Result<()>>),
+    There(std::sync::mpsc::SyncSender<Vec<u8>>, std::sync::mpsc::Receiver<std::io::Result<()>>),
     Ended,
 }
 
@@ -1798,8 +1807,9 @@ impl Beside {
         Beside::Here(Box::new(packer), 0)
     }
 
-    /// Moves the compressor to a thread of its own, if one may be had.
-    fn part(&mut self) {
+    /// Moves the compressor to a thread of its own, one of `threads`, if one
+    /// may be had.
+    fn part_on(&mut self, threads: &Arc<crate::thread_pool::Threads>) {
         use std::sync::atomic::Ordering;
         let limit = (std::thread::available_parallelism().map_or(4, |n| n.get()) / 2).max(1);
         if BESIDE.fetch_add(1, Ordering::AcqRel) >= limit {
@@ -1815,26 +1825,25 @@ impl Beside {
         let held = Arc::new(parking_lot::Mutex::new(Some(packer)));
         let theirs = held.clone();
         let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(8);
-        let started = std::thread::Builder::new().name("saltydb-compress".into()).spawn(move || {
+        let (tell, told) = std::sync::mpsc::channel();
+        let started = threads.run(move || {
+            // (Taken back: no thread was to be had then.)
+            let Some(mut packer) = theirs.lock().take() else { return };
             let result = (|| {
-                let mut packer = theirs.lock().take().ok_or_else(|| std::io::Error::other("no compressor"))?;
                 for block in rx {
                     packer.write_all(&block)?;
                 }
                 packer.end()
             })();
             BESIDE.fetch_sub(1, Ordering::AcqRel);
-            result
+            let _ = tell.send(result);
         });
-        *self = match started {
-            Ok(thread) => Beside::There(tx, thread),
-            Err(_) => {
+        *self = match started.err().and_then(|_| held.lock().take()) {
+            Some(packer) => {
                 BESIDE.fetch_sub(1, Ordering::AcqRel);
-                match held.lock().take() {
-                    Some(packer) => Beside::Here(packer, usize::MAX / 2),
-                    None => Beside::Ended,
-                }
+                Beside::Here(packer, usize::MAX / 2)
             }
+            None => Beside::There(tx, told),
         };
     }
 
@@ -1842,9 +1851,9 @@ impl Beside {
     fn end(self) -> std::io::Result<()> {
         match self {
             Beside::Here(packer, _) => packer.end(),
-            Beside::There(tx, thread) => {
+            Beside::There(tx, ended) => {
                 drop(tx);
-                thread.join().unwrap_or_else(|_| Err(std::io::Error::other("the compressing thread ended")))
+                ended.recv().unwrap_or_else(|_| Err(std::io::Error::other("the compressing thread ended")))
             }
             Beside::Ended => Err(std::io::Error::other("the compressor is gone")),
         }
@@ -1857,20 +1866,20 @@ impl std::io::Write for Beside {
             packer.write_all(buf)?;
             *n = n.saturating_add(buf.len());
             if *n >= BESIDE_FROM_BYTES && *n < usize::MAX / 2 {
-                self.part();
+                self.part_on(&COMPRESSORS);
             }
             return Ok(buf.len());
         }
         match std::mem::replace(self, Beside::Ended) {
-            Beside::There(tx, thread) => {
+            Beside::There(tx, ended) => {
                 if tx.send(buf.to_vec()).is_ok() {
-                    *self = Beside::There(tx, thread);
+                    *self = Beside::There(tx, ended);
                     return Ok(buf.len());
                 }
                 // The thread ended: with what it failed on (the client
                 // went away, as a rule).
                 drop(tx);
-                Err(match thread.join() {
+                Err(match ended.recv() {
                     Ok(Err(e)) => e,
                     _ => std::io::Error::other("the compressing thread ended"),
                 })
@@ -2190,7 +2199,7 @@ impl AsyncJobs {
         let jobs = self.jobs.clone();
         let job_id = id.clone();
         let memory = self.memory;
-        tokio::task::spawn_blocking(move || {
+        crate::kept_threads::blocking(move || {
             // (A streamed body is kept as what it wrote: what it would
             // write is otherwise unknown, and it may hold the whole
             // cellset it writes from.)

@@ -218,9 +218,17 @@ pub trait Remote: Send + Sync {
     }
     /// Brings this node's catalog as far as its leader's (a moment at
     /// most): a run's cells a shard refused for a model change this node
-    /// had yet to apply are resolved again on it.
+    /// had yet to apply are resolved again on it. As far as it gets: whether
+    /// that is all there is, `confirm_catalog` says.
     fn follow_catalog(&self, database: &str) {
         let _ = database;
+    }
+    /// Brings this node's catalog as far as it was committed when this was
+    /// called. An error where that is not known to have come about: this node
+    /// may lack what the others decided, then.
+    fn confirm_catalog(&self, database: &str) -> Result<()> {
+        let _ = database;
+        Ok(())
     }
     /// For a replica of a shard here: the shard log position the leader had
     /// committed as of its last message, when that message is recent (a
@@ -403,6 +411,17 @@ impl ReadPin {
         READ_PIN.with(|p| p.borrow().clone())
     }
 
+    /// Has `pin` in force on this thread, or none, until the guard is dropped.
+    pub(crate) fn installed(pin: Option<ReadPin>) -> crate::ScopedRef<Option<ReadPin>> {
+        crate::ScopedRef::set(&READ_PIN, pin)
+    }
+
+    /// Whether both are one query's.
+    #[cfg(test)]
+    pub(crate) fn is(&self, other: &ReadPin) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     /// Runs `f` with this pin in force on the current thread.
     pub fn run<R>(&self, f: impl FnOnce() -> R) -> R {
         crate::scoped_ref(&READ_PIN, Some(self.clone()), f)
@@ -416,7 +435,7 @@ pub(crate) use decisions::Decisions;
 mod moves;
 pub(crate) use moves::is_staging;
 pub use moves::staging_of;
-mod owners;
+pub(crate) mod owners;
 mod remote_noted;
 mod router;
 mod run_reads;
@@ -465,6 +484,11 @@ pub struct Database {
     remote: RwLock<Option<Arc<dyn Remote>>>,
     /// Signalled whenever a catalog record is appended.
     catalog_signal: (Mutex<()>, Condvar),
+    /// Told once an entry of a shard that prepares, commits or aborts a
+    /// transaction is applied (see `Database::while_prepared`).
+    prepared_signal: (Mutex<()>, Condvar),
+    /// The questions how far the catalog is (see `Database::catalog_now`).
+    catalog_asked: (Mutex<owners::Asked>, Condvar),
     /// The catalog record the published model is of, at least.
     visible: AtomicU64,
     /// Named locks (`Synchronized`) and the transactions holding them.
@@ -483,6 +507,8 @@ pub struct Database {
     /// cube, shard): renewed at the shard's leader once another node leads
     /// it (`spawn_lease_renewal`), which took the ownership up for a lease.
     owned_here: Mutex<Vec<(u64, String, u32)>>,
+    /// The shards whose cubes owned from here are being renewed now.
+    renewing: Mutex<rustc_hash::FxHashSet<u32>>,
     /// Transactions of this node that owned cubes at the leaders of their
     /// shards and have ended, with when (see `ended_owners`).
     ended_elsewhere: Mutex<std::collections::VecDeque<(Instant, u64)>>,
@@ -865,12 +891,15 @@ impl Database {
             shutdown: AtomicBool::new(false),
             remote: RwLock::new(None),
             catalog_signal: (Mutex::new(()), Condvar::new()),
+            prepared_signal: (Mutex::new(()), Condvar::new()),
+            catalog_asked: Default::default(),
             visible: AtomicU64::new(last_lsn),
             named_locks: (Mutex::new(HashMap::new()), Condvar::new()),
             waits,
             broken: std::sync::OnceLock::new(),
             owned_elsewhere: Mutex::new(Vec::new()),
             owned_here: Mutex::new(Vec::new()),
+            renewing: Mutex::default(),
             ended_elsewhere: Mutex::new(std::collections::VecDeque::new()),
             remote_reads: AtomicU64::new(0),
         });
@@ -1128,7 +1157,7 @@ impl Database {
         // then wait for. It was the shard the first try was sent to.)
         self.shards.saw(shard, lsn);
         let cubes = ops.iter().filter_map(Op::cells_of).map(|c| (NameKey::new(c), lsn));
-        owners::WRITTEN_AT.with_borrow_mut(|w| w.extend(cubes));
+        owners::note_written(cubes);
         Ok(lsn)
     }
 
@@ -1878,7 +1907,7 @@ impl Database {
     fn commit_staged_on_cluster(&self, staged: &Model, ops: Vec<Op>, holder: Holder) -> Result<u64> {
         // The shard leaders let the owner's writes through (see
         // [`Transaction::own`]).
-        let _restore = RestoreHolder(CURRENT_HOLDER.with(|h| h.replace(holder)));
+        let _for = crate::ScopedRef::set(&CURRENT_HOLDER, holder);
         if let Some(lsn) = self.commit_staged_two_phase(staged, &ops)? {
             return Ok(lsn);
         }
@@ -2188,18 +2217,7 @@ const MOVED: &str = "moved to another shard";
 thread_local! {
     /// The transaction whose writes the current thread commits through the
     /// cluster (0: none); see [`Remote::execute_as`].
-    static CURRENT_HOLDER: std::cell::RefCell<Holder> = std::cell::RefCell::new(Holder::default());
-}
-
-/// Puts back the holder [`CURRENT_HOLDER`] had when it is dropped (a panic
-/// on the way included).
-struct RestoreHolder(Holder);
-
-impl Drop for RestoreHolder {
-    fn drop(&mut self) {
-        let was = std::mem::take(&mut self.0);
-        CURRENT_HOLDER.with(|h| *h.borrow_mut() = was);
-    }
+    pub(crate) static CURRENT_HOLDER: std::cell::RefCell<Holder> = std::cell::RefCell::new(Holder::default());
 }
 
 /// Says that a thread the database relies on could not be started: without

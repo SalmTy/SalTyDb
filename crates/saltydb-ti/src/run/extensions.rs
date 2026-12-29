@@ -41,9 +41,16 @@ thread_local! {
     static OWN_TASK: std::cell::RefCell<Option<Arc<Task>>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Makes `task` the one the run on this thread answers to; gives the one before.
-pub(super) fn own_task(task: Option<Arc<Task>>) -> Option<Arc<Task>> {
-    OWN_TASK.with(|own| std::mem::replace(&mut *own.borrow_mut(), task))
+/// What a run has on its thread (see `saltydb_core::kept_threads`).
+pub static LOCALS: &[saltydb_core::kept_threads::Local] = &[saltydb_core::kept_threads::Local {
+    name: "saltydb-ti/src/run/extensions.rs OWN_TASK",
+    empty: || OWN_TASK.with_borrow(Option::is_none),
+}];
+
+/// Makes `task` the one the run on this thread answers to until the guard is
+/// dropped.
+pub(super) fn own_task(task: Option<Arc<Task>>) -> saltydb_core::ScopedRef<Option<Arc<Task>>> {
+    saltydb_core::ScopedRef::set(&OWN_TASK, task)
 }
 
 /// Says which transaction the run on this thread is in now.
@@ -667,5 +674,31 @@ mod tests {
         assert!(called.ends_with("committed before stays") && called.matches("is locked").count() == 1, "{called}");
         assert!(own.contains("The run ends here") && own.contains("committed before stays"), "{own}");
         assert_eq!(db.read_cell("Log", &["Y1".into(), "o".into()]).unwrap(), CellValue::Number(0.0));
+    }
+}
+
+#[cfg(test)]
+mod own_task_tests {
+    use super::*;
+
+    /// A run started beside another answers to its own task, and the next run
+    /// on the thread to none, also where the run panics.
+    #[test]
+    fn a_task_does_not_stay_on_the_thread_of_its_run() {
+        saltydb_core::kept_threads::register(LOCALS);
+        let left = || saltydb_core::kept_threads::left_here();
+        for panics in [false, true] {
+            let task = Task::new("Beside");
+            let run = std::panic::AssertUnwindSafe(|| {
+                let _own = own_task(Some(task.clone()));
+                in_transaction(7);
+                assert_eq!(left(), [LOCALS[0].name]);
+                assert!(!panics, "on purpose");
+            });
+            assert_eq!(std::panic::catch_unwind(run).is_err(), panics);
+            assert_eq!(left(), Vec::<&str>::new());
+            in_transaction(8);
+            assert_eq!(task.transaction.load(std::sync::atomic::Ordering::Acquire), 7);
+        }
     }
 }

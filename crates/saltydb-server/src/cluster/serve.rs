@@ -685,6 +685,7 @@ pub(super) fn serve(
             msg => handle(&cluster, msg, caller.to.number),
         });
         let reply = reply.unwrap_or_else(|e| Msg::Error(e.sent()));
+        saltydb_core::kept_threads::handed_back("a thread that answers a node");
         if write_msg(&mut s, &reply).is_err() {
             return;
         }
@@ -932,6 +933,7 @@ pub(super) fn answer(cluster: &Cluster, msg: Msg, to: NodeId) -> Result<Msg> {
         Msg::AppliedHere { db, shard, index } => Msg::Applied(cluster.applied_here(&db, shard, index)),
         Msg::GroupMembers { db, group } => Msg::MembersAt(cluster.committed_members(&db, group)),
         Msg::CatalogPosition { db } => Msg::CatalogAt(cluster.catalog_reached(&*cluster.database(&db)?)),
+        Msg::CatalogCommitted { db } => cluster.catalog_committed(&db)?,
         Msg::Clock => Msg::ClockAt(saltydb_core::time::now_ms()),
         Msg::LockCube { db, cube, holder, wait_ms, lease_ms, catalog } => {
             let db = cluster.database(&db)?;

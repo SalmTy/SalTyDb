@@ -88,6 +88,12 @@ pub(crate) fn come_up(model: &Model, cubes: &[Arc<Cube>]) -> Result<()> {
     routed(|r| r.map_or(Ok(()), |r| r.come_up(model, cubes)))
 }
 
+/// Runs `f` with no router, whatever the thread had.
+pub(crate) fn without_router<R>(f: impl FnOnce() -> R) -> R {
+    let _router = crate::Scoped::set(&ROUTER, None);
+    crate::scoped(&CHECKED_HERE, false, f)
+}
+
 /// Where a thread's work stands to the router that serves `DB()`.
 ///
 /// A router that can be shared (a database's) goes with work handed to
@@ -217,6 +223,17 @@ thread_local! {
 /// Cells of a batch below which a collecting pass is not worth its while.
 pub(super) const PREFETCH_MIN_CELLS: usize = 4;
 
+/// Runs `f` with the cells of other nodes it reads noted and read as empty,
+/// and gives them, by cube.
+///
+/// (Over with the pass, also where it panics: a thread that went on after it
+/// noted every cell of another node, and read it as empty, for good.)
+pub(super) fn collecting_pass(f: impl FnOnce()) -> FxHashMap<String, Vec<Vec<ElementId>>> {
+    let _collecting = crate::ScopedRef::set(&COLLECTING, Some(FxHashMap::default()));
+    f();
+    COLLECTING.take().unwrap_or_default()
+}
+
 /// Fetches the cells of other nodes that evaluating `f` will read, in one
 /// round trip per cube, before `f` runs for real: `f` is run once with
 /// every such cell not yet known reading as empty while their addresses are
@@ -237,9 +254,7 @@ pub(super) fn prefetch_remote<R>(r: &dyn CellRouter, model: &Model, compiled: &C
 /// The cells `f` reads of other nodes and that are not known yet, noted and
 /// fetched (see [`prefetch_remote`]): whether there were any and all came.
 fn read_ahead<R>(r: &dyn CellRouter, model: &Model, f: &impl Fn() -> R) -> bool {
-    COLLECTING.with(|c| *c.borrow_mut() = Some(FxHashMap::default()));
-    let _ = f();
-    let wanted = COLLECTING.with(|c| c.borrow_mut().take()).unwrap_or_default();
+    let wanted = collecting_pass(|| drop(f()));
     // (Each cube's places as one block: the noted lists go as they are
     // taken in, not copied cell by cell for the message.)
     let mut asks: Vec<(&Arc<Cube>, crate::places::Places)> = Vec::with_capacity(wanted.len());
@@ -262,16 +277,8 @@ fn read_ahead<R>(r: &dyn CellRouter, model: &Model, f: &impl Fn() -> R) -> bool 
     // block whose rules read three cubes of other nodes waited for three
     // round trips one after the other.)
     let answers: Vec<Option<Vec<(CellValue, Rests)>>> = if asks.len() > 1 {
-        std::thread::scope(|s| {
-            let sent: Vec<_> = asks
-                .iter()
-                .map(|(cube, coords)| {
-                    let carried = crate::context::Carried::capture();
-                    s.spawn(move || carried.run(|| ahead(cube, coords)))
-                })
-                .collect();
-            sent.into_iter().map(|h| h.join().ok().flatten()).collect()
-        })
+        let answers = crate::par::together(asks.iter().collect(), |(cube, coords)| ahead(cube, coords));
+        answers.into_iter().map(|a| a.ok().flatten()).collect()
     } else {
         asks.iter().map(|(cube, coords)| ahead(cube, coords)).collect()
     };
@@ -505,7 +512,7 @@ pub fn cross_reads(reader: &Cube, source: &Cube) -> u64 {
 /// Runs `f` with the router serving `DB()` reads on this thread, if there
 /// is one. (Lent for the call only: it is the borrow `with_router` was
 /// given, which outlives nothing but that call.)
-pub(super) fn routed<R>(f: impl FnOnce(Option<&dyn CellRouter>) -> R) -> R {
+pub(crate) fn routed<R>(f: impl FnOnce(Option<&dyn CellRouter>) -> R) -> R {
     // SAFETY: the pointer is set only by `with_router`, which holds the
     // borrow it was made from until it has put the previous value back; it
     // is on this thread's stack below this call, so the borrow is live for
@@ -519,4 +526,65 @@ pub(super) static UNCACHEABLE: std::sync::atomic::AtomicU64 = std::sync::atomic:
 /// the data of other nodes changes unseen, and what the clock gives).
 pub(crate) fn cacheable(stamp: u64) -> bool {
     stamp < 1 << 62
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Database, DatabaseConfig, Op};
+
+    /// The cubes of other nodes, each asked for by the thread it is noted with.
+    struct Asked(parking_lot::Mutex<Vec<std::thread::ThreadId>>);
+
+    impl CellRouter for Asked {
+        fn read(&self, _: &Model, _: &Cube, _: &[ElementId]) -> Result<CellValue> {
+            self.0.lock().push(std::thread::current().id());
+            Ok(CellValue::Number(7.0))
+        }
+        fn read_total(&self, _: &Model, _: &Cube, _: &[ElementId], _: &Totals) -> Result<CellValue> {
+            Ok(CellValue::Number(7.0))
+        }
+        fn local(&self, _: &Cube) -> bool {
+            false
+        }
+    }
+
+    /// Cells read ahead from two cubes of other nodes make no thread for each
+    /// cube: whoever reads asks for one itself, and a thread that is kept for
+    /// the other. (A thread made for each began after 50 ms and more on a
+    /// machine whose processors were taken.)
+    #[test]
+    fn cubes_read_ahead_make_no_thread_for_each() {
+        const OF: usize = 100;
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(DatabaseConfig::in_dir("Ahead", dir.path())).unwrap();
+        let mut ops: Vec<Op> = ["D", "M"].map(|d| Op::CreateDimension { name: d.into() }).into();
+        ops.extend(["A", "B"].map(|c| Op::CreateCube { name: c.into(), dimensions: vec!["D".into(), "M".into()] }));
+        ops.push(Op::SetRules { cube: "A".into(), rules: Some("[] = N: 1;".into()) });
+        db.execute(ops).unwrap();
+        let (model, router) = (db.model(), Asked(Default::default()));
+        let compiled = model.compiled_rules(model.cube("A").unwrap()).unwrap();
+        let compiled = compiled.as_ref().as_ref().unwrap();
+        let reads = || {
+            COLLECTING.with(|c| {
+                let mut wanted = c.borrow_mut();
+                let Some(wanted) = wanted.as_mut() else { return false };
+                ["A", "B"].iter().for_each(|cube| wanted.entry(cube.to_string()).or_default().push(vec![0, 0]));
+                true
+            })
+        };
+        for _ in 0..OF {
+            let known = with_remote_memo(|| {
+                assert!(!prefetch_remote(&router, &model, compiled, reads), "not run again once the cells are there");
+                REMOTE_MEMO.with(|m| m.borrow().as_ref().map(|m| m.values().map(|v| v.0.clone()).collect::<Vec<_>>()))
+            });
+            assert_eq!(known, Some(vec![CellValue::Number(7.0); 2]));
+        }
+        let from = router.0.into_inner();
+        assert_eq!(from.len(), OF * 2);
+        let here = from.iter().filter(|id| **id == std::thread::current().id()).count();
+        assert!(here >= OF, "{here} of {OF} asked for a cube themselves");
+        let threads = from.iter().collect::<std::collections::HashSet<_>>().len();
+        assert!(threads <= OF / 2, "{threads} threads for {OF} reads");
+    }
 }

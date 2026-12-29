@@ -465,23 +465,12 @@ pub(crate) fn snapshot_entries() -> ReadAt {
     READ_AT.with(|r| r.borrow().clone())
 }
 
-/// Runs `f` reading at `entries` (see `snapshot_entries`). The versions
+/// Has the thread read at `entries` (see `snapshot_entries`) and at no
+/// others until the guard is dropped. The versions
 /// stay registered by the snapshot of the thread that took them, which
 /// outlives the part (a scope joins its parts before it ends).
-pub(crate) fn reading_at<R>(entries: ReadAt, f: impl FnOnce() -> R) -> R {
-    if entries.is_empty() {
-        return f();
-    }
-    // (Let go of also when `f` panics: a worker that caught it reads at
-    // no stale snapshot after.)
-    struct Truncate(usize);
-    impl Drop for Truncate {
-        fn drop(&mut self) {
-            let _ = READ_AT.try_with(|r| r.borrow_mut().truncate(self.0));
-        }
-    }
-    let _depth = Truncate(push_read_at(entries));
-    f()
+pub(crate) fn reading_at(entries: ReadAt) -> crate::ScopedRef<ReadAt> {
+    crate::ScopedRef::set(&READ_AT, entries)
 }
 
 /// Puts `cells` at `state` into `cache` (`limit` a stripe), a stripe's lock

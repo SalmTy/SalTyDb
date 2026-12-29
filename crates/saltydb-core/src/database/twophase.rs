@@ -57,7 +57,7 @@ fn began_ns(txid: &str) -> Option<u128> {
 /// kept says whether it was committed, and "no decision" is not "never
 /// decided" (robustness X4). Decisions a shard holding the transaction
 /// prepared has yet to acknowledge are not let go (see `let_go`): this is
-/// for a shard the decision did not name (its prepare got no answer).
+/// for whoever asks without knowing of such a shard.
 pub(super) fn decision_may_be_gone(model: &Model, txid: &str) -> bool {
     if model.decisions_dropped == 0 || model.decisions.get(txid).is_some() {
         return false;
@@ -137,13 +137,14 @@ const RESOLVE_AFTER_MS: u64 = 5_000;
 const ABORT_AFTER_MS: u64 = 30_000;
 /// How long a shard leader waits for a decision to replicate to it.
 const DECISION_WAIT: Duration = Duration::from_secs(30);
-/// How long a coordinator whose decision got no answer looks for it in
-/// the catalog.
+/// How long a coordinator whose commit and abort both got no answer, or whose
+/// abort was refused, looks for the decision in the catalog (the abort is asked
+/// for again meanwhile: see `Database::abort_later`).
 pub(super) const DECISION_READ_BACK: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 10_000 });
 
 #[cfg(test)]
 thread_local! {
-    /// How often this thread read a decision back (`decision_within`): a
+    /// How often this thread waited for a decision (`decision_within`): a
     /// test that says a transaction fails without the read-back counts it,
     /// since the time it took says nothing on a busy machine.
     static READ_BACKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -478,21 +479,11 @@ impl Database {
         let cubes: BTreeMap<u32, Vec<NameKey>> = shards.iter().map(|(s, writes)| (*s, cubes_of(writes))).collect();
         let mut answers: Vec<(u32, Result<RemoteExecuted>)> = Vec::with_capacity(shards.len());
         if together {
-            std::thread::scope(|s| {
-                let sent: Vec<_> = shards
-                    .into_iter()
-                    .map(|(shard, writes)| {
-                        let carried = crate::context::Carried::capture();
-                        let prepare = &prepare;
-                        (shard, s.spawn(move || carried.run(|| prepare(shard, writes))))
-                    })
-                    .collect();
-                for (shard, handle) in sent {
-                    let answer =
-                        handle.join().unwrap_or_else(|_| Err(Error::invalid("a shard's prepare ended in a panic")));
-                    answers.push((shard, answer));
-                }
-            });
+            let sent = crate::par::together(shards.into_iter().collect(), |(shard, writes)| prepare(shard, writes));
+            for (shard, answer) in cubes.keys().zip(sent) {
+                let ended = || Err(Error::invalid("a shard's prepare ended in a panic"));
+                answers.push((*shard, answer.unwrap_or_else(|_| ended())));
+            }
         } else {
             for (shard, writes) in shards {
                 let answer = prepare(shard, writes);
@@ -538,9 +529,15 @@ impl Database {
             // log): the catalog says, not the error. Told it had failed, a
             // client sent a committed transaction again (robustness X5).
             Err(e) => {
+                // It is asked by the abort, at once: the catalog's next leader has
+                // the commit in its log before it, or never has it. Before it,
+                // the abort is refused, and the transaction is committed; a
+                // commit that comes after it is refused itself. (Waited for
+                // first, a commit that had gone with the leader held up every
+                // writer of the cubes for ten seconds before the abort was
+                // asked for, with a new leader there after one.)
                 let sent = matches!(e, Error::Cluster { sent: true, .. });
-                let read_back = sent.then(|| self.decision_within(&txid, DECISION_READ_BACK)).flatten();
-                match read_back {
+                match self.decision_within(&txid, Duration::ZERO) {
                     Some(true) => {}
                     _ => match self.abort_two_phase(&remote, &txid, &prepared, &[], true) {
                         Ended::Committed => {}
@@ -576,23 +573,14 @@ impl Database {
             }
         };
         let written: Vec<Option<(u32, u64)>> = if together {
-            std::thread::scope(|s| {
-                let sent = prepared.into_iter().map(|shard| {
-                    let carried = crate::context::Carried::capture();
-                    let commit = &commit;
-                    s.spawn(move || carried.run(|| commit(shard)))
-                });
-                let sent: Vec<_> = sent.collect();
-                sent.into_iter().map(|c| c.join().unwrap_or_else(|why| std::panic::resume_unwind(why))).collect()
-            })
+            let sent = crate::par::together(prepared, commit);
+            sent.into_iter().map(|c| c.unwrap_or_else(|why| std::panic::resume_unwind(why))).collect()
         } else {
             prepared.into_iter().map(commit).collect()
         };
-        owners::WRITTEN_AT.with_borrow_mut(|w| {
-            for (shard, lsn) in written.into_iter().flatten() {
-                w.extend(cubes[&shard].iter().map(|c| (c.clone(), lsn)));
-            }
-        });
+        for (shard, lsn) in written.into_iter().flatten() {
+            owners::note_written(cubes[&shard].iter().map(|c| (c.clone(), lsn)));
+        }
         unseen.map_or(Ok(lsn), Err)
     }
 
@@ -600,7 +588,7 @@ impl Database {
     /// for `wait` at most.
     pub(super) fn decision_within(&self, txid: &str, wait: Duration) -> Option<bool> {
         #[cfg(test)]
-        READ_BACKS.with(|n| n.set(n.get() + 1));
+        READ_BACKS.with(|n| n.set(n.get() + u32::from(!wait.is_zero())));
         let deadline = std::time::Instant::now() + wait;
         loop {
             if let Some(d) = self.model().decisions.get(txid) {
@@ -642,7 +630,7 @@ impl Database {
             return Ended::Aborted;
         }
         let abort = Op::DecideTx { txid: txid.into(), commit: false, shards: named, uncommitted: !proposed };
-        match remote.execute(self.name(), None, vec![abort]) {
+        match remote.execute(self.name(), None, vec![abort.clone()]) {
             Ok(_) => {
                 for &shard in prepared {
                     let op = vec![Op::AbortTx { txid: txid.into(), shard }];
@@ -669,6 +657,10 @@ impl Database {
             }
             Err(e) => {
                 tracing::warn!(%txid, error = %e, "two-phase commit: abort deferred");
+                // (Refused, there is nothing to ask for again.)
+                if e.of_the_cluster() {
+                    self.abort_later(txid, abort);
+                }
                 if !proposed {
                     return Ended::Aborted;
                 }
@@ -678,6 +670,41 @@ impl Database {
                     None => Ended::Unknown,
                 }
             }
+        }
+    }
+
+    /// Asks the catalog again for an `abort` it did not answer, from a thread of
+    /// its own, until it is recorded, or a commit is found to be: a leader that
+    /// stopped has a successor within a second or so. For as long as the
+    /// shards' leaders leave the transaction alone. (Asked once, it was left
+    /// to them: whoever wrote its cubes next stood still for 30 s, where the
+    /// leader of the catalog, or of both groups, had stopped as it was
+    /// prepared.)
+    fn abort_later(&self, txid: &str, abort: Op) {
+        let Some(db) = self.this.get().cloned() else { return };
+        let Op::DecideTx { shards, .. } = abort.clone() else { return };
+        let (id, give_up) = (txid.to_string(), std::time::Instant::now() + Duration::from_millis(ABORT_AFTER_MS));
+        let started = std::thread::Builder::new().name("saltydb-abort-later".into()).spawn(move || loop {
+            std::thread::sleep(Duration::from_millis(200));
+            let Some(db) = db.upgrade().filter(|db| !db.shutdown.load(Ordering::Acquire)) else { return };
+            let Some(remote) = db.remote.read().clone() else { return };
+            match remote.execute(db.name(), None, vec![abort.clone()]) {
+                Ok(_) => {}
+                Err(Error::Cluster { .. }) if std::time::Instant::now() < give_up => continue,
+                // (Decided otherwise, or not to be asked for any more.)
+                Err(e) => {
+                    return tracing::info!(txid = %id, error = %e, "two-phase commit: abort left to the shards' leaders")
+                }
+            }
+            for shard in shards {
+                if let Err(e) = remote.execute(db.name(), Some(shard), vec![Op::AbortTx { txid: id.clone(), shard }]) {
+                    tracing::info!(txid = %id, shard, error = %e, "two-phase commit: abort left to the shard's leader");
+                }
+            }
+            return;
+        });
+        if let Err(e) = started {
+            tracing::warn!(%txid, error = %e, "two-phase commit: abort left to the shards' leaders");
         }
     }
 
@@ -774,6 +801,9 @@ impl Database {
         self.shards.let_go_finished(shard, lsn, prepared);
         self.publish(model);
         drop(gate);
+        // (Under its lock: who waits has looked before, or looks after.)
+        drop(self.prepared_signal.0.lock());
+        self.prepared_signal.1.notify_all();
         Ok(Ok(lsn))
     }
 
@@ -829,24 +859,24 @@ impl Database {
             if age < RESOLVE_AFTER_MS || !remote.serves_reads(self.name(), p.shard) {
                 continue;
             }
-            let closes = p.writes.iter().any(|w| w.closes);
             let op = match model.decisions.get(txid) {
                 Some(true) => Op::CommitTx { txid: txid.clone(), shard: p.shard },
                 Some(false) => Op::AbortTx { txid: txid.clone(), shard: p.shard },
-                // (Not aborted: left prepared, for someone to look at.)
-                // (What closes a cube is always ended: no write of the cube is
-                // taken until then. Its commit would name this shard, and is
-                // kept until this shard has it no more: there was none.)
-                None if !closes && decision_may_be_gone(&model, txid) => {
-                    static TOLD: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new());
-                    let mut told = TOLD.lock();
-                    if !told.contains(txid) {
-                        told.push(txid.clone());
-                        tracing::error!(%txid, shard = p.shard, "two-phase commit: a prepared transaction is older than the decisions the catalog keeps: whether it was committed is not known, and it is left prepared");
-                    }
-                    continue;
-                }
+                // (However many decisions the catalog has let go of since. A
+                // commit names every shard that prepared, this one with them,
+                // and is kept until this shard has the transaction no more: one
+                // it still has was not committed. Left prepared, it held up
+                // every writer of its cubes for good: with 100,000 commits in
+                // an hour, any whose node stopped as it was to be decided.)
                 None if age >= ABORT_AFTER_MS => {
+                    // (Unless this shard acknowledged the commit and went on
+                    // from a copy without it, once a node was declared lost:
+                    // its cells here are of the changes that were given up
+                    // then. Told, as the other shards have theirs.)
+                    if owners::losses(&model) > 0 && decision_may_be_gone(&model, txid) {
+                        let cubes: Vec<&str> = p.writes.iter().map(|w| w.cube.as_str()).collect();
+                        tracing::error!(%txid, shard = p.shard, ?cubes, "two-phase commit: a transaction without a decision is ended, and nothing of it written to these cubes: if it was committed before a node was declared lost, its cells here are among the changes that were missing then");
+                    }
                     // (With the staging cube of a move that is given up, so that
                     // its switch finds none however late it comes: this decision
                     // is let go of once so many others were made after it, and
@@ -854,7 +884,7 @@ impl Database {
                     let closed = p.writes.iter().filter(|w| w.closes);
                     let staged = closed.flat_map(|w| moves::staging_of(&model, &w.cube));
                     let decide =
-                        Op::DecideTx { txid: txid.clone(), commit: false, shards: vec![p.shard], uncommitted: closes };
+                        Op::DecideTx { txid: txid.clone(), commit: false, shards: vec![p.shard], uncommitted: true };
                     let ops = std::iter::once(decide).chain(staged.map(|name| Op::DeleteCube { name })).collect();
                     match remote.execute(self.name(), None, ops) {
                         Ok(_) => Op::AbortTx { txid: txid.clone(), shard: p.shard },
@@ -906,6 +936,13 @@ mod tests {
         abort_lost: bool,
         /// The transactions the shards' writes were sent for.
         holders: Mutex<Vec<u64>>,
+        /// A commit that was not `made` as it was sent, for the catalog to
+        /// come to later, and whether it does so just before the abort (the
+        /// next leader has it in its log).
+        kept: Mutex<Vec<Op>>,
+        kept_first: bool,
+        /// The threads the shards' prepares and commits were sent from.
+        threads: Mutex<Vec<(String, std::thread::ThreadId)>>,
     }
 
     /// Database `name` in `dir`, which does not sync its logs.
@@ -928,6 +965,9 @@ mod tests {
                 lost: Vec::new(),
                 abort_lost: false,
                 holders: Mutex::new(Vec::new()),
+                kept: Mutex::new(Vec::new()),
+                kept_first: false,
+                threads: Mutex::new(Vec::new()),
                 commit_takes: Duration::ZERO,
             }
         }
@@ -955,6 +995,9 @@ mod tests {
                 return Err(Error::LockTimeout("Sales".into()));
             }
             self.seen.lock().push(what.to_string());
+            if shard.is_some() {
+                self.threads.lock().push((what.into(), std::thread::current().id()));
+            }
             if what == "commit" {
                 std::thread::sleep(self.commit_takes);
             }
@@ -974,10 +1017,14 @@ mod tests {
                 db.execute(ops)?;
                 return Ok(RemoteExecuted { lsn: db.last_lsn(), catalog_lsn: db.last_lsn() });
             }
+            if what == "abort" && self.kept_first {
+                db.execute(std::mem::take(&mut *self.kept.lock()))?;
+            }
             if what == "abort" && self.abort_lost {
                 return Err(Error::Cluster { sent: true, message: "raft stopped".into() });
             }
             if what == "decide" && !self.made {
+                *self.kept.lock() = ops;
                 return Err(Error::Cluster { sent: true, message: "no answer".into() });
             }
             // (An abort after a commit was decided is refused, as the
@@ -1064,6 +1111,75 @@ mod tests {
         assert!(!seen.iter().any(|s| s == "commit"), "{seen:?}");
     }
 
+    /// A commit the catalog's leader was sent as it stopped: the next leader is
+    /// asked for the abort at once, and which of the two its log has first is
+    /// what the transaction came to. With the commit first the abort is refused
+    /// and the client told that it is committed, also where the abort got no
+    /// answer; with the abort first it is told that nothing is, and the commit
+    /// is refused whenever it comes, with the model change beside it. (The
+    /// commit was waited for first, ten seconds in which every writer of the
+    /// cubes stood still.)
+    #[test]
+    fn a_commit_that_got_no_answer_is_what_the_catalog_has_first() {
+        let shards = || BTreeMap::from([(0u32, Vec::new()), (1u32, Vec::new())]);
+        let change = || vec![Op::CreateDimension { name: "Beside".into() }];
+        for (kept_first, abort_lost) in [(false, false), (true, false), (true, true)] {
+            let case = format!("the commit first: {kept_first}, the abort's answer lost: {abort_lost}");
+            let (_dir, db, _) = with_answers_lost("First", false);
+            let remote = Arc::new(AnswerLost { made: false, kept_first, abort_lost, ..AnswerLost::new(&db) });
+            db.set_remote(remote.clone());
+            READ_BACKS.with(|n| n.set(0));
+            let done = db.run_two_phase(change(), shards());
+            let seen = remote.seen.lock().clone();
+            let asked: Vec<&String> = seen.iter().filter(|s| *s != "prepare").collect();
+            assert_eq!(asked[..2], ["decide", "abort"], "{case}");
+            assert_eq!(db.model().decisions.iter().map(|(_, d)| d).collect::<Vec<_>>(), [kept_first], "{case}");
+            assert_eq!(db.model().dimension("Beside").is_ok(), kept_first, "{case}");
+            let sent = |what: &str| seen.iter().filter(|s| *s == what).count();
+            if kept_first {
+                done.unwrap_or_else(|e| panic!("{case}: told as not committed: {e}"));
+                assert_eq!((sent("commit"), sent("abort shard")), (2, 0), "{case}: {seen:?}");
+                continue;
+            }
+            assert_eq!(
+                READ_BACKS.with(|n| n.get()),
+                0,
+                "{case}: the commit was waited for before the abort was asked for"
+            );
+            assert!(matches!(done, Err(Error::Cluster { sent: false, .. })), "{case}: {done:?}");
+            assert_eq!((sent("commit"), sent("abort shard")), (0, 2), "{case}: {seen:?}");
+            let late = db.execute(std::mem::take(&mut *remote.kept.lock()));
+            assert!(late.unwrap_err().to_string().contains("already aborted"), "{case}");
+            assert!(db.model().dimension("Beside").is_err(), "{case}: part of an aborted transaction is there");
+        }
+    }
+
+    /// A transaction over two shards makes no thread for each: whoever commits
+    /// it sends a prepare and a commit itself, and the others go from threads
+    /// that are kept. (Each of its four requests had a thread made for it. On a
+    /// machine whose processors were taken by something else a new thread began
+    /// after 50 ms, and such transactions went at 20 a second for 600 for as
+    /// long as that went on.)
+    #[test]
+    fn a_transaction_over_two_shards_makes_no_thread_for_each() {
+        const OF: usize = 100;
+        let (_dir, db, remote) = with_answers_lost("Threads", true);
+        for _ in 0..OF {
+            db.run_two_phase(Vec::new(), BTreeMap::from([(0u32, Vec::new()), (1u32, Vec::new())])).unwrap();
+        }
+        let sent = remote.threads.lock().clone();
+        for what in ["prepare", "commit"] {
+            let from: Vec<_> = sent.iter().filter(|(w, _)| w == what).map(|(_, id)| *id).collect();
+            let here = from.iter().filter(|id| **id == std::thread::current().id()).count();
+            assert_eq!(from.len(), OF * 2);
+            assert!(here >= OF, "{here} of {OF} transactions sent a {what} themselves");
+            // (Not none: a kept thread that has yet to come back to the pool
+            // is not there for the next.)
+            let threads = from.iter().collect::<std::collections::HashSet<_>>().len();
+            assert!(threads <= OF / 2, "{threads} threads for the {what}s of {OF} transactions");
+        }
+    }
+
     /// The shards of a two-phase transaction prepare for the transaction
     /// that commits (each leader holds the writes to the cubes' owners), and
     /// one that refuses fails the commit: no decision to commit is made, the
@@ -1078,7 +1194,7 @@ mod tests {
         let remote = Arc::new(AnswerLost { refuse: Some(1), ..AnswerLost::new(&db) });
         db.set_remote(remote.clone());
         let holder = Holder { tx: 9, owns: vec![Owned { cube: "Sales".into(), at: 0 }], losses: 0 };
-        let _restore = RestoreHolder(CURRENT_HOLDER.with(|h| h.replace(holder)));
+        let _for = crate::ScopedRef::set(&CURRENT_HOLDER, holder);
         let failed = db.run_two_phase(Vec::new(), shards);
         assert!(matches!(failed, Err(Error::LockTimeout(_))), "{failed:?}");
         assert_eq!(*remote.holders.lock(), [9, 9], "a prepare was sent for no transaction");

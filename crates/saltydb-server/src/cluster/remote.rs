@@ -173,7 +173,9 @@ impl Remote for Cluster {
             holder,
             lease_ms: lease.as_millis() as u64,
         };
-        self.route(database, Some(shard), true, &msg(), msg, applied)
+        // (Asked of the next leader well within the lease.)
+        let each = (lease / 5).clamp(Duration::from_millis(200), Duration::from_secs(5));
+        self.route_within(Some(each), database, Some(shard), true, &msg(), msg, applied)
     }
 
     fn transfer_cube(&self, database: &str, shard: u32, cube: &str, from: u64, to: u64, lease: Duration) -> Result<()> {
@@ -235,6 +237,32 @@ impl Remote for Cluster {
         if let Ok(db) = self.database(database) {
             let _ = self.catch_up_catalog(&db);
         }
+    }
+
+    /// Asked of the catalog's leader alone (see `catalog_committed`), and of the
+    /// one a node asked names in its place. An error where it does not answer,
+    /// or no node is known to lead: at once, for the caller to ask again.
+    /// (Whichever other node answered was taken at its word: the leader of a
+    /// shard and one more node, cut off from the catalog's majority together,
+    /// took what they had for all there was.)
+    fn confirm_catalog(&self, database: &str) -> Result<()> {
+        let mut next = self.leader_hint(database, None);
+        for _ in 0..3 {
+            let Some(node) = next else { break };
+            let answer = match node == self.me() {
+                true => self.catalog_committed(database),
+                false => {
+                    let msg = Msg::CatalogCommitted { db: database.into() };
+                    self.call(node, &msg, true, Wait::For(CATALOG_ASK))
+                }
+            };
+            match answer {
+                Ok(Msg::CatalogAt(at)) => return self.database(database)?.await_catalog_for(at, CATALOG_ASK),
+                Ok(Msg::NotLeader { leader }) => next = leader.filter(|l| *l != node),
+                _ => break,
+            }
+        }
+        Err(unsent(io_err(format!("no leader tells how far {} is", group_name(database, None)))))
     }
 
     fn node_number(&self) -> u64 {

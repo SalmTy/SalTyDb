@@ -272,6 +272,47 @@ thread_local! {
     pub(in crate::rules) static FRAMES_USED: std::cell::RefCell<Vec<(usize, u64, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// A round of a set being computed: its frame is on the thread's stack of
+/// them until this ends, also where the round panics. (Left there, every set
+/// the thread computed afterwards was taken for one inside it, and the same
+/// one was answered with what that round had found so far.)
+pub(in crate::rules) struct Round {
+    /// The approximations used before the round began.
+    pub(in crate::rules) mark: usize,
+    over: bool,
+}
+
+impl Round {
+    pub(in crate::rules) fn begin(frame: Frame) -> Round {
+        IN_PROGRESS.with_borrow_mut(|p| p.push(frame));
+        Round { mark: FRAMES_USED.with_borrow(Vec::len), over: false }
+    }
+
+    pub(in crate::rules) fn end(mut self) -> Frame {
+        self.over = true;
+        Self::pop().expect("the frame begun")
+    }
+
+    fn pop() -> Option<Frame> {
+        IN_PROGRESS.with_borrow_mut(|p| {
+            let frame = p.pop();
+            if p.is_empty() {
+                CHOICES.with_borrow_mut(FxHashMap::clear);
+            }
+            frame
+        })
+    }
+}
+
+impl Drop for Round {
+    fn drop(&mut self) {
+        if !self.over {
+            Self::pop();
+            FRAMES_USED.with_borrow_mut(|u| u.truncate(self.mark));
+        }
+    }
+}
+
 /// (A reader-writer lock: sets are looked up under the read lock.)
 pub(in crate::rules) static NZ_CACHE: std::sync::LazyLock<parking_lot::RwLock<NzCache>> =
     std::sync::LazyLock::new(Default::default);

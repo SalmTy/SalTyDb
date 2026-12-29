@@ -47,7 +47,7 @@ pub(super) struct Doubt {
 }
 
 /// What the statements of a cube and of the cubes its rules lead to can do.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(super) struct Doubts {
     /// By cube instance: a doubt a statement, in their order.
     by_cube: Vec<(u64, Vec<Doubt>)>,

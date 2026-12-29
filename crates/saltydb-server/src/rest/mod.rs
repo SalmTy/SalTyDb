@@ -295,21 +295,46 @@ thread_local! {
     static SESSIONS: std::cell::RefCell<Option<Arc<crate::auth::Sessions>>> = const { std::cell::RefCell::new(None) };
     static PLAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static COMPACT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static COMPACT_WRITTEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Why the request could not read what it shows as nothing (see `not_read`).
-    static NOT_READ: std::cell::RefCell<Option<Error>> = const { std::cell::RefCell::new(None) };
+    pub(crate) static COMPACT_WRITTEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Why the request could not read what it shows as nothing, once there is
+    /// a reason (see `not_read`; `None`: no request is being answered).
+    static NOT_READ: std::cell::RefCell<Option<Option<Error>>> = const { std::cell::RefCell::new(None) };
     /// Where the request's attributes come from, when not from their
     /// dimensions alone.
     static ATTRIBUTES: std::cell::RefCell<Option<Attributes>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Whether each of a request's thread-locals is as on a new thread (see
+/// `kept_threads`).
+pub(crate) struct Left {
+    pub(crate) principal: bool,
+    pub(crate) sessions: bool,
+    pub(crate) plain: bool,
+    pub(crate) compact: bool,
+    pub(crate) compact_written: bool,
+    pub(crate) attributes: bool,
+    pub(crate) not_read: bool,
+}
+
+pub(crate) fn left() -> Left {
+    Left {
+        principal: PRINCIPAL.with_borrow(Option::is_none),
+        sessions: SESSIONS.with_borrow(Option::is_none),
+        plain: !PLAIN.get(),
+        compact: !COMPACT.get(),
+        compact_written: !COMPACT_WRITTEN.get(),
+        attributes: ATTRIBUTES.with_borrow(Option::is_none),
+        not_read: NOT_READ.with_borrow(Option::is_none),
+    }
 }
 
 /// What attributes are rendered from beside the values written to their
 /// dimensions: the cells of the request's model, for rules of attribute
 /// cubes.
 #[derive(Clone)]
-struct Attributes {
-    model: Arc<Model>,
-    db: Option<Arc<Database>>,
+pub(crate) struct Attributes {
+    pub(crate) model: Arc<Model>,
+    pub(crate) db: Option<Arc<Database>>,
 }
 
 impl Attributes {
@@ -329,7 +354,7 @@ fn compact_format() -> bool {
     COMPACT.with(|c| c.get())
 }
 
-fn with_compact<T>(compact: bool, f: impl FnOnce() -> T) -> T {
+pub(crate) fn with_compact<T>(compact: bool, f: impl FnOnce() -> T) -> T {
     saltydb_core::scoped(&COMPACT, compact, f)
 }
 
@@ -339,7 +364,7 @@ pub(crate) fn plain_metadata() -> bool {
     PLAIN.with(|p| p.get())
 }
 
-fn with_plain<T>(plain: bool, f: impl FnOnce() -> T) -> T {
+pub(crate) fn with_plain<T>(plain: bool, f: impl FnOnce() -> T) -> T {
     saltydb_core::scoped(&PLAIN, plain, f)
 }
 
@@ -359,14 +384,14 @@ pub(crate) fn with_principal<T>(p: saltydb_core::security::Principal, f: impl Fn
 /// the thread a streamed body is written on (after the dispatch, elsewhere:
 /// without it, security would not apply there). Put back when dropped, a
 /// panic included (the thread serves other requests after).
-struct RequestScope {
+pub(crate) struct RequestScope {
     _principal: saltydb_core::ScopedRef<Option<std::rc::Rc<saltydb_core::security::Principal>>>,
     _sessions: saltydb_core::ScopedRef<Option<Arc<crate::auth::Sessions>>>,
     _attributes: saltydb_core::ScopedRef<Option<Attributes>>,
 }
 
 impl RequestScope {
-    fn enter(
+    pub(crate) fn enter(
         principal: std::rc::Rc<saltydb_core::security::Principal>,
         sessions: Option<Arc<crate::auth::Sessions>>,
         attributes: Option<Attributes>,
@@ -1504,14 +1529,28 @@ fn not_found(reply: &Reply, req: &Request) -> bool {
 /// Told of an error met on the way to an answer that shows nothing in its
 /// place: one of the cluster (a node that does not answer) is the answer then.
 /// (Any other is the model's: a subset whose expression is wrong is empty.)
+///
+/// Kept while `noting_not_read` runs alone: a body written once its request is
+/// answered, on whichever thread, has nobody to tell.
 fn not_read(e: Error) {
     if e.of_the_cluster() {
-        NOT_READ.with(|n| *n.borrow_mut() = Some(e));
+        NOT_READ.with(|n| {
+            if let Some(why) = n.borrow_mut().as_mut() {
+                *why = Some(e);
+            }
+        });
     }
 }
 
+/// Runs `f`, and gives what it told `not_read` last. (Over with it, also
+/// where it panics: it stayed on the thread for the next request.)
+pub(crate) fn noting_not_read<T>(f: impl FnOnce() -> T) -> (T, Option<Error>) {
+    let _noting = saltydb_core::ScopedRef::set(&NOT_READ, Some(None));
+    let out = f();
+    (out, NOT_READ.take().flatten())
+}
+
 fn dispatch_once(db: &mut dyn Backend, svc: &Services, req: &Request) -> Reply {
-    NOT_READ.with(|n| n.borrow_mut().take());
     // (A request of a change set has none to say: rights are asked as its
     // transaction reads, with the changes before it: see `batch::run_group`.)
     let home = db.database().cloned();
@@ -1550,12 +1589,14 @@ fn dispatch_once(db: &mut dyn Backend, svc: &Services, req: &Request) -> Reply {
     };
     // Changes are logged for the request's user.
     let user = secured.principal.user.clone();
-    let mut reply = saltydb_core::audit::act_as(&user, || match sandbox_of(&secured, req) {
-        Ok(None) => run(&mut secured),
-        Ok(Some((owner, name))) => run(&mut Sandboxed { inner: &mut secured, owner, name }),
-        Err(reply) => reply,
+    let (mut reply, not_read) = noting_not_read(|| {
+        saltydb_core::audit::act_as(&user, || match sandbox_of(&secured, req) {
+            Ok(None) => run(&mut secured),
+            Ok(Some((owner, name))) => run(&mut Sandboxed { inner: &mut secured, owner, name }),
+            Err(reply) => reply,
+        })
     });
-    if let Some(e) = NOT_READ.with(|n| n.borrow_mut().take()).filter(|_| req.method == "GET" && reply.status < 400) {
+    if let Some(e) = not_read.filter(|_| req.method == "GET" && reply.status < 400) {
         reply = Reply::from(e);
     }
     drop(scope);
@@ -1597,8 +1638,13 @@ fn dispatch_secured(db: &mut dyn Backend, svc: &Services, req: &Request) -> Repl
     let compact = format
         .as_deref()
         .map_or(req.conditions.compact, |f| f.contains(&format!("{}.compact=v0", crate::compat::SCHEMA_ALIAS)));
-    COMPACT_WRITTEN.with(|c| c.set(false));
-    let mut reply = match with_compact(compact, || with_plain(metadata_none || compact, || dispatch_if(db, svc, req))) {
+    let _written = saltydb_core::Scoped::set(&COMPACT_WRITTEN, false);
+    let answer = || {
+        #[cfg(feature = "test-support")]
+        crate::testkit::on_request(req.path);
+        dispatch_if(db, svc, req)
+    };
+    let mut reply = match with_compact(compact, || with_plain(metadata_none || compact, answer)) {
         Ok(r) | Err(r) => r,
     };
     // A single entity's tag is a header too.

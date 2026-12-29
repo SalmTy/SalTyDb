@@ -13,6 +13,7 @@ pub(super) fn replay_record(
     spills: &mut Vec<(u64, PathBuf)>,
 ) -> Result<()> {
     let ts = record.timestamp_us / 1000;
+    let generation = model.generation + 1;
     let mut staged = std::mem::take(model);
     staged.shard_entry = record.lsn;
     staged.catalog_entry = record.lsn;
@@ -85,7 +86,7 @@ pub(super) fn replay_record(
     }
     Effect::apply_all(effects, ts, shards);
     *model = staged;
-    model.generation += 1;
+    model.generation = generation;
     if changes_model {
         crate::sandbox::recheck_all(model);
     }

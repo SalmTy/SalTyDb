@@ -584,12 +584,10 @@ impl Cluster {
             }
             Says::Nothing
         };
-        let (me, ask) = (self.me(), &ask);
-        std::thread::scope(|s| {
-            let others = m.nodes.iter().filter(|n| n.id != me);
-            let asked: Vec<_> = others.map(|n| (n.clone(), s.spawn(move || ask(n)))).collect();
-            asked.into_iter().map(|(n, a)| (n, a.join().unwrap_or(Says::Nothing))).collect()
-        })
+        let me = self.me();
+        let others: Vec<&MemberNode> = m.nodes.iter().filter(|n| n.id != me).collect();
+        let says = saltydb_core::par::together(others.clone(), ask).into_iter();
+        others.into_iter().cloned().zip(says.map(|s| s.unwrap_or(Says::Nothing))).collect()
     }
 
     /// The databases the cluster is founded in, by name: two nodes that
@@ -854,12 +852,9 @@ impl Cluster {
             Ok(Msg::NodesAre(nodes)) => nodes.into_iter().find(|n| n.name == name),
             _ => None,
         };
-        let told = std::thread::scope(|s| {
-            let asking: Vec<_> = others.map(|n| s.spawn(move || ask(n))).collect();
-            let told: Vec<Option<MemberNode>> = asking.into_iter().filter_map(|a| a.join().ok()).collect();
-            // (The number it was given last.)
-            told.into_iter().flatten().max_by_key(|n| n.id)
-        })?;
+        let told = saltydb_core::par::together(others.collect(), ask);
+        // (The number it was given last.)
+        let told = told.into_iter().flatten().flatten().max_by_key(|n| n.id)?;
         {
             let m = self.membership.read();
             if m.node(told.id).is_some() || m.id_of(&told.name).is_some() || self.gone.read().contains(&told.id) {

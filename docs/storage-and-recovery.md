@@ -72,7 +72,12 @@ node applies a shard's log in its order, so what was written before the clear is
 written after it stays, on every node.
 
 A failure before the decision (a shard refuses its writes, a model change fails) records an abort
-decision and drops the prepared writes everywhere. Prepared writes are logged, checkpointed and
+decision and drops the prepared writes everywhere (asked for again for up to 30 seconds where the
+catalog has no leader just then). A commit that got no answer (the
+catalog's leader stopped with it) is asked about by such an abort, at once: whichever of the two
+the catalog's log has first stands, and the other is refused. The client is told that the
+transaction is committed, that nothing of it is, or, where the catalog answers neither, that it is
+not known. Prepared writes are logged, checkpointed and
 part of shard snapshots, so they survive restarts. If the node running the transaction stops
 midway, the leader of each shard with prepared writes finishes them: after 5 seconds it commits or
 aborts as the catalog decided, and with no decision after 30 seconds it records an abort (the
@@ -81,11 +86,19 @@ shard that held the transaction prepared has acknowledged it (the leader of each
 catalog, within a second or so, of the decisions whose transactions its shard no longer holds
 prepared); of the decisions acknowledged it keeps the latest 100,000 commits and the latest 100,000
 aborts. A shard that was without a
-quorum for a long time so still finds the decision on what it holds, and no abort is recorded for
-a transaction whose decision may have been let go (one its prepare got no answer from: left
-prepared and reported). A cube's move to another shard ends as such a transaction, with no cells:
-what its old shard has prepared is that the cube takes no writes there. That one is aborted however
-many decisions were let go: a commit of it would have been kept until this shard had ended it. The
+quorum for a long time so still finds the decision on what it holds. Where it finds none, the
+transaction was not committed, however many decisions were let go since: a commit names every shard
+that prepared, and is kept until each of them has ended the transaction. So whatever is prepared
+ends, 30 to 35 seconds after it was prepared, or as soon as the shard and the catalog have a
+majority of their nodes again. Until then nobody comes to own a cube it writes, and where it owned
+the cube, no other write of the cube is taken: a writer waits, for `Engine.LockWaitSeconds` at most,
+and is then answered `409` with nothing written. The log says which transaction a shard's leader
+ends (`two-phase commit: finishing a prepared transaction`). There is nothing for an administrator
+to do but to bring nodes back, or to declare one lost that is gone for good. (In a shard that went on
+from a copy without its last changes, once a node was declared lost, the commit may be among
+these: the transaction's cells of that shard are missing then as the others are, and the log names
+the cubes.) A cube's move to another shard ends as such a transaction, with no cells:
+what its old shard has prepared is that the cube takes no writes there. The
 answer says which it was: a transaction that is known not to be
 committed, though a shard or the catalog did not answer, is `Not sent: ... nothing of the
 transaction is committed`; only one whose decision was sent and neither confirmed nor found in the

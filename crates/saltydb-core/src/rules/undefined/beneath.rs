@@ -26,7 +26,7 @@ const ANSWERS_KEPT: usize = 1 << 16;
 /// What was asked: of which cube, at which state of what its rules read,
 /// under which cell (or at which elements), and of which statements.
 #[derive(Clone, PartialEq, Eq, Hash)]
-struct Asked {
+pub(in crate::rules) struct Asked {
     cube: u64,
     /// The rules' structure and the versions of what they read
     /// (`rules_stamp`), or the structure alone (of a `Last`).
@@ -54,9 +54,9 @@ static LAST: std::sync::LazyLock<crate::striped::Striped<FxHashMap<Asked, Last>>
 thread_local! {
     /// While the cells that can lead to one without a value are listed:
     /// what the statements can do (see `doubtful_keys`).
-    static FOLLOWED: std::cell::RefCell<Option<Arc<Doubts>>> = const { std::cell::RefCell::new(None) };
+    pub(in crate::rules) static FOLLOWED: std::cell::RefCell<Option<Arc<Doubts>>> = const { std::cell::RefCell::new(None) };
     /// The totals being asked about on this thread.
-    static ASKING: std::cell::RefCell<Vec<Asked>> = const { std::cell::RefCell::new(Vec::new()) };
+    pub(in crate::rules) static ASKING: std::cell::RefCell<Vec<Asked>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 pub(in crate::rules) fn doubts_followed() -> Option<Arc<Doubts>> {
@@ -69,6 +69,20 @@ pub(in crate::rules) fn doubting() -> bool {
 
 /// Takes a total off those being asked about.
 struct Answered;
+
+impl Answered {
+    fn asking(asked: Asked) -> Answered {
+        ASKING.with(|a| a.borrow_mut().push(asked));
+        Answered
+    }
+}
+
+/// Runs `f` as while a total is asked about.
+#[cfg(test)]
+pub(in crate::rules) fn asking<R>(f: impl FnOnce() -> R) -> R {
+    let _answered = Answered::asking(Asked { cube: 7, state: 0, under: Box::from([1, 2]), leaves: 0, all: false });
+    f()
+}
 
 impl Drop for Answered {
     fn drop(&mut self) {
@@ -153,8 +167,7 @@ fn rests(
     {
         return Ok(true);
     }
-    ASKING.with(|a| a.borrow_mut().push(asked.clone()));
-    let _answered = Answered;
+    let _answered = Answered::asking(asked.clone());
     stats::bump(|s| s.undefined_asked += 1);
     let region: Region = match under {
         Under::Total(t) => {

@@ -650,3 +650,26 @@ fn a_write_refused_by_a_member_that_does_not_lead_is_not_one_that_may_be_made() 
     assert!(a.call(2, &Msg::Clock, true, Wait::Leading("P", Some(0), 2)).is_err());
     assert!(began.elapsed() < 2 * slow, "{:?}", began.elapsed());
 }
+
+/// A renewal that the node asked does not answer is asked for again well within
+/// the lease. (Asked of a node that had frozen by one without a member of the
+/// shard, which is not told who leads it by now, it was waited for as long as
+/// any reply may take, ten minutes, and the lease ran out.)
+#[test]
+fn a_renewal_that_is_not_answered_is_asked_for_again() {
+    use saltydb_core::Remote;
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = asked.clone();
+    let a = node_b_answering(move |_| {
+        if count.fetch_add(1, Ordering::SeqCst) == 0 {
+            std::thread::sleep(Duration::from_secs(20));
+        }
+        Msg::Applied(true)
+    });
+    // (Shard 0 is on node b alone.)
+    a.membership.write().shards = vec![vec![2]];
+    let began = Instant::now();
+    assert!(a.renew_cube("P", 0, "K", 7, Duration::from_secs(1)).unwrap());
+    assert!(began.elapsed() < Duration::from_secs(10), "{:?}", began.elapsed());
+    assert_eq!(asked.load(Ordering::SeqCst), 2);
+}

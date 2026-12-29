@@ -295,6 +295,12 @@ enum Msg {
         db: String,
     },
     CatalogAt(u64),
+    /// How far the catalog was committed, asked of its leader: answered
+    /// (`CatalogAt`) by one a majority acknowledges, and `NotLeader` by any
+    /// other node (see `Cluster::catalog_committed`).
+    CatalogCommitted {
+        db: String,
+    },
     /// The time on the node asked (`ClockAt`: milliseconds since 1970 by
     /// its system clock), to compare the nodes' clocks.
     Clock,
@@ -769,6 +775,9 @@ pub struct Cluster {
     /// See `hold_messages`.
     #[cfg(feature = "test-support")]
     messages_held: Mutex<BTreeSet<Group>>,
+    /// See `cut_from`.
+    #[cfg(feature = "test-support")]
+    cut_from: Mutex<BTreeSet<NodeId>>,
     /// See `hold_commits`.
     #[cfg(feature = "test-support")]
     commits_held: Mutex<BTreeSet<Group>>,
@@ -940,6 +949,8 @@ impl Cluster {
             #[cfg(feature = "test-support")]
             messages_held: Mutex::default(),
             #[cfg(feature = "test-support")]
+            cut_from: Mutex::default(),
+            #[cfg(feature = "test-support")]
             commits_held: Mutex::default(),
             contact: Mutex::new(HashMap::new()),
             tls: std::sync::OnceLock::new(),
@@ -1073,6 +1084,13 @@ impl Cluster {
         } else {
             groups.remove(&group);
         }
+    }
+
+    /// Has this node reach none of these others from now on (tests: a network
+    /// that comes apart, where each side is cut from the other).
+    #[cfg(feature = "test-support")]
+    pub fn cut_from(&self, others: &[NodeId]) {
+        *self.cut_from.lock() = others.iter().copied().collect();
     }
 
     /// Has this node log what the catalog's leader sends it and not be told
@@ -1320,6 +1338,11 @@ impl Cluster {
                 false => format!("no address of node {node} is known"),
             }))
         })?;
+        #[cfg(feature = "test-support")]
+        if self.cut_from.lock().contains(&node) {
+            peer.mark_down();
+            return Err(unsent(io_err(format!("node {} unreachable: cut off", peer.name))));
+        }
         let (number, node) = (node, &peer.name);
         let mut last = None;
         for attempt in 0..2 {
@@ -1675,6 +1698,24 @@ impl Cluster {
         local: impl Fn() -> Msg,
         decode: impl Fn(Msg) -> Option<T>,
     ) -> Result<T> {
+        self.route_within(None, db, group, idempotent, remote, local, decode)
+    }
+
+    /// [`Self::route`] of a question any leader answers at once: one that has
+    /// not after `each` is not waited for, and the group's leader is looked for
+    /// again. (A node that has no member of the group is not told that another
+    /// leads it, and waited for a frozen one for as long as any reply may take.)
+    #[allow(clippy::too_many_arguments)]
+    fn route_within<T>(
+        &self,
+        each: Option<Duration>,
+        db: &str,
+        group: Group,
+        idempotent: bool,
+        remote: &Msg,
+        local: impl Fn() -> Msg,
+        decode: impl Fn(Msg) -> Option<T>,
+    ) -> Result<T> {
         let members = self.members(group);
         if members.is_empty() {
             return Err(unsent(io_err(format!("{} has no nodes yet: {}", group_name(db, group), self.waiting()))));
@@ -1732,7 +1773,10 @@ impl Cluster {
                 }
             } else {
                 match self.peer(target) {
-                    Some(_) => self.call(target, remote, idempotent, Wait::Leading(db, group, target)),
+                    Some(_) => {
+                        let wait = each.map_or(Wait::Leading(db, group, target), Wait::For);
+                        self.call(target, remote, idempotent, wait)
+                    }
                     None => Ok(Msg::NotLeader { leader: None }),
                 }
             };
@@ -1927,14 +1971,7 @@ impl Cluster {
         // The followers are asked at the same time: each answer is a round
         // trip of its own. (In turn, the answer took as long as all of them
         // together.)
-        let everywhere = match others.as_slice() {
-            [] => true,
-            [one] => applied(one),
-            several => std::thread::scope(|s| {
-                let asked: Vec<_> = several.iter().map(|n| s.spawn(|| applied(n))).collect();
-                asked.into_iter().all(|a| a.join().unwrap_or(false))
-            }),
-        };
+        let everywhere = saltydb_core::par::together(others, |n| applied(&n)).into_iter().all(|a| a.unwrap_or(false));
         Ok(Msg::Applied(everywhere))
     }
 
@@ -2054,7 +2091,8 @@ impl Cluster {
     /// be the moment behind that the change takes to reach it. Where no
     /// leader is known, or it cannot be asked (a node just started), as far
     /// as any of the other nodes. An error where it did not get there in
-    /// time: what this node holds is known to be of the past.
+    /// time: what this node holds is known to be of the past. (Without one it
+    /// may be all the same: see `catalog_committed`.)
     pub fn catch_up_catalog(&self, db: &Database) -> Result<()> {
         let ask = |id: NodeId| -> Option<u64> {
             let msg = Msg::CatalogPosition { db: db.name().to_string() };
@@ -2073,6 +2111,20 @@ impl Cluster {
             let furthest = leader.and_then(ask).or_else(|| others().filter_map(ask).max());
             db.await_catalog_for(furthest.unwrap_or(0), CATALOG_ASK)
         }
+    }
+
+    /// How far the catalog was committed when this was asked, as its leader: one
+    /// a majority acknowledges, so that no other was elected and committed more.
+    /// (A leader cut off from the others goes on naming itself; any other node
+    /// may be as far behind as the one that asks.)
+    fn catalog_committed(&self, database: &str) -> Result<Msg> {
+        Ok(match self.leading(database, None) {
+            Ok(raft) if self.leads_now(&raft, database, None) => {
+                Msg::CatalogAt(self.catalog_reached(&*self.database(database)?))
+            }
+            Ok(_) => Msg::NotLeader { leader: None },
+            Err(leader) => Msg::NotLeader { leader },
+        })
     }
 
     /// How far the catalog has got as this node knows: where it leads the

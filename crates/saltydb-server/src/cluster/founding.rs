@@ -212,15 +212,14 @@ impl Cluster {
         msg: impl Fn(&MemberNode) -> Msg + Sync,
     ) -> Result<Vec<(&'a MemberNode, Msg)>> {
         let others: Vec<&MemberNode> = m.nodes.iter().filter(|n| n.name != self.config.node_id).collect();
-        let (msg, numbered) = (&msg, self.places.lock().values().any(Place::used));
-        let answers: Vec<Result<Msg>> = std::thread::scope(|s| {
-            let ask = |n: &MemberNode| match numbered {
-                true => self.call(n.id, &msg(n), true, Wait::For(NUMBER_WAIT)),
-                false => self.ask_unnumbered(n, &msg(n)),
-            };
-            let asked: Vec<_> = others.iter().map(|n| s.spawn(move || ask(n))).collect();
-            asked.into_iter().map(|a| a.join().unwrap_or_else(|_| Err(io_err("asking a node failed")))).collect()
-        });
+        let numbered = self.places.lock().values().any(Place::used);
+        let ask = |n: &MemberNode| match numbered {
+            true => self.call(n.id, &msg(n), true, Wait::For(NUMBER_WAIT)),
+            false => self.ask_unnumbered(n, &msg(n)),
+        };
+        let answers = saltydb_core::par::together(others.clone(), ask).into_iter();
+        let answers: Vec<Result<Msg>> =
+            answers.map(|a| a.unwrap_or_else(|_| Err(io_err("asking a node failed")))).collect();
         let failed: Vec<String> = others
             .iter()
             .zip(&answers)

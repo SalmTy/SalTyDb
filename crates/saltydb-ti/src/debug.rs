@@ -716,7 +716,7 @@ pub fn start_with(
     // (The run's own token, not the starting request's: the run outlives
     // the request, and is cancelled by its own.)
     let spawned = std::thread::Builder::new().name("saltydb-debug".into()).spawn(move || {
-        cancel::install(Some(token));
+        let _token = cancel::installed(Some(token));
         let outcome = run::execute_debug(&db, &process, &args, &env, s.clone());
         let outcome = outcome.unwrap_or_else(|e| failed(&process.name, e.to_string()));
         // (Whatever ends the run: its last command, its timeout or a

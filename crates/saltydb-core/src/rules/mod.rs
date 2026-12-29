@@ -329,6 +329,13 @@ struct Scratch {
 }
 
 impl Scratch {
+    fn is_empty(&self) -> bool {
+        self.cells.iter().all(FxHashMap::is_empty)
+            && self.elements.is_empty()
+            && self.targets.is_empty()
+            && self.snapshot_keys.is_empty()
+    }
+
     /// Keeps a cell's value (and whether a rule gave it) for the cells of
     /// the evaluation that read it next, the older generation let go when
     /// the newer is full.
@@ -427,6 +434,59 @@ fn note_undefined() {
 pub(crate) fn undefined_read() -> (u64, u64) {
     (UNDEFINED.with(Cell::get), UNDEFINED_ANYWHERE.load(std::sync::atomic::Ordering::Relaxed))
 }
+
+/// What an evaluation has on its thread while it runs (see `kept_threads`).
+pub(crate) static LOCALS: &[crate::kept_threads::Local] = {
+    use crate::kept_threads::Local;
+    &[
+        Local { name: "saltydb-core/src/rules/compile.rs ASKED", empty: || !ASKED.get() },
+        Local { name: "saltydb-core/src/rules/consolidate.rs SPLITTING", empty: || !SPLITTING.get() },
+        Local { name: "saltydb-core/src/rules/consolidate.rs FLYING", empty: || !FLYING.get() },
+        Local { name: "saltydb-core/src/rules/eval.rs CHAIN", empty: || CHAIN.with_borrow(Vec::is_empty) },
+        Local {
+            name: "saltydb-core/src/rules/eval.rs ACTIVE_TOTALS",
+            empty: || eval::ACTIVE_TOTALS.with_borrow(Vec::is_empty),
+        },
+        Local { name: "saltydb-core/src/rules/mod.rs DEPTH", empty: || DEPTH.get() == 0 },
+        Local { name: "saltydb-core/src/rules/mod.rs ACTIVE", empty: || ACTIVE.with_borrow(FxHashSet::is_empty) },
+        Local { name: "saltydb-core/src/rules/mod.rs SCRATCH", empty: || SCRATCH.with_borrow(Scratch::is_empty) },
+        Local { name: "saltydb-core/src/rules/mod.rs SCRATCH_USED", empty: || !SCRATCH_USED.get() },
+        Local { name: "saltydb-core/src/rules/mod.rs FOR_A_RIGHT", empty: || !FOR_A_RIGHT.get() },
+        Local { name: "saltydb-core/src/rules/mod.rs ROUTER", empty: || ROUTER.get().is_none() },
+        Local { name: "saltydb-core/src/rules/mod.rs HOP", empty: || HOP.get() == Hop::Here },
+        Local { name: "saltydb-core/src/rules/mod.rs CHECKED_HERE", empty: || !CHECKED_HERE.get() },
+        Local {
+            name: "saltydb-core/src/rules/remote.rs REMOTE_MEMO",
+            empty: || REMOTE_MEMO.with_borrow(Option::is_none),
+        },
+        Local { name: "saltydb-core/src/rules/remote.rs COLLECTING", empty: || !collecting() },
+        Local { name: "saltydb-core/src/rules/sparsity/kept.rs DELTA", empty: || !sparsity::delta_mode() },
+        Local {
+            name: "saltydb-core/src/rules/sparsity/kept.rs IN_PROGRESS",
+            empty: || sparsity::IN_PROGRESS.with_borrow(Vec::is_empty),
+        },
+        Local {
+            name: "saltydb-core/src/rules/sparsity/kept.rs CHOICES",
+            empty: || sparsity::CHOICES.with_borrow(FxHashMap::is_empty),
+        },
+        Local {
+            name: "saltydb-core/src/rules/sparsity/kept.rs FRAMES_USED",
+            empty: || sparsity::FRAMES_USED.with_borrow(Vec::is_empty),
+        },
+        Local {
+            name: "saltydb-core/src/rules/sparsity/support.rs SEEN_SEEDS",
+            empty: || sparsity::SEEN_SEEDS.with_borrow(FxHashMap::is_empty),
+        },
+        Local { name: "saltydb-core/src/rules/undefined/beneath.rs FOLLOWED", empty: || !undefined::doubting() },
+        Local {
+            name: "saltydb-core/src/rules/undefined/beneath.rs ASKING",
+            empty: || undefined::ASKING.with_borrow(Vec::is_empty),
+        },
+    ]
+};
+
+#[cfg(test)]
+pub(crate) mod left_tests;
 
 mod remote;
 pub use remote::*;

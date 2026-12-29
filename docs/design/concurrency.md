@@ -60,8 +60,43 @@ remote call to another node, a `std::thread::scope`, the blocking pool.
 * Parts of one work (scans, kernels, merges) start through `par::spawn` inside a `par::scope`.
   They run on the threads of one pool (`saltydb-part`, twice the processors at most, a thread ends
   after ten seconds without a part). A part the pool has no thread for runs on the calling thread,
-  there and then: parts must not wait for each other. The readers of a `$batch` are whole requests
-  and get threads of their own (`par::spawn_thread`).
+  there and then: parts must not wait for each other.
+* What waits for other nodes (the shards of a transaction, the renewals of a shard's leases,
+  questions to several nodes) is done with `par::together`, on threads of another pool, which take
+  no processor. The reads of a `$batch` are whole requests: `par::requests_together`, on a third
+  pool (four times the processors, at least 32). In both the caller does its own share, and
+  whatever no thread has begun: nobody waits for a thread to begin, which takes 50 ms and more
+  where the processors are all taken, nor for one that another work holds.
+* The leases of cubes owned elsewhere are renewed a shard at a time beside each other
+  (`par::beside`, on the threads that wait for other nodes), and no round waits for a shard whose
+  leader does not answer: it is left out until its renewals are over.
+* The threads that answer the other nodes, and those that compress large responses, are kept too
+  (`server/src/thread_pool.rs`).
+
+## Threads that are used again
+
+Every thread above does one work after another, of one user and then of another. What a work has
+in a thread-local must be gone when it ends, also by a panic:
+
+* Set it for a scope (`Scoped`, `ScopedRef`), never with a plain set and a reset after.
+* Enter it in the list of its crate (`core/src/kept_threads.rs`, `core/src/rules/mod.rs`,
+  `ti/src/run/extensions.rs`, `server/src/kept_threads.rs`), with how it is told that it is as on
+  a new thread, and give it a row in that list's tests. In a build with assertions every kind of
+  kept thread looks through the lists when a work is done, and stops the program where something
+  was left. A thread-local that stands in no list and is not said to be harmless, with the reason
+  (`server/src/kept_threads/tests.rs`), fails a test.
+* If the parts of a work need it, it goes with `context::Carried`.
+* What a thread keeps on purpose from one work to the next is kept by all it depends on: a cube by
+  its own number (not its name or address), its data by the version read **and** its dimensions, a
+  model by its generation. A model that is being staged has a generation of its own at every
+  change (`stage::stage`), the cells of an attribute cube included, which are a dimension's; it
+  shares none with the model it was copied from. Who is in which group, and what the groups have
+  in a security cube, is kept with that cube by the version of its cells, never of a
+  transaction's own copy, and by group: whose request it is, is asked of the memberships.
+
+`tests/thread_leaks` of the engine and of the server ask the same of whole requests: one after
+another on one thread, and many at once on few, each answer against the one given alone, for
+users who share groups, have one of their own, or change them between two requests.
 
 ## Thread-locals
 
@@ -72,6 +107,8 @@ other side needs, and code that reads one outside the scope that sets it gets th
 | Thread-local | Where | Set by | Default outside a scope |
 | --- | --- | --- | --- |
 | `PRINCIPAL`, `SESSIONS` | `server/rest/mod.rs` | `RequestScope` (each request, and the stream thread re-enters it) | nobody: no rights (architecture A11) |
+| `NOT_READ` | `server/rest/mod.rs` | `noting_not_read`: why a request could not read what it shows as nothing | not noted |
+| `PUT_OFF` | `server/rest/ended.rs` | `sessions_put_off`: what a change set does to sessions once it is over | done at once |
 | `PLAIN`, `COMPACT`, `BUF` | `server/rest/mod.rs` | the rendering of one response | off / empty |
 | `PLACE` | `server/admission.rs` | `Admission::enter` | not admitted (waits are not counted) |
 | `CURRENT` (cancellation token) | `core/src/cancel.rs` | `cancel::install` around a request or chore | not cancellable |
@@ -82,6 +119,9 @@ other side needs, and code that reads one outside the scope that sets it gets th
 | `STACK_FLOOR` | `core/src/lib.rs` | the stack guard of deep evaluation | no guard |
 | `DIMS` | `core/src/model.rs` | a model's dimension lists, cached per thread | rebuilt |
 | `STATS`, `DEPTH`, `READS`, `CHAIN`, `SNAPSHOT_READS`, `REMOTE_MEMO`, `REACH`, `DELTA`, `IN_PROGRESS`, `SEEN_SEEDS`, `SPLITTING`, `FLYING` | `core/src/rules/` | rule evaluation of one query or write | empty |
+| `FOR_A_RIGHT` | `core/src/rules/mod.rs` | `for_a_right`: the cells read decide a right, and must not rest on one without a value | off |
+| `ACTIVE_TOTALS`, `FOLLOWED`, `ASKING` | `core/src/rules/` | the totals being worked out, or asked whether they rest on a cell without a value | empty |
+| `UNDEFINED`, `UNTOLD` | `core/src/rules/mod.rs` | counts of the cells without a value that were read, asked for as a difference | any number |
 | `NAMED_SETS_MADE`, `INLINE_SETS_KEPT` | `core/src/mdx/eval/mod.rs` | counters of one query (measurements) | 0 |
 
 The rules' thread-locals are re-entrant only as the rule evaluator nests them; a rule kernel run

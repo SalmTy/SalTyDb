@@ -116,6 +116,9 @@ impl Remote for Noted {
     fn follow_catalog(&self, database: &str) {
         self.0.follow_catalog(database)
     }
+    fn confirm_catalog(&self, database: &str) -> Result<()> {
+        self.0.confirm_catalog(database)
+    }
     fn leader_committed(&self, database: &str, shard: u32) -> Option<u64> {
         self.0.leader_committed(database, shard)
     }

@@ -386,10 +386,8 @@ impl Cluster {
         // (Also where this node's own list has it.)
         let at: BTreeSet<String> = at.iter().cloned().chain(self.addresses_of(number, name, None)).collect();
         loop {
-            let found = std::thread::scope(|s| {
-                let looks: Vec<_> = at.iter().map(|a| s.spawn(move || self.look_at(number, name, a))).collect();
-                looks.into_iter().filter_map(|l| l.join().ok().flatten()).next()
-            });
+            let looks = saltydb_core::par::together(at.iter().collect(), |a| self.look_at(number, name, a));
+            let found = looks.into_iter().find_map(|l| l.ok().flatten());
             let since = began_ms.saturating_sub(if most.is_zero() { 1000 } else { 0 });
             let asked = self.last_heard(number).1.filter(|at| *at >= since);
             let ago = |at: u64| saltydb_core::time::now_ms().saturating_sub(at) / 1000;

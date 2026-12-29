@@ -59,9 +59,22 @@ impl Threads {
         std::thread::Builder::new().name(self.name.into()).spawn(move || this.work()).map(drop)
     }
 
+    /// Threads started so far.
+    #[cfg(test)]
+    pub(crate) fn started(&self) -> usize {
+        self.state.lock().started
+    }
+
+    /// Threads waiting for a job.
+    #[cfg(test)]
+    pub(crate) fn waiting(&self) -> usize {
+        self.state.lock().idle
+    }
+
     fn work(&self) {
         while let Some(job) = self.next() {
             job();
+            saltydb_core::kept_threads::handed_back(self.name);
         }
     }
 

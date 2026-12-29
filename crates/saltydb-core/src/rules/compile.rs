@@ -21,6 +21,11 @@ pub struct CubeRules {
     aliases: RwLock<Option<(u64, Arc<FxHashMap<NameKey, ElementId>>)>>,
 }
 
+thread_local! {
+    /// While the aliases an attribute cube's rules give are worked out.
+    pub(super) static ASKED: Cell<bool> = const { Cell::new(false) };
+}
+
 impl CubeRules {
     pub fn new(text: String) -> Arc<CubeRules> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -66,9 +71,6 @@ impl CubeRules {
     /// the database's model. (All of them are worked out when one is asked
     /// for, and again once what they read has changed.)
     pub(crate) fn alias(&self, name: &str) -> Option<ElementId> {
-        thread_local! {
-            static ASKED: Cell<bool> = const { Cell::new(false) };
-        }
         // (What gives the aliases goes by the names and the aliases written.)
         let asked = crate::Scoped::set(&ASKED, true);
         if asked.before() {

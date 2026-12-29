@@ -1645,6 +1645,7 @@ impl<'db> Run<'db, '_> {
 mod builtins;
 mod effects;
 mod extensions;
+pub use extensions::LOCALS;
 
 /// How a frame ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

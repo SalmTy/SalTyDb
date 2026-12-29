@@ -266,6 +266,7 @@ fn a_write_comes_after_what_was_committed_before_it() {
     struct Late {
         led: Arc<Led>,
         decided: parking_lot::Mutex<Option<String>>,
+        asked: std::sync::atomic::AtomicU32,
     }
     impl Remote for Late {
         fn execute_as(&self, d: &str, s: Option<u32>, ops: Vec<Op>, h: &Holder) -> Result<RemoteExecuted> {
@@ -276,10 +277,16 @@ fn a_write_comes_after_what_was_committed_before_it() {
         fn serves_reads(&self, _: &str, _: u32) -> bool {
             std::thread::current().name() != Some("saltydb-resolve")
         }
-        fn follow_catalog(&self, _: &str) {
+        fn confirm_catalog(&self, _: &str) -> Result<()> {
+            // (The first time it is not known how far the catalog is: asked
+            // again.)
+            if self.asked.fetch_add(1, Ordering::AcqRel) == 0 {
+                return Err(Error::Cluster { sent: false, message: "no node tells".into() });
+            }
             if let Some(txid) = self.decided.lock().take() {
                 decide(&self.led.db(), &txid);
             }
+            Ok(())
         }
         forward!(led: lock_cube unlock_cube renew_cube cube_cells cube_cell_count shard_applied_everywhere read_cells leader_committed leaf_cells);
     }
@@ -291,8 +298,11 @@ fn a_write_comes_after_what_was_committed_before_it() {
             if !behind {
                 decide(&db, &txid);
             }
-            let late =
-                Arc::new(Late { led: Led::of(&db, true), decided: parking_lot::Mutex::new(behind.then_some(txid)) });
+            let late = Arc::new(Late {
+                led: Led::of(&db, true),
+                decided: parking_lot::Mutex::new(behind.then_some(txid)),
+                asked: Default::default(),
+            });
             db.set_remote(late.clone());
             match how {
                 "plain" => set(&db, "North", 20.0),
@@ -309,6 +319,68 @@ fn a_write_comes_after_what_was_committed_before_it() {
             }
             assert_eq!((units(&db, "North"), db.prepared_transactions()), (then, 0), "{how}, behind: {behind}");
         }
+    }
+}
+
+/// Writes that ask together how far the catalog is are answered by one question,
+/// and by none that began before they came: what was decided since is not in its
+/// answer. Where it gets none, none of them is told that it is known.
+#[test]
+fn writes_that_ask_together_are_answered_by_a_question_begun_after_them() {
+    #[derive(Default)]
+    struct Slow {
+        led: Option<Arc<Led>>,
+        begun: std::sync::atomic::AtomicU32,
+        held: std::sync::atomic::AtomicBool,
+        fails: std::sync::atomic::AtomicBool,
+    }
+    impl Remote for Slow {
+        fn confirm_catalog(&self, _: &str) -> Result<()> {
+            self.begun.fetch_add(1, Ordering::AcqRel);
+            while self.held.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            match self.fails.load(Ordering::Acquire) {
+                true => Err(Error::Cluster { sent: false, message: "no node tells".into() }),
+                false => Ok(()),
+            }
+        }
+        fn execute_as(&self, d: &str, s: Option<u32>, ops: Vec<Op>, h: &Holder) -> Result<RemoteExecuted> {
+            self.led.as_ref().unwrap().execute_as(d, s, ops, h)
+        }
+        lone_node!();
+    }
+    const WRITERS: u32 = 16;
+    let dir = tempfile::tempdir().unwrap();
+    let db = region(dir.path(), true);
+    let slow = Arc::new(Slow { led: Some(Led::of(&db, true)), ..Default::default() });
+    db.set_remote(slow.clone());
+    for fails in [false, true] {
+        slow.fails.store(fails, Ordering::Release);
+        slow.held.store(true, Ordering::Release);
+        slow.begun.store(0, Ordering::Release);
+        let come = std::sync::Barrier::new(WRITERS as usize + 1);
+        let ask = || {
+            come.wait();
+            let done = db.catalog_now();
+            (done, slow.begun.load(Ordering::Acquire))
+        };
+        std::thread::scope(|s| {
+            let first = s.spawn(|| db.catalog_now());
+            while slow.begun.load(Ordering::Acquire) == 0 {
+                std::thread::yield_now();
+            }
+            let others: Vec<_> = (0..WRITERS).map(|_| s.spawn(ask)).collect();
+            come.wait();
+            std::thread::sleep(Duration::from_millis(50));
+            slow.held.store(false, Ordering::Release);
+            assert_eq!(first.join().unwrap().is_err(), fails);
+            for (done, begun) in others.into_iter().map(|o| o.join().unwrap()) {
+                assert!(done.is_err() == fails && begun > 1, "{done:?} after {begun} questions");
+            }
+        });
+        let begun = slow.begun.load(Ordering::Acquire);
+        assert!(begun < WRITERS, "{begun} questions for {WRITERS} writes together");
     }
 }
 
@@ -390,4 +462,121 @@ fn a_write_waits_for_an_owners_on_its_way() {
         let prepare = Op::PrepareTx { txid: "D-1-1".into(), shard: 0, writes: writes.clone() };
         node.execute_as("D", Some(0), vec![prepare], &holder).unwrap();
     }
+}
+
+/// The leases of a transaction over many cubes of a shard are renewed a few at
+/// a time, and one that is answered late holds up those behind it no longer
+/// than there are places: each eight waited for the last of the eight before
+/// them. (Seven here are not answered until every other cube was renewed.)
+#[test]
+fn leases_answered_late_hold_up_none_behind_them() {
+    struct Silent {
+        led: Arc<Led>,
+        renewed: parking_lot::Mutex<std::collections::BTreeSet<String>>,
+        now: std::sync::atomic::AtomicUsize,
+        most: std::sync::atomic::AtomicUsize,
+    }
+    impl Remote for Silent {
+        fn execute_as(&self, d: &str, s: Option<u32>, ops: Vec<Op>, h: &Holder) -> Result<RemoteExecuted> {
+            self.led.execute_as(d, s, ops, h)
+        }
+        fn renew_cube(&self, _: &str, _: u32, cube: &str, _: u64, _: Duration) -> Result<bool> {
+            self.most.fetch_max(self.now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            let until = std::time::Instant::now() + Duration::from_secs(20);
+            while cube.starts_with("silent") && self.renewed.lock().len() < 33 && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            if !cube.starts_with("silent") {
+                self.renewed.lock().insert(cube.to_string());
+            }
+            self.now.fetch_sub(1, Ordering::SeqCst);
+            Ok(true)
+        }
+        fn serves_reads(&self, _: &str, _: u32) -> bool {
+            true
+        }
+        forward!(led: lock_cube unlock_cube cube_cells cube_cell_count shard_applied_everywhere read_cells leader_committed leaf_cells);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let db = region_with(dir.path(), true, |_| ());
+    let silent = Arc::new(Silent {
+        led: Led::of(&db, true),
+        renewed: Default::default(),
+        now: Default::default(),
+        most: Default::default(),
+    });
+    let cube = |i: usize| if i < 7 { format!("silent{i}") } else { format!("c{i}") };
+    let remote: Arc<dyn Remote> = silent.clone();
+    let began = std::time::Instant::now();
+    db.renew_each(&remote, (0..40).map(|i| (1, cube(i), 0)).collect());
+    assert!(began.elapsed() < Duration::from_secs(15), "the silent ones held up the others");
+    assert_eq!((silent.renewed.lock().len(), silent.most.load(Ordering::SeqCst) <= 8), (33, true));
+}
+
+/// A leader that does not answer holds up the renewals of its own shard alone,
+/// round after round, however many cubes are owned there. (The next round began
+/// once every renewal of the last was over: the leases at the other leaders ran
+/// out while one was waited for.)
+#[test]
+fn a_leader_that_does_not_answer_holds_up_no_other_shards_leases() {
+    struct Frozen {
+        led: Arc<Led>,
+        thaws: AtomicBool,
+        asked: [std::sync::atomic::AtomicUsize; 3],
+        answered: std::sync::atomic::AtomicUsize,
+    }
+    impl Remote for Frozen {
+        fn execute_as(&self, d: &str, s: Option<u32>, ops: Vec<Op>, h: &Holder) -> Result<RemoteExecuted> {
+            self.led.execute_as(d, s, ops, h)
+        }
+        fn renew_cube(&self, _: &str, shard: u32, _: &str, _: u64, _: Duration) -> Result<bool> {
+            self.asked[shard as usize].fetch_add(1, Ordering::SeqCst);
+            let until = std::time::Instant::now() + Duration::from_secs(60);
+            while shard == 1 && !self.thaws.load(Ordering::SeqCst) && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            self.answered.fetch_add(usize::from(shard == 1), Ordering::SeqCst);
+            Ok(true)
+        }
+        fn serves_reads(&self, _: &str, _: u32) -> bool {
+            true
+        }
+        forward!(led: lock_cube unlock_cube cube_cells cube_cell_count shard_applied_everywhere read_cells leader_committed leaf_cells);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let db = region_with(dir.path(), true, |_| ());
+    let frozen = Arc::new(Frozen {
+        led: Led::of(&db, true),
+        thaws: AtomicBool::new(false),
+        asked: Default::default(),
+        answered: Default::default(),
+    });
+    let wait = |what: &str, there: &dyn Fn() -> bool| {
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        while !there() {
+            assert!(std::time::Instant::now() < until, "{what}: asked {:?}", frozen.asked);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let asked = |shard: usize| frozen.asked[shard].load(Ordering::SeqCst);
+    // (Twenty at the leader that is silent, before the others.)
+    db.owned_elsewhere
+        .lock()
+        .extend((0..22).map(|i| (1, format!("c{i}"), [1, 0, 2][usize::from(i > 19) * (i % 2 + 1)])));
+    db.set_remote(frozen.clone());
+    for _ in 0..5 {
+        let before = [asked(0), asked(2)];
+        db.renew_leases();
+        wait("a shard's leases wait for another's", &|| asked(0) > before[0] && asked(2) > before[1]);
+        wait("a round goes on", &|| db.renewing.lock().iter().eq([&1]));
+    }
+    // (Those that wait are not asked for once more by each round.)
+    wait("the silent one is asked", &|| asked(1) == 8);
+    frozen.thaws.store(true, Ordering::SeqCst);
+    wait("the silent one's, once it answers", &|| frozen.answered.load(Ordering::SeqCst) >= 20);
+    wait("the rounds end", &|| db.renewing.lock().is_empty());
+    let before = asked(1);
+    db.renew_leases();
+    wait("the next round is all of them", &|| asked(1) >= before + 20);
+    db.owned_elsewhere.lock().clear();
 }

@@ -65,6 +65,17 @@ impl Server {
     /// As `start_with`, where each `(target, caller)` of `trust` has the
     /// target database take the caller database's users for its own.
     pub fn start_trusting(names: &[&str], secured: bool, default: Option<&str>, trust: &[(&str, &str)]) -> Server {
+        Server::start_on(names, secured, default, trust, saltydb_server::testkit::RequestThreads::Any)
+    }
+
+    /// As `start_trusting`, the requests on these threads.
+    pub fn start_on(
+        names: &[&str],
+        secured: bool,
+        default: Option<&str>,
+        trust: &[(&str, &str)],
+        threads: saltydb_server::testkit::RequestThreads,
+    ) -> Server {
         let dir = tempfile::tempdir().unwrap();
         let databases = names
             .iter()
@@ -74,6 +85,7 @@ impl Server {
                 d.security.mode = if secured { SecurityMode::Basic } else { SecurityMode::None };
                 d.security.admin_password = ADMIN_PASSWORD.into();
                 d.security.password_minimum_length = 0;
+                d.engine.audit_log = true;
                 d.security.trust_users_of =
                     trust.iter().filter(|(t, _)| t == name).map(|(_, c)| c.to_string()).collect();
                 d
@@ -81,7 +93,7 @@ impl Server {
             .collect();
         let mut config = Config { databases, ..Config::default() };
         config.server.default_database = default.map(str::to_string);
-        let served = saltydb_server::testkit::serve(&config);
+        let served = saltydb_server::testkit::serve_on(&config, threads);
         Server {
             origin: served.origin(),
             registry: served.registry,
@@ -192,6 +204,19 @@ impl Server {
             &format!("Dimensions('{dim}')/Hierarchies('{dim}')/ElementAttributes"),
             json!({ "Name": name, "Type": "String" }),
         );
+    }
+
+    /// A user of `group` at `db` without a password, in a session opened by a
+    /// token (a password's check takes its time on purpose).
+    #[allow(dead_code)]
+    pub fn user_by_token(&self, db: &str, name: &str, group: &str) {
+        self.ok(db, "POST", "Users", json!({ "Name": name, "Groups@odata.bind": [format!("Groups('{group}')")] }));
+        let v = self.ok(db, "POST", &format!("Users('{name}')/saltydb.CreateApiToken"), json!({ "Name": "tests" }));
+        let bearer = format!("Bearer {}", v["Token"].as_str().unwrap());
+        let url = format!("{}/{db}/api/v1/ActiveUser", self.origin);
+        let r = http::request(&self.agent, "GET", &url, &[("Authorization", &bearer)], None).unwrap();
+        let cookie = r.header("Set-Cookie").expect("a session").split(';').next().unwrap().to_string();
+        self.cookies.lock().unwrap().insert((db.to_string(), name.to_lowercase()), cookie);
     }
 
     /// A group and users of it at `db` (password `pw`).

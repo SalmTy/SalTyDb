@@ -1180,6 +1180,12 @@ fn a_cube_taken_by_the_leader_stays_owned_once_another_node_leads() {
     c.release_owner(id);
     db.adopt_owners(0, &ShardOwners { owned: vec![("Sales".into(), id, 40_000)], ended: vec![] });
     db.renew_leases();
+    let until = std::time::Instant::now() + Duration::from_secs(20);
+    while c.owner_lease().is_some_and(|(_, left)| left <= Some(Duration::from_secs(40)))
+        && std::time::Instant::now() < until
+    {
+        std::thread::sleep(Duration::from_millis(1));
+    }
     let (owner, left) = c.owner_lease().expect("the cube has no owner");
     assert_eq!(owner, id);
     assert!(left.is_some_and(|left| left > Duration::from_secs(40)), "the lease was not renewed: {left:?} left");

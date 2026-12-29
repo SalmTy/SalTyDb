@@ -23,6 +23,7 @@ pub mod fsutil;
 mod heap;
 pub(crate) mod keymap;
 pub(crate) use saltydb_store::mapped;
+pub mod kept_threads;
 pub mod mdx;
 pub mod model;
 pub mod name;
@@ -95,6 +96,20 @@ thread_local! {
     static STACK_FLOOR: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
 }
 
+/// Whether the floor kept (see `with_stack`) is of the piece of stack the
+/// thread is on (or none is kept).
+pub(crate) fn floor_is_this_stacks() -> bool {
+    let mark = 0u8;
+    let here = std::ptr::addr_of!(mark) as usize;
+    match (STACK_FLOOR.get(), stacker::remaining_stack()) {
+        (usize::MAX, _) => true,
+        (floor, None) => floor == 0,
+        // (Worked out in other calls than this one: a few of their frames
+        // apart.)
+        (floor, Some(left)) => floor.abs_diff(here.saturating_sub(left) + STACK_ROOM) < 1 << 16,
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn with_stack_slow<R>(here: usize, f: impl FnOnce() -> R) -> R {
@@ -115,10 +130,10 @@ fn with_stack_slow<R>(here: usize, f: impl FnOnce() -> R) -> R {
 pub fn on_new_stack<R>(size: usize, f: impl FnOnce() -> R) -> R {
     stacker::grow(size, || {
         // (The floor is the piece's: worked out at the first question on it.)
-        let outer = STACK_FLOOR.with(|floor| floor.replace(usize::MAX));
-        let r = f();
-        STACK_FLOOR.with(|floor| floor.set(outer));
-        r
+        // (Put back also where `f` panics: a thread that goes on after it had
+        // the floor of a piece that is gone, and asked for no more room, or
+        // for a piece at every question.)
+        scoped(&STACK_FLOOR, usize::MAX, f)
     })
 }
 

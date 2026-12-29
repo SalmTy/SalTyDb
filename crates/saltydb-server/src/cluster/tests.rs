@@ -2161,8 +2161,10 @@ fn the_messages_of_wire_version_4_are_told_apart() {
         (total(true), "db cube coords totals telling sandbox catalog"),
         (Msg::CellsAt { cells: cells(), positions: vec![(1, 2)] }, "cells positions"),
         (Msg::CellsToldAt { cells: cells(), undefined: vec![0], positions: vec![(1, 2)] }, "cells undefined positions"),
+        (Msg::CatalogCommitted { db: db() }, "db"),
     ];
-    let names = ["ReadCells", "ReadCellsTelling", "ReadTotal", "ReadTotal", "CellsAt", "CellsToldAt"];
+    let names =
+        ["ReadCells", "ReadCellsTelling", "ReadTotal", "ReadTotal", "CellsAt", "CellsToldAt", "CatalogCommitted"];
     for ((msg, fields), name) in messages.iter().zip(names) {
         let mut buf = Vec::new();
         ciborium::into_writer(msg, &mut buf).unwrap();

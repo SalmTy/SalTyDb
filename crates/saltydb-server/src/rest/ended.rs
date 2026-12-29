@@ -48,7 +48,7 @@ impl Ended {
 thread_local! {
     /// What the requests of a change set do to sessions, kept until it
     /// commits (`None`: outside one).
-    static PUT_OFF: std::cell::RefCell<Option<PutOff>> = const { std::cell::RefCell::new(None) };
+    pub(crate) static PUT_OFF: std::cell::RefCell<Option<PutOff>> = const { std::cell::RefCell::new(None) };
 }
 
 /// What the requests of a change set leave to be done when it is over.

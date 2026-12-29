@@ -921,8 +921,8 @@ impl<'db> Run<'db, '_> {
             // there (architecture A4): its starter does not wait for it.
             let listed = env.hooks.as_ref().and_then(|h| h.background(&child_name, &env.user));
             let (token, _listed) = listed.map_or((None, None), |(t, l)| (Some(t), Some(l)));
-            let previous = saltydb_core::cancel::install(token);
-            extensions::own_task(done.0.clone());
+            let _token = saltydb_core::cancel::installed(token);
+            let own = extensions::own_task(done.0.clone());
             let code = match execute(&db, &child_name, &passed, &env) {
                 Ok(outcome) => outcome.exit_code,
                 Err(e) => {
@@ -930,11 +930,10 @@ impl<'db> Run<'db, '_> {
                     11
                 }
             };
-            extensions::own_task(None);
+            drop(own);
             if let Some(task) = &done.0 {
                 task.finish(code);
             }
-            saltydb_core::cancel::install(previous);
         });
         if let Err(e) = started {
             RUNNING.fetch_sub(1, Ordering::AcqRel);

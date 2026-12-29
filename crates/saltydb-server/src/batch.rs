@@ -466,8 +466,10 @@ pub(crate) fn readers_refused() -> String {
     format!("Server.BatchParallelReads is a number from 1 (one request after another) to {MAX_READERS}")
 }
 
-/// Runs independent reads on worker threads; the replies are in the order
-/// of the requests. The workers carry the batch's cancellation token.
+/// Runs independent reads, several at once: on this thread and on others that
+/// are kept for them (see `par::requests_together`, which carries the batch's
+/// cancellation token and the rest). The replies are in the order of the
+/// requests.
 fn run_reads(
     db: &Arc<Database>,
     svc: &crate::rest::Services,
@@ -478,25 +480,10 @@ fn run_reads(
     budget: &Budget,
 ) -> Vec<Reply> {
     let workers = saltydb_core::numa::cores().min(readers).min(reads.len());
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let slots: Vec<parking_lot::Mutex<Option<Reply>>> = reads.iter().map(|_| parking_lot::Mutex::new(None)).collect();
-    // (The readers are parts of the batch's work: `par::spawn_thread` carries
-    // its token and the rest, see `saltydb_core::context`.)
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            let (next, slots) = (&next, &slots);
-            saltydb_core::par::spawn_thread(scope, move || loop {
-                let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let Some(sub) = reads.get(at) else { break };
-                let reply = run(&mut db.clone(), svc, sub, roots, outcomes, budget);
-                *slots[at].lock() = Some(reply);
-            });
-        }
-    });
-    slots
-        .into_iter()
-        .map(|s| s.into_inner().unwrap_or_else(|| Reply::error(500, "500", "The request did not run.")))
-        .collect()
+    let read = |sub| run(&mut db.clone(), svc, sub, roots, outcomes, budget);
+    let replies = saltydb_core::par::requests_together(workers, reads.iter().collect(), read);
+    // (One that panicked ends the batch, as it would alone.)
+    replies.into_iter().map(|r| r.unwrap_or_else(|why| std::panic::resume_unwind(why))).collect()
 }
 
 fn record(outcomes: &mut HashMap<String, (u16, Option<String>)>, id: &str, reply: &Reply) {
@@ -514,7 +501,11 @@ fn failed_dependency(sub: &Sub, outcomes: &HashMap<String, (u16, Option<String>)
 thread_local! {
     /// The cellsets made by the requests of the change set running on this
     /// thread (`None`: none is running): see `run_group`.
-    static MADE: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+    pub(crate) static MADE: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+    /// Whether this thread runs a batch in a batch (see `one_level_down`).
+    /// (The threads that read for a batch are not told: a batch is none of
+    /// the reads they are given.)
+    pub(crate) static NESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Notes a cellset made by a request of the change set running here.
@@ -530,7 +521,7 @@ pub(crate) fn made_in_change_set(id: &str) {
 /// let go when the change set is undone (its queries answered "not run",
 /// `424`; a cellset of a cube the change set made, and then took back,
 /// was kept and listed among the user's).
-fn noting_cellsets<T>(run: impl FnOnce() -> T) -> (T, Vec<String>) {
+pub(crate) fn noting_cellsets<T>(run: impl FnOnce() -> T) -> (T, Vec<String>) {
     struct Reset(Option<Vec<String>>);
     impl Drop for Reset {
         fn drop(&mut self) {
@@ -707,6 +698,13 @@ fn run(
     // A batch in a batch is run, as on the reference server (one level down
     // at most: deeper is refused).
     if path.trim_matches('/').eq_ignore_ascii_case("$batch") {
+        // (Posted, as one of its own is. A `GET` of it was taken for a read
+        // that may run on another thread, which is not told that it is in a
+        // batch in a batch: whether a third level was run went by the thread
+        // that came to it.)
+        if sub.method != "POST" {
+            return Reply::error(405, "278", format!("{} not allowed on $batch.", sub.method));
+        }
         let Some(db) = backend.database().cloned() else { return bad("$batch requests cannot be nested here") };
         let Some(reply) =
             one_level_down(|| execute(&db, svc, Some("application/json"), &sub.body, roots, MAX_NESTED_REQUESTS))
@@ -768,10 +766,7 @@ fn run(
 
 /// Runs `f` as the batch in a batch on this thread: `None`, without running
 /// it, within one already.
-fn one_level_down<R>(f: impl FnOnce() -> R) -> Option<R> {
-    thread_local! {
-        static NESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    }
+pub(crate) fn one_level_down<R>(f: impl FnOnce() -> R) -> Option<R> {
     let nested = saltydb_core::Scoped::set(&NESTED, true);
     (!nested.before()).then(f)
 }

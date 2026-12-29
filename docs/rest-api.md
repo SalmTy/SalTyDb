@@ -692,6 +692,8 @@ POST /api/v1/$batch
   relative to the service root or absolute paths (`/api/v1/...`, `/{Database}/api/v1/...`).
 * Requests run in order. A failed request does not stop the batch. Error responses carry a
   `content-type` header; created entities carry `etag` and `location`.
+* A batch may hold a batch (`POST $batch`, one level down at most), which answers with its status
+  alone.
 * At most `Server.MaxBatchRequests` requests per batch.
 
 SalTyDB extensions (TM1 rejects these, OData 4.01 defines them):
