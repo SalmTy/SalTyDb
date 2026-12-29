@@ -635,7 +635,9 @@ security does not reach `DataAdmin` on the reference server, an entry for it inc
   by it: write its cell security anew;
 * on a cluster the rights on a cube hold at every node, also while the cube is being moved to another
   shard. The copy of its cells on their way (a cube called `Moving_~<cube>~` and a number, gone when
-  the move ends) has no cell security of its own: only administrators (`ADMIN`) see it;
+  the move ends) has no cell security of its own: only administrators (`ADMIN`) see it, or any other
+  cube whose name begins with `Moving_~` (0.9.0-beta.27 called the copy so without a number, and
+  left it where the server was stopped during the move);
 * a cell security cube may be made before its cube, and holds from when the cube is made. A cube
   that lacks one of its dimensions is refused (`400`): delete the old `}CellSecurity_<cube>`
   first. The same is asked of an overlay;

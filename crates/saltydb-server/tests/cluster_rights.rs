@@ -609,26 +609,35 @@ fn the_copy_of_a_cube_that_is_moved_is_nobodys_to_read() {
     let cl = Cluster::start(1);
     let _ = secured(&cl);
     cl.make("Users", json!({ "Name": "dan", "Password": "pw", "Groups@odata.bind": ["Groups('DataAdmin')"] }));
-    let copy = "Moving_~Pier~0123456789abcdef";
-    cl.db(0).execute(vec![Op::CreateCube { name: copy.into(), dimensions: vec!["R".into(), "M".into()] }]).unwrap();
-    until("the copy's cells", || cl.db(0).write_cell(copy, &["r2".into(), "v".into()], 2.0).map_err(|e| e.to_string()));
+    // (The second as 0.9.0-beta.27 named it: one may be left in a folder.)
+    let copies = ["Moving_~Pier~0123456789abcdef", "Moving_~Pier"];
+    for copy in copies {
+        let made = Op::CreateCube { name: copy.into(), dimensions: vec!["R".into(), "M".into()] };
+        cl.db(0).execute(vec![made]).unwrap();
+        let write = || cl.db(0).write_cell(copy, &["r2".into(), "v".into()], 2.0).map_err(|e| e.to_string());
+        until("the copy's cells", write);
+    }
     cl.settle();
     let mdx = |of: &str| json!({ "MDX": format!("SELECT {{[R].[R].[r2]}} ON 0 FROM [{of}]") });
-    let path = format!("Cubes('{copy}')/{SCHEMA_ALIAS}.UpdateCells");
     let update = json!({ "Updates": [{ "Tuple": ["r2", "v"], "Value": 7 }] });
     for node in &cl.nodes {
         for user in ["kim", "ada", "dan"] {
             let as_user = |method: &str, path: &str, body: &Value| node.call((user, "pw"), method, path, body);
-            for of in [copy, "MOVING_~pier~0123456789ABCDEF"] {
+            for of in [copies[0], copies[1], "MOVING_~pier~0123456789ABCDEF", "moving_~PIER"] {
                 let (status, text) = as_user("POST", "ExecuteMDX?$expand=Cells", &mdx(of));
                 assert!((400..500).contains(&status), "{user} at {}: {status} {text}", node.id);
             }
-            let (status, text) = as_user("POST", &path, &update);
-            assert!((400..500).contains(&status), "{user} at {}: {status} {text}", node.id);
+            for copy in copies {
+                let path = format!("Cubes('{copy}')/{SCHEMA_ALIAS}.UpdateCells");
+                let (status, text) = as_user("POST", &path, &update);
+                assert!((400..500).contains(&status), "{user} at {}: {status} {text}", node.id);
+            }
             let (status, listed) = as_user("GET", "Cubes?$select=Name", &Value::Null);
             assert!(status == 200 && !listed.to_string().contains("Moving_"), "{user}: {listed}");
         }
-        assert_eq!(node.call(ADMIN, "POST", "ExecuteMDX", &mdx(copy)).0, 201);
+        for copy in copies {
+            assert_eq!(node.call(ADMIN, "POST", "ExecuteMDX", &mdx(copy)).0, 201);
+        }
     }
 }
 

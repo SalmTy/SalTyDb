@@ -62,11 +62,11 @@ pub fn staging_of(model: &Model, cube: &str) -> Vec<String> {
 
 /// Whether a cube of this name is a staging cube: a copy of another's cells on
 /// their way, which has none of that one's rights (its cell security names the
-/// cube) and is nobody's to read or write but an administrator's.
+/// cube) and is nobody's to read or write but an administrator's. Told by how
+/// the name begins alone: 0.9.0-beta.27 put no number at the end, and a copy
+/// it left where it was stopped stays until the cube is moved again.
 pub(crate) fn is_staging(name: &str) -> bool {
-    let end = name.len().checked_sub(STAGING_ENDS).and_then(|at| name.get(at..));
-    let numbered = |end: &str| end.strip_prefix('~').is_some_and(|n| n.bytes().all(|b| b.is_ascii_hexdigit()));
-    name.get(..MOVING_PREFIX.len()).is_some_and(|p| p.eq_ignore_ascii_case(MOVING_PREFIX)) && end.is_some_and(numbered)
+    name.get(..MOVING_PREFIX.len()).is_some_and(|p| p.eq_ignore_ascii_case(MOVING_PREFIX))
 }
 
 /// How long the end of a staging cube's name is: `~` and a number of the move's
