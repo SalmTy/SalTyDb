@@ -15,7 +15,7 @@ pub(super) fn attributes_of(model: Arc<Model>, db: Option<Arc<Database>>) -> Opt
 /// read with the caller's database's rules, at the element's id there.)
 pub(crate) fn in_database<T>(target: &Arc<Database>, identity: &crate::auth::Identity, f: impl FnOnce() -> T) -> T {
     let _scope = RequestScope::enter(
-        std::rc::Rc::new(identity.principal()),
+        std::rc::Rc::new(identity.principal_in(target)),
         SESSIONS.with(|s| s.borrow().clone()),
         attributes_of(target.model(), Some(target.clone())),
     );

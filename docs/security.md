@@ -46,13 +46,27 @@ user it was made for (see [Application tokens](#application-tokens)).
 * Credentials are checked before the request's body is read, and off the threads that serve
   connections (a password hash is slow by design). A request with the cookie alone is looked up
   in place.
-* A session is its user's as the user is now: the groups are read again when users or
-  memberships change (an administrator taken out of `ADMIN` is none in a session opened
-  before), and the session of a user who is disabled or deleted is closed. A change of a user's
-  password closes the user's other sessions; the session that changed it goes on. A request
-  already admitted keeps the rights it was admitted with to its end: the requests of a `$batch`
-  and a request answered later (`respond-async`) are one request, and what changed reaches the
-  session's next request.
+* A session is its user's as the user is now: the groups are read again when users or memberships
+  change (an administrator taken out of `ADMIN` is none in a session opened before), and the
+  session of a user who is disabled or deleted is closed, at its next request at the latest (a
+  disabled user's `IsActive` reads true until then); so is that of one enabled or made again before
+  that request (on a cluster a user enabled again on another node is let on in the sessions of this
+  one that sent nothing meanwhile). In a change set of a `$batch` sessions are closed once it has
+  committed. A session opened by a token is worth what the token is, also where its cookie alone is
+  sent: it has the user's groups as they are at the request and, of an OAuth token, the groups that
+  very token names; it ends with the token (an application token revoked or expired, an OAuth token
+  past its `exp`). A request that sends credentials beside the cookie goes on in that session only
+  where they are of the kind that opened it, for the same user in the same groups: the user's
+  password, a later OAuth token of theirs, the same application token, the same administrator
+  acting as them. Any other opens a session of its own, with its own cookie. A session that has
+  ended (its user, or who acts as them, disabled, deleted or of another password since) is not
+  opened again by credentials either: the answer has the cookie of a new one. A session opened
+  [acting as another user](#acting-as-another-user) ends too when who opened it may not act as that
+  user any more, is disabled or deleted, or has another password. A change of a user's password
+  closes the user's other sessions; the session that changed it goes on. A request already admitted
+  keeps the rights it was admitted with to its end: the requests of a `$batch` and a request
+  answered later (`respond-async`) are one request, and what changed reaches the session's next
+  request.
 * A token sent with every request (an application token, an OAuth token) has one session: its
   requests share it instead of opening one each, so a client that never keeps the cookie does
   not fill the session list. The session is per token and per user acted as.
@@ -60,9 +74,12 @@ user it was made for (see [Application tokens](#application-tokens)).
 * **Re-authentication** (`Security.ReauthMinutes`, off by default): a session whose user gave
   their credentials longer ago than that many minutes may not create, change or delete users
   and groups (a user's own password and name included), change memberships, make application
-  tokens, change the elements of `}Clients` or `}Groups`, write the cells or the rules of
+  tokens, change the elements of `}Clients` or `}Groups`, take an element out of the dimensions
+  of the security cubes (`}Features`, `}ClientProperties` and the like), write the cells or the rules of
   control cubes or delete one (`}ClientGroups`, `}CubeSecurity`, `}ElementSecurity_*`,
-  `}CellSecurity_*`, `}ClientProperties` and the like; attribute cubes are not guarded), take a backup or a purge, add or remove cluster nodes, declare one lost, rebalance the cluster, or
+  `}CellSecurity_*`, `}ClientProperties` and the like; of the attribute cubes, those of `}Clients` and
+  `}Groups` alone are guarded, with the definitions of their attributes), take a backup or a purge, add or
+  remove cluster nodes, declare one lost, rebalance the cluster, or
   `PATCH ActiveConfiguration`. It is answered `401` with a `WWW-Authenticate` challenge; the
   same request with the credentials sent again (`Authorization` beside the cookie) is let
   through and counts as giving them from then on. A session opened by credentials counts as
@@ -82,7 +99,7 @@ user it was made for (see [Application tokens](#application-tokens)).
 
 The user `AdminUser` names (`Admin` by default) is an administrator whatever its groups, as
 the reference server's built-in `Admin` is: taken out of `ADMIN` (by a writer of
-`}ClientGroups`, a process's `RemoveClientFromGroup`), even into a group with no rights, it
+`}ClientGroups` who may write at its element of `}Clients`, a process's `RemoveClientFromGroup`), even into a group with no rights, it
 still does everything an administrator does, in every security mode and by every route (REST,
 MDX, processes and chores it runs, the debugger, a request forwarded by another cluster node):
 cube, element and cell security do not reach it, its cells are `Updateable` as an
@@ -92,13 +109,15 @@ As on the reference server (probed):
 * It may not be deleted: `DELETE Users('Admin')` is refused `400`, code `20` ("May not delete
   Admin.") by anyone, and a process's `DeleteClient` of it is a minor error. (The reference
   server answers `175`, "May not delete the active user", to the user itself.)
-* It may not be disabled: `PATCH` with `"Enabled": false` is refused `400`, code `67`. (The
+* It may not be disabled: `PATCH` with `"Enabled": false` is refused `400`, code `67`, and so is
+  its `IsDisabled` cell in `}ClientProperties` (another administrator's is an administrator's to write). (The
   reference server refuses enabling or disabling any administrator or security administrator;
   SalTyDB only this one, and takes `"Enabled": true`, so one disabled by
   `MaximumLoginAttempts` or `MaxInactiveDays` can be enabled again.)
 * A user's `PATCH` of its groups may not take it out of `ADMIN` while it is in it (`400`, code
-  `19`); out of `ADMIN`, its groups are set as anyone's. A writer of `}ClientGroups` and a
-  process with security access still take it out of `ADMIN`, as on the reference server.
+  `19`); out of `ADMIN`, its groups are set as anyone's. A writer of `}ClientGroups` who
+  may write at its element of `}Clients` (an ordinary user may only where `}ElementSecurity_}Clients` says
+  so) and a process with security access still take it out of `ADMIN`, as on the reference server.
 * It is not renamed: users have no rename (a `Name` in a `PATCH` is passed over, as there).
 * It is not deleted as an element of `}Clients` either, nor a built-in group (`ADMIN`, `DataAdmin`,
   `SecurityAdmin`, `OperationsAdmin`) as an element of `}Groups`, by whichever request or
@@ -155,7 +174,8 @@ next start, and the one named before an ordinary user (an administrator only whi
 * Token groups (`GroupsClaim`: a list of names, or one name) that exist as TM1 groups are added
   to the user's `}ClientGroups` memberships for that request. Map provider groups to rights by
   creating groups with the same names: the names as the provider sends them, which for
-  Microsoft Entra ID are the groups' object ids. A group sent as a path (`/name`, as Keycloak
+  Microsoft Entra ID are the groups' object ids. (An alias of a group is not its name here, nor is
+  an alias of a user the user's: whoever writes attributes writes those.) A group sent as a path (`/name`, as Keycloak
   sends them) is taken by its name. The four administrator groups (`ADMIN`, `DataAdmin`, `SecurityAdmin`,
   `OperationsAdmin`) are the exception: a claim naming one is passed over unless
   `AdministratorGroupsFromToken` is on, and their members are otherwise set in the database.
@@ -178,6 +198,38 @@ application signs in with it instead of the user's password:
   `SecurityAdmin`); to anyone else the user is not there (`404`).
 * A token acts as its user, with the user's groups as they are at each request. It stops working
   when it expires, is revoked, or its user is disabled or deleted.
+* **A change of the user's password revokes no token**, whoever changes it: the applications
+  that sign in with them go on. Where the password is changed because somebody else may know it,
+  revoke the tokens too, since whoever had the password may have made one: `GET
+  ActiveUser/saltydb.ApiTokens` lists them with their `Created` times (`Users('name')/...` for a
+  security administrator), and `RevokeApiToken` takes each by its `ID`. Disabling the user stops
+  all of them at once, until the user is enabled again. The access review
+  (`saltydb.AccessReview`) counts every user's tokens.
+* **The session a token opened ends with it**: once the token is revoked or has expired, the
+  session's next request, with its cookie alone, is answered `401`. A request already admitted (a
+  `$batch`, a process) goes on, but what it does from then on makes no token, user or group, sets no
+  password and changes no right (`401`; a process asks as it starts).
+* The cookie of a token's session is the same for everybody who sends the token, so the session is
+  the token's alone: another credential sent beside the cookie (the user's password, another token,
+  an administrator acting as the user) opens a session of its own, with its own cookie, and what the
+  token's session may do stays the same.
+* A token made by a request that signed in with an application token (or by the session it
+  opened, or for another user, or acting as one) expires no later than that token, whatever
+  `ExpiresInDays` asks for: the answer's `Expires` is what it got. One made with a token that does not
+  expire may expire whenever it asks. (An identity provider's token does not bound the tokens its
+  user makes: it is a sign-in, as a password is.)
+* A request that signed in with an application token, or by the session one opened, sets its user's
+  password only with their password as `CurrentPassword`, whatever
+  `Security.PasswordChangeNeedsCurrent` says (`403` without it, or with a wrong one, which counts as
+  a wrong sign-in, see [password policy](#password-policy)): who finds a token does not have the
+  user for good by it. A user without a password is refused; a security administrator sets one. A
+  process or chore run so does not set it either (`AssignClientPassword` of the user who runs it is
+  a minor error). Other users' passwords are set as the token's user may, without theirs.
+* With `Security.PasswordChangeNeedsCurrent`, a user making a token for themselves gives their
+  password as `CurrentPassword` beside `Name`, as for a change of the password; without it, or with
+  a wrong one, the token is refused (`403`). A security administrator making one for another user
+  gives none. A user without a password (one the identity provider signs in) has none to give and
+  is refused, as it is refused setting a password: a security administrator makes their tokens.
 * Tokens are 256 random bits, start with `sdb_` (so they are told apart from OAuth tokens and are
   easy to spot where they should not be), and are stored as SHA-256 hashes on the user's record:
   in the log, checkpoints and replicas, never the token itself.
@@ -200,9 +252,25 @@ apply as for the user, and writes are the user's. The server's events log record
 | The user does not exist | `400` "The user specified in the impersonation request does not exist." |
 | The user is an administrator, or disabled; or a security administrator and the caller only a data administrator | `403` "You have insufficient rights to impersonate the user specified!" |
 | The header is empty | Ignored |
-| A request with the session cookie only | The session's user (the header is read when credentials are sent) |
+| A request with the session cookie only | The session's user (the header is read when credentials are sent), while who acts still may (below) |
 
 Who may act as whom, and the answers (plain text), are as the reference server's.
+
+A session opened so ends with the right to open it: its next request is answered `401` once the
+administrator who acts is disabled (enabled again meanwhile or not), deleted, no longer in `ADMIN`
+or `DataAdmin`, or has another password (an application token of theirs opens another), and once the user is one
+they may not act as. A request already admitted goes on, but changes no user, group, right,
+password or token from then on, and revokes no token of the user's (`401`). On a cluster, one disabled and enabled again on another node
+between two requests of the session is let on, as with their own sessions.
+
+Three things are not done with the user's rights but with those of who acts, since they outlast
+the acting: setting the user's password, making an application token for them, and writing the
+attributes of `}Clients` and `}Groups` where the user may. A data administrator acting as a user
+is refused them (`400`, code `63`), in the request, in a change set, in the session it
+opened, and in the rest of a `$batch` that closes that session; the reference server lets it set the password. `ADMIN`, and a data administrator in
+`SecurityAdmin` too, do them, as they may without acting (a data administrator taken out of
+`SecurityAdmin` no more, in an open session either). `SecurityAdmin` and `OperationsAdmin` alone
+act as nobody.
 
 Okta example:
 
@@ -263,11 +331,14 @@ server: a client obtains the token from the provider and sends it.
   reads one (cells read-only; a write is refused `400`, code `285`), `WRITE` writes it (a
   membership or a right written counts at once), `NONE` or no entry neither lists, finds
   (`404`), queries (`400`, `65`) nor writes (`404`) it. Element security of a security cube's
-  own dimension applies to its rows as to any cube's: in `}ElementSecurity_<dim>` a user reads
+  own dimension applies to its rows as to any cube's (for the rows of users, see below): in `}ElementSecurity_<dim>` a user reads
   only the rows of the elements they read, and writes only those they write (`285` at `READ`,
   `404` at `NONE`). A writer of `}ClientGroups` writes memberships of `ADMIN` as any other, as on
-  the reference server: it makes itself or another an administrator, and takes any administrator,
-  the last too, out of `ADMIN` (nothing stops it); to a security administrator the `ADMIN` column
+  the reference server, in the rows it writes. **By default that is its own row alone** (an ordinary
+  user is shown no other user, below): it makes itself an administrator, and is then one, who may do
+  the rest. Where `}ElementSecurity_}Clients` lets it write at other users, it makes them administrators
+  too, and takes any administrator, the last too, out of `ADMIN` (nothing stops it). To a security
+  administrator the `ADMIN` column
   is read-only (`149` in a cellset's `PATCH`, `285` by the update action), whatever its other
   groups may write. The configured administrator stays one out of `ADMIN` (see
   [the configured administrator](#the-configured-administrator)), as the reference server's
@@ -283,11 +354,17 @@ server: a client obtains the token from the provider and sends it.
   dimension or a subset neither); with `WRITE` they write its cells (attribute values among
   them; with `READ` alone a write is refused `400`, code `285`). `DataAdmin` reads and writes
   them without an entry; `SecurityAdmin` lists and queries them, every value shown empty and
-  read-only, and may not write them (`400`, `67`), whatever its other groups have on them.
+  read-only, and may not write them (`400`, `67`), whatever its other groups have on them. Without
+  `}CubeSecurity`, everybody reads these (the attributes of `}Clients` and `}Groups` too, each user of the
+  elements they see), `SecurityAdmin` with their values, and only `ADMIN` and `DataAdmin` write them
+  (the attributes of `}Clients` and `}Groups` `ADMIN` alone, and who is in both `DataAdmin` and
+  `SecurityAdmin`).
 * Rights written when a control cube is made, once, as on the reference server (only where
   `}CubeSecurity` exists then): an attribute cube (`}ElementAttributes_<dim>`, made with a
   dimension's first attribute) gets `WRITE` for every group that exists then but the built-in
-  ones; a cube of picklists (`}PickList_<cube>`) gets `READ` for the groups whose right on
+  ones, but for the attributes of `}Clients` and `}Groups`, whose cubes get none (an attribute of a
+  user may say who they are): no ordinary user finds those cubes or writes in them
+  until an administrator writes a right there, which holds. A cube of picklists (`}PickList_<cube>`) gets `READ` for the groups whose right on
   `<cube>` is `WRITE` or more then. A group made later gets nothing, a later attribute writes
   nothing, and later changes of the cube's rights do not reach its picklists' cube. An attribute
   cube goes, with its row of rights, when its dimension's last attribute goes; made again, it is
@@ -295,7 +372,56 @@ server: a client obtains the token from the provider and sends it.
   is not yet seen when the cube is made: on the reference server it is.)
 * Attribute values stay readable without a right on the attribute cube: element listings,
   `ElementAttributes` and MDX (`Properties`, attributes in `$select`) follow the rights on the
-  dimension and its elements. A user reads their own groups through `ActiveUser/Groups`.
+  dimension and its elements.
+* **An ordinary user sees of the users themselves alone.** While there is no
+  `}ElementSecurity_}Clients`, whoever is in none of `ADMIN`, `DataAdmin` and `SecurityAdmin` (a user
+  in `OperationsAdmin` too) has `WRITE` on their own element of `}Clients` and nothing on any other, a
+  total of users included. It is element security in every respect: the others are left out of
+  element lists, counts, queries, subsets, views and picklists, their attributes are not read, and
+  another's name is answered as a hidden element's is. `Users` lists the same.
+  * A cube with `}Clients` as a dimension (settings of each user, say) is read and written at one's
+    own element by whoever has the right on the cube; a query that names no user reads one's own (the
+    slicer axis says so). A formula that looks a setting up (`[Settings].(...)`) names the user,
+    `StrToMember("[}Clients].[}Clients].[" + USERNAME + "]")`: without one it reads everybody's default
+    member, which shows no value to anybody else ([one value](#one-value-for-everybody)). A
+    cell at another user, or at a total of users, is hidden (`404` where it is written).
+  * So it is in the security cubes: who reads or writes `}ClientGroups`, `}ClientProperties` or
+    `}ElementAttributes_}Clients` by `}CubeSecurity` does so in their own row.
+  * Rules and processes read every user, whoever asks for the value or runs them.
+  * To let users see others, an administrator makes `}ElementSecurity_}Clients` and writes `READ` (or
+    `WRITE`) for a group on the users it may know of. **From the moment that cube is there it alone
+    decides, as for any dimension**: a user none of whose groups has a right on their own element no
+    longer sees even that, so write those rights too. To show everybody to a group, give it `READ`
+    on every user (a rule of the cube does it: `['Staff'] = S: 'READ';`). The cube deleted, each user
+    is alone with themselves again.
+* **Where users' names still show.** The rule above is about the elements of `}Clients`. A name shows
+  where it stands in something else a user may read, or is asked for by name:
+  * whoever is in `OperationsAdmin` reads who is signed in and what each runs (`Sessions`, `Threads`), and
+    who did what in the logs (`TransactionLogEntries`, `AuditLogEntries`, `MessageLogEntries`), though
+    `Users` and `}Clients` show them themselves alone;
+  * the author of an annotation, and who changed it last (`Creator`, `LastUpdatedBy`), to whoever
+    reads its cell;
+  * who holds the lock of a cube or a dimension, in the `LOCK` cell of `}CubeProperties` and
+    `}DimensionProperties`, to whoever may read that cube (everybody while there is no
+    `}CubeSecurity`; keep it from them with `NONE` there);
+  * the owner of a shared sandbox and those it is shared with (`Owner`, `SharedWith`), to each of
+    them;
+  * `saltydb.Share` and `saltydb.CopyTo` answer `404` for a name that is no user's, and `CopyTo`
+    `400`, code `63`, for an administrator's: a user with a sandbox may try names;
+  * a name somebody wrote into data, or gave an object: a cell, an element of another dimension, a
+    group (below).
+* **The groups are named to everybody in queries.** Over REST `Groups` lists the groups a user is
+  in, to all but `ADMIN` and `SecurityAdmin` (a data administrator too, who reads the elements of
+  `}Groups` all the same). An ordinary user does not find `Dimensions('}Groups')`, but a query or a set expression over
+  `}Groups` shows the names of all groups and their attributes, as on the reference server. **It cannot be
+  closed**: element security of the groups would be a cube over `}Groups` twice, which is refused. So
+  give groups names and attributes that everybody may know: a group named after its one member
+  tells who that user is.
+* A user reads their own groups through `ActiveUser/Groups`: those the
+  database has them in and those the provider's token they signed in with gives them (also as
+  `Users('me')/Groups`, `$expand=Groups`, and among the `Users` of such a group). A security
+  administrator who lists another user's groups is shown those of the database alone, as
+  `}ClientGroups` and the access review have them.
 * Built-in groups: `ADMIN`, `DataAdmin`, `SecurityAdmin`, `OperationsAdmin`. They cannot be
   deleted. Their rights are fixed, as on the reference server: their cells in `}CubeSecurity`,
   `}ProcessSecurity` and `}ElementSecurity_<dim>` take no value, from anyone (a write is
@@ -305,9 +431,9 @@ server: a client obtains the token from the provider and sends it.
 | Group | May |
 | --- | --- |
 | `ADMIN` | Everything; security cubes do not apply. |
-| `DataAdmin` | Change the model (dimensions, cubes, rules, views, subsets). Read and write every cube but the security cubes, every element and every cell: `}CubeSecurity`, element and cell security do not reach it, the entries of its other groups (`NONE`, `READ`) and rights put for `DataAdmin` itself included, as on the reference server. Read the security cubes, read-only, with `Security.SecurityCubesByRights`. |
-| `SecurityAdmin` | Manage users, groups and security cubes (written without an entry). See every element of every dimension, and list every other cube: its cells show no value and are read-only, whatever its other groups have on the cube (`DataAdmin` among them), in queries, views and a cube named inside another cube's query alike, and a write is refused (`400`, `67`), as on the reference server. |
-| `SecurityAdmin` (limits) | The administrators are out of its reach: it cannot put anyone into `ADMIN` or take anyone out, nor change, disable or delete an administrator, set its password or make a token for it (`403`, `ObjectSecurityNoAdminRights`). |
+| `DataAdmin` | Change the model (dimensions, cubes, rules, views, subsets), but not who may do what: the elements and hierarchies of `}Clients` and `}Groups`, their attributes (definitions, values and the rules of `}ElementAttributes_}Clients` and `}ElementAttributes_}Groups`, whose cells it reads: a write is refused `400`, code `285`), an element taken out of `}Features`, `}Permissions`, `}ClientProperties`, `}SecurityOverlay` or `}ApplicationEntries`, a security cube's making (an empty one hides what it is for from everybody else), its rules, its deletion (`400`, code `63`; the reference server lets it make one and write those attributes). In `SecurityAdmin` too, it makes security cubes and defines the attributes. Read and write every other cube but the security cubes, every element and every cell: `}CubeSecurity`, element and cell security do not reach it, the entries of its other groups (`NONE`, `READ`) and rights put for `DataAdmin` itself included, as on the reference server. Read the security cubes, read-only, with `Security.SecurityCubesByRights`. |
+| `SecurityAdmin` | Manage users, groups and security cubes (written without an entry). See every element of every dimension, and list every other cube. **Where there is a `}CubeSecurity`**, its cells show no value and are read-only, whatever its other groups have on the cube (`DataAdmin` among them), in queries, views and a cube named inside another cube's query alike, and a write is refused (`400`, `67`), as on the reference server. **Without `}CubeSecurity`** (which is not there until somebody makes it) nothing keeps cubes from anybody: it reads and writes the values of the model's cubes as every user does. To keep them from security administrators, make `}CubeSecurity` and write in it what the other groups may. |
+| `SecurityAdmin` (limits) | The administrators are out of its reach: it cannot put anyone into `ADMIN` or take anyone out, nor change, disable or delete an administrator, set its password or make a token for it (`400`, code `63`; its password: code `67`). |
 | `OperationsAdmin` | See and cancel everyone's threads and sessions in its database, read the logs (`TransactionLogEntries`, `AuditLogEntries`, `MessageLogEntries`), set the loggers and the configuration that can change. The event log and the loggers are the server's: on a server of several databases only the default database's operators read all of `MessageLogEntries` and set loggers; another database's read the lines that name their database (`database=<name>`). |
 
 ### Capabilities
@@ -315,7 +441,8 @@ server: a client obtains the token from the provider and sends it.
 As on the reference server, `}Capabilities` (`}Features` x `}Permissions` x `}Groups`) grants
 or takes away features per group, with the cell at permission `EXECUTE`: `GRANT` or `DENY`. A
 group's `GRANT` gives the feature; otherwise a group's `DENY` takes it away; an empty cell grants
-it. `ADMIN` has every feature. The cube appears with the security objects.
+it. A cell that cannot be worked out (its rule fails, is circular or rests on a cell without a
+value, or the cube's rules do not compile) counts as `DENY`. `ADMIN` has every feature. The cube appears with the security objects.
 
 | Feature | Takes away |
 | --- | --- |
@@ -349,7 +476,13 @@ in, so one past the days shows as enabled in `Users` until it tries;
 only enabled administrator is never refused or disabled by these two (a warning is logged), and
 all three are off unless configured.
 `Security.PasswordChangeNeedsCurrent` makes a user give their current password to change it, so
-that a session someone else got hold of cannot be made theirs for good.
+that a session someone else got hold of cannot be made theirs for good; and to make an
+[application token](#application-tokens), which would do the same. A wrong `CurrentPassword` is a
+wrong password of the signed-in user: it is slowed down with the wrong sign-ins of that name and
+address (below), the right one refused meanwhile too, and it counts towards
+`MaximumLoginAttempts`, inside a change set as well (also one undone by it). One left out does not
+count, nor does one sent with another user's password. An administrator acting as a user is
+slowed down for itself, and disables nobody by it.
 `Security.MaximumLoginAttempts` disables an account after that many failed Basic logins in a row;
 an administrator enables it again (`PATCH Users('u') {"Enabled": true}`). The only enabled
 administrator is never disabled this way.
@@ -391,28 +524,52 @@ as strings: `NONE`, `READ`, `WRITE`, `RESERVE`, `LOCK`, `ADMIN`.
 | `}DimensionSecurity` | `}Dimensions`, `}Groups` | Dimensions |
 | `}ElementSecurity_<dim>` | `<dim>`, `}Groups` | Elements of `<dim>` (all hierarchies) |
 
+* A cube of rights is made over the dimensions of the table, in that order (`}ProcessSecurity`,
+  `}ChoreSecurity`, `}ClientGroups` and `}Capabilities` over theirs too): over others it is
+  refused (`400`), as rights are read by position. So is a `}CellSecurity_<cube>` whose dimensions
+  are not some of the cube's followed by `}Groups`: it would restrict nothing. One made so by an
+  earlier version still opens and acts as it did: a warning in the server's log
+  (`MessageLogEntries`) names it each time its database opens, and what is wrong with it, and
+  `Problems` of [`saltydb.AccessReview`](rest-api.md) lists it. Delete it and make it again (in one
+  change set, as what a missing security cube would govern is open).
 * A user's right is the highest right of any of their groups.
 * While a security cube does not exist, everything it would govern is fully accessible. Once it
   exists, an object without an entry for any of the user's groups is `NONE`.
-* Control dimensions (`}...`) are not listed in `}Dimensions` and are readable. Control cubes are
+* Control dimensions (`}...`) are not listed in `}Dimensions` and are readable, but for the
+  attributes of a dimension: `}ElementAttributes_<dim>` is hidden from whoever may not read
+  `<dim>` (no right can be written for it), and for `}Clients` and `}Groups`, of which an ordinary
+  user is shown little (see [Users and groups](#users-and-groups)). `}Cubes` and `}Dimensions` list every name, those of
+  hidden cubes and dimensions too. Control cubes are
   listed in `}Cubes` and read by their rights: see [Users and groups](#users-and-groups). Without
-  `}CubeSecurity`, every user reads the control cubes and `DataAdmin` writes them.
+  `}CubeSecurity`, every user reads the control cubes and `DataAdmin` writes them, but for the security
+  cubes, which ordinary users do not find and `DataAdmin` reads only, and the attributes of `}Clients` and
+  `}Groups`, which `DataAdmin` reads only.
 
 Effect of the rights (checked against the reference server):
 
 | Situation | Result |
 | --- | --- |
 | Cube or dimension below `READ` | Hidden from collections. Direct access returns `404`. MDX returns `400`, code `65`. |
+| Cube with `READ` over a dimension below `READ` | Listed, without the dimension. Every query and view of it returns `400`, code `65`, whether or not it names the dimension, as on the reference server; so does a query that reads it from another cube or another database. No private view is made of it (`400`, `65`), no cell of it written, traced or annotated, whatever names are given (`400`, `65`; a kept cellset's `PATCH` `188`; an annotation `248`). `DataAdmin` and `SecurityAdmin`, whom element security does not reach, query it as ever. The attribute cube of the dimension is such a cube: listed by its own right, its cells closed. |
 | Cell write to a cube below `WRITE` | `400`, code `144` |
 | Cell write to a control cube with `READ`, or to an element of it at `READ` | `400`, code `285`, as on the reference server (a string cell read only); a number in a cube read but not written other than an attribute cube (`}ClientProperties`): `144`; a cellset's `PATCH` of a cell with an element at `READ`: `149` |
-| Cell write to a cube read with its values masked (`SecurityAdmin`, any cube but the security cubes) | `400`, code `67`, before the value is looked at (a picklist, a string to a numeric cell); a cellset's `PATCH` too |
+| Cell write to a cube read with its values masked (`SecurityAdmin`, any cube but the security cubes, where there is a `}CubeSecurity`) | `400`, code `67`, before the value is looked at (a picklist, a string to a numeric cell); a cellset's `PATCH` too |
 | Cellset `PATCH` of a cell of a cube read but not written | `400`, code `188` (the cube's update action: `144`, or `285` on a control cube) |
 | Cell write to an element at `READ` | `400`, code `149` |
-| Element at `NONE` | Hidden from element lists, MDX sets and cellsets. Direct access and writes return `404`. |
+| Element at `NONE`; to an ordinary user every other user, while there is no `}ElementSecurity_}Clients` | Hidden from element lists, MDX sets and cellsets, and counted nowhere: the `Cardinality` of hierarchies and levels, the number of levels and every `$count` are of the elements the user reads (a member once per parent they read, once where they read none of them). Direct access and writes return `404`. |
+| Element at `NONE` named by a private or session subset, or a private view, as it is made or changed | `404`, as for a name that is no element's. One made before its element was hidden opens without it. |
+| Picklist `dimension:` or `subset:` of a dimension below `READ` | Offers nothing and takes no value but an empty one: each is refused as one not in the list, whether or not the dimension has an element of the name. |
+| Picklist `subset:` of a dynamic subset whose query fails for the user because it reads a cube, a dimension or anything else hidden from them | The same: offers nothing and takes no value but an empty one. Give those who write such cells `READ` on what the subset's query reads. A query that fails for everybody is no list: any value is taken. |
 | MDX naming an element at `NONE` | The name is no member: left out of a set, no cell in a tuple, an error as a slicer (as on TM1). Named alone on an axis it is answered as a member that is not there (one tuple of no members, the cell at the first member the user reads; TM1: no tuples), see [TM1 compatibility](tm1-compatibility.md). |
-| MDX naming what is no element | `400` "not found", as on TM1. With `Security.HideUnknownMembers`, for users who are not administrators and in dimensions with element security, it is answered exactly as a hidden element's name, so names cannot be tried to learn which elements exist. A mistyped name is then silent for those users. |
+| MDX naming what is no element | `400` "not found", as on TM1. With `Security.HideUnknownMembers`, for users who are not administrators and in dimensions with element security (and in `}Clients`), it is answered exactly as a hidden element's name, so names cannot be tried to learn which elements exist. A mistyped name is then silent for those users. |
 | Model change without `ADMIN` / `DataAdmin` | `400`, code `63` |
 | User or group management without `ADMIN` / `SecurityAdmin` | `400`, code `63` |
+
+**Positions tell that something is hidden.** An element's `Index` and a member's `Ordinal` are its
+place among all the elements of the dimension, hidden ones too, as on the reference server: a user
+shown 1, 3 and 4 learns that there is a second they may not read, and so how many are hidden before
+the last one shown; never a name, a value or an attribute of one. Where even that may not be known,
+have the hidden elements come last in the dimension, or keep them in a dimension of their own.
 
 MDX applies element security after every set is built, so `Members`, `TM1SUBSETALL`, filters and
 the axes of a cellset only show readable elements. In a cluster, pushed-down MDX carries the
@@ -420,6 +577,28 @@ caller's identity and is filtered the same way on the node that runs it.
 
 Security cubes and memberships are catalog data. In a cluster every node holds them, and they go
 through the catalog consensus group.
+
+What a request needs to know of them is worked out from their cells as they are when it asks, and
+kept, as other results are, only for as long as the cube has not been written: a membership or a
+right given or taken away counts at the next request, by whatever the user signs in with. Who is in
+which group is read in one pass for a listing of users or groups and for the access review. For
+sessions and tokens, which ask about one user each, it is kept with `}ClientGroups` from the second
+question after a change on. It holds the ids of users and groups alone: who is an administrator by
+name (`Security.AdminUser`) and the groups a provider's token names are added at each request, and
+are kept for nobody.
+
+The rights stored in `}ElementSecurity_<dim>` and `}CellSecurity_<cube>` are kept the same way, with
+the security cube, by group and never by user: a request that asks about many elements or cells goes
+through them for its own user's groups, and once a request of other groups does too they are put in
+order by group, for everybody. So what is kept is some bytes for each right stored however many users
+there are, also where each has a group of their own, and a user moved to another group reads what is
+kept of that group. For users whose groups together have many (more than four groups of 256 rights or
+more each, or over 1,024 rights beside those of the largest group) the rights of the whole set of
+groups are kept too, for all who have the same groups. This part does grow with the number of
+different sets of such groups that ask, up to thirty-two times the rights stored, the sets asked for
+longest ago given up first. A transaction's or a sandbox's own rights are kept for nobody else, and
+what the rules of a security cube give is worked out for each request. All of it counts against
+`Server.CacheMemoryMb` with the cubes' other caches.
 
 ## Requests from web pages
 
@@ -440,36 +619,133 @@ listed and read by those who may put them there (`ADMIN`, `DataAdmin`).
 
 ## Cell security
 
-`}CellSecurity_<cube>` holds rights per cell for groups: its dimensions are some of the cube's (in
-order), then `}Groups`, as on the reference server. For users outside `ADMIN` and `DataAdmin` (cell
+`}CellSecurity_<cube>` holds rights per cell for groups: its dimensions are some of the cube's,
+then `}Groups`, as on the reference server. For users outside `ADMIN` and `DataAdmin` (cell
 security does not reach `DataAdmin` on the reference server, an entry for it included):
 * the most permissive level among the user's groups applies to exactly that cell (an entry on a
   consolidation does not reach its children); cells without an entry are unrestricted;
 * `READ` cells are read-only, and `NONE` cells show no value; both report `Updateable`
   268435713, and writes to them fail (`400`, code 149);
 * consolidations still include restricted cells;
-* rules on the cell security cube work as on any cube.
+* a spread needs the right to write the total it is written to as well as the leaves it reaches, and
+  a relative one (`RP` with a reference) the right to read the reference and every populated leaf
+  beneath it (`400`, code 149); a cell hidden from the user among them is not named;
+* it is deleted with the cube, in the same change and by whoever may delete the cube, as the
+  cube's [overlay](#security-overlays) is. A cube made later under the name is not restricted
+  by it: write its cell security anew;
+* a cell security cube may be made before its cube, and holds from when the cube is made. A cube
+  that lacks one of its dimensions is refused (`400`): delete the old `}CellSecurity_<cube>`
+  first. The same is asked of an overlay;
+* rules on the cell security cube work as on any cube; `!}Groups` is the group the right is
+  asked for (`['Bonus'] = S: IF(!}Groups @= 'Payroll', 'READ', 'NONE');`), in every security cube;
+* a right that cannot be worked out is `NONE`: a cell whose rule fails, is circular or gives a
+  number, and every cell where the cube's rules do not compile. (Another group's right at the cell
+  counts as always, and administrators are not held back.) The event log names the cube and a cell,
+  once a minute a cube;
+* so is a right that rests on a cell without a value (a circular one, or an
+  [error cell](rules.md)) wherever that cell is: one the rule reads, one that the rules of the cells
+  it reads lead to, or one beneath a total or a `Consolidated...` function it reads, though the
+  total shows a number (a leaf's `IF(['Loop'] > 0, 9, 5)` is 5 where `Loop` goes round in a
+  circle). It is the same for everyone who asks and each time, in a sandbox by the sandbox's cells,
+  and at every node of a cluster. What lies beneath a child of weight 0 is no part of the total.
+  Overlays and capabilities follow the same: such a cell locks, or is a `DENY`;
+* a cell at which members of two hierarchies of one dimension meet (rows of one against columns of
+  the other: [MDX](mdx.md)) is, where they share one leaf, that leaf's cell, and shows no value
+  where the leaf is `NONE`. Where they share several it is a total: it includes the leaves among
+  them the user may not read, and shows no value where the cell of any of the members that meet is
+  `NONE`. (No entry can name such a cell; who restricts the totals above a hidden leaf restricts it
+  too.) The dimension's default member, where it holds every leaf, counts as no member when another
+  comes after it: the cell of `Total` and then `North` is that of `North` alone, shown by the
+  rights on `North` whatever `Total`'s are; that of `North` and then `Total` asks for both. It is
+  written by nobody;
+* attributes have no cell security, and no total of cells sums them. Where a query does
+  (`[}ElementAttributes_Dim].(...)` over a row whose members share several leaves), the cell shows
+  no value to a user from whom one of the elements it sums is hidden (it cannot include the hidden
+  one, as other totals do: the attributes of a hidden element are not shown).
+
+What a right over a large total costs is worked out from the rules first: where no rule beneath the
+total can pass over a cell without a value, only the total is read. That is so for sums, for
+conditions over cells that always have a value (stored ones, and those worked out from them with
+`+`, `-`, `*`, `\` and the like), and for balances carried forward along the elements of one or two
+dimensions. Otherwise the leaves that can lead to such a cell are gone through, once until something
+they read is written, and after a write those the write leads to. A division leads to one only where
+there is something to divide (of `1 - ['Cost'] / ['Revenue']` the cells with a cost), or, where it
+divides a constant (`1 / (1 + ['Rate'])`), where something it reads is not empty: empty cells are not
+gone through and close nothing. Of a total with more than about
+four million such leaves it is not told, and the right is `NONE`: let the rule read a smaller total,
+or a cell that a process writes. (A number too large to hold, made by `+`, `-` or `*` alone, is
+found where it shows in the total, not where a rule passes over it.)
 
 What a `NONE` cell hides is its value where it is shown, not everything that follows from it, as
 on the reference server. A total the user may read includes the cells below it that they may
 not: with the other cells of the total readable, the hidden one is the difference. And zero
 suppression (`NON EMPTY`, `NonEmpty`, a view's suppressed rows) keeps the row of a hidden cell
 that holds a value, its cells shown empty: the user learns that the cell is not zero (every
-other expression of a query reads such a cell as empty, see
+other condition and order of an axis takes such a cell as empty, see
 [compatibility](tm1-compatibility.md#zero-suppression)). Where the first may not be known,
 restrict the totals above the cell as well. Where the second may not, keep the user from the
 element itself: an element at `NONE` ([object security](#object-security)) is in no set, so it
-has no row to keep.
+has no row to keep. Where such an element is the one leaf two members share, their cell is
+empty, as where they share none, and counts as empty.
+
+## One value for everybody
+
+A cell of a cube has one value. A user who may see it is shown the value the administrator is
+shown; one who may not is shown none. No cell is worked out for one user alone:
+
+* totals include the leaves hidden from the user, by element security and by cell security;
+* rules read every cell, element and attribute they name as they are, whoever asks, also in cubes
+  the user may not read;
+* processes read and write as they do for the administrator, and a value spread over leaves of
+  which the user may not write one is refused as a whole;
+* a cell where members of several hierarchies meet, an attribute summed there, and a cell looked up
+  with `[cube].(tuple)` show everybody's value or none. A member hidden from the user makes a tuple
+  an empty cell, not the cell without that member, and a default member hidden from the user is
+  not replaced by the first the user may see (a query that leaves a dimension out stands at that
+  one, and says so on its slicer axis);
+* the formula of a calculated member of a query gives nothing where one of the cells it reads is
+  hidden from the user, whatever that cell holds, an empty one too: `[Sales] + [Bonus]` is not the
+  sales alone where the bonus is hidden, nor `IIF([Bonus] > 0, ...)` the branch for no bonus;
+* so does a function over a set that reads a hidden cell: `Sum({[North], [South]}, [Sales])`,
+  `Aggregate`, `Avg`, `Median`, `Rank`, `Count(Filter(...))` and the like give nothing where the
+  sales of South are hidden, and not a figure without them. `Count(<set>)` reads no cell, and counts;
+* a formula that asks something of a member hidden from the user (`IS`, `IsAncestor`, `IsSibling`,
+  `IsLeaf`, `IsGeneration`, `Rank`, its name, level or attribute) gives nothing: it is not told no.
+  So does one that asks a member the user sees for its hidden parent's name or level, or its weight
+  under it (`Properties("PARENT_UNIQUE_NAME")`, `"PARENT_LEVEL"`, `"MEMBER_WEIGHT"`); on an axis, and in
+  the properties of members, it is a member without a parent there.
+
+What a user writes in a sandbox differs, as it is meant to. And the formula of a query may differ
+from everybody's for one reason: its sets hold the members the user may see, on an axis and in a
+formula alike, by whatever road they are made (members named one by one, functions, named sets,
+subsets). `Sum`, `Aggregate`, `Count`, `Avg`, `Min`, `Max`, `Median`, `Stdev`, `Rank`, `.Item(n)`
+and the like over a set that would hold a member hidden from the user are worked out over the
+others. A total among them that the user may see has everybody's value. The reference server also
+leaves members whose cell alone is hidden out of a `Sum`; this server shows no value there.
+With the sets go the counts of what the user may see (`Levels.Count`, `CHILDREN_CARDINALITY`), and a
+unique name in a formula names no parent hidden from the user.
+
+An axis goes on where a formula ends. The conditions and orders that make it, or a set of the
+query (`WITH SET`), take a hidden cell as empty (`Filter`, `Order`, `TopCount`, `TopSum`), so that
+the rows are the user's own; `NonEmpty` keeps a hidden cell that holds a value, as `NON EMPTY`
+does, in a formula too. Such a set of the query is the user's own as well, so a formula that reads it
+(`Count([Big])`) gives nothing where a hidden cell was met in making it; so does one that reads a
+dynamic subset made by such a cell.
+
+A figure that must be the same for everybody belongs in the cube, as a consolidation of the
+dimension or a rule: it is then a cell, which the user is shown as everybody is, or not at all.
 
 ## Security overlays
 
 A security overlay locks cells against writes by users outside `ADMIN` (administrators still
-write them), as on the reference server. Processes maintain it:
+write them), as on the reference server. A cell whose lock cannot be worked out (as a right that
+cannot, under [cell security](#cell-security)) is locked. Processes maintain it:
 * `SecurityOverlayCreateGlobalDefault(cube, mask)` creates `}SecurityOverlayGlobal_<cube>` over the
   cube's dimensions the mask (`1:0:1`) picks, plus `}SecurityOverlay`;
 * `SecurityOverlayGlobalLockCell(1|0, cube, elements...)` and `SecurityOverlayGlobalLockNode` lock or
   unlock exactly the cell the elements name (a node lock does not reach the node's descendants);
-* `SecurityOverlayDestroyGlobalDefault(cube)` removes it.
+* `SecurityOverlayDestroyGlobalDefault(cube)` removes it, and so does deleting the cube (the
+  reference server keeps it then, for the next cube of the name).
 
 Writes to a locked cell fail with `400`, code 149.
 
@@ -478,15 +754,21 @@ Writes to a locked cell fail with `400`, code 149.
 `Cubes('c')/tm1.Lock`, `Dimensions('d')/tm1.Lock` and `.../Elements('e')/tm1.Lock` lock an object
 for the caller until `tm1.Unlock`, as on the reference server. Locks apply to everyone,
 administrators and the lock holder included, and to process writes as well as REST writes:
-* a locked cube takes no cell writes (`400`, code 146; in a process, a minor error);
-* a locked element takes no writes to its cells in any cube (code 149);
-* a locked dimension takes no structure changes (code 67); its cubes' cells stay writable;
+* a locked cube takes no cell writes and is not deleted (`400`, code 146; in a process, a minor
+  error); its rules and views can be changed;
+* a locked element takes no writes to its cells in any cube (code 149); it can be deleted;
+* a locked dimension takes no structure changes, sorting among them, and is not deleted (code 67);
+  its cubes' cells stay writable;
+* what a deletion takes with it counts too: a dimension's attributes, a cube's picklists, drill
+  rules, cell security and overlay. Unlock first, in the same change set if you like;
 * locked cells report `Updateable` 268435713.
 
 Locking needs `LOCK` (or `ADMIN`) on the object (`}CubeSecurity`, `}DimensionSecurity`,
-`}ElementSecurity_<dim>`); `WRITE` and `RESERVE` answer code 64. Only the holder or an
+`}ElementSecurity_<dim>`), of a security administrator too; `WRITE` and `RESERVE` answer code 64.
+An element is locked in its dimension's own hierarchy: a consolidation of another hierarchy is not
+locked (`400`). Only the holder or an
 administrator unlocks (others: code 63); unlocking an unlocked object answers code 248. Locks are
-logged, checkpointed and replicated with the catalog, and go away with their object and with
+logged, checkpointed and replicated with the catalog, and go away with a deleted element and with
 the user who holds them, on every node of a cluster (the reference server keeps a deleted user's
 locks, for a user made later under the name to unlock, given `LOCK` on the object). `RESERVE`
 grants what `WRITE` does. The holder of a cube or dimension lock shows in the `LOCK` cell of `}CubeProperties` /
@@ -503,8 +785,15 @@ names and default members) is described in [mdx.md](mdx.md#level-names-and-defau
 `}ClientProperties` (`}Clients` x `}ClientProperties`) holds per-user properties:
 * `ReadOnlyUser` other than 0: the user writes no cells (`400`, code 179); administrators are exempt;
 * `IsDisabled` follows the user's `Enabled` flag both ways (writing one changes the other); a
-  disabled user cannot log in (`401`);
+  disabled user cannot log in (`401`), and one enabled again either way is in use from then
+  (`MaxInactiveDays`);
 * `PasswordLastTimeUpdated` is set when a password is set (`yyyymmddhhmmss`, UTC);
+* a clear of the cube leaves these three as they are, and with them who is disabled: by a process
+  (`CubeClearData`, `ViewZeroOut` of all or some of it, `CubeSliceCopy` with `Clear`) or by the
+  spreading code `C` on a cell, a total or a range. `IsDisabled` and `PasswordLastTimeUpdated` show
+  what is kept with the user, and `ReadOnlyUser` is itself what keeps the user from writing. Written, a cell of them
+  changes as any does (`0` in `IsDisabled` enables the user). (On the reference server a view
+  cleared enables the users in it and lets them write.) The other properties are cleared;
 * the other properties are stored only (`PASSWORD` stays empty: passwords are kept as hashes
   elsewhere).
 
@@ -527,7 +816,8 @@ dimension, joined by a delimiter (`'|'` by default; empty for any element), e.g.
   another user's reservation overlaps (except in `REQUIREDSHARED`); with `force` the overlapping
   reservations are removed instead. Acquiring the same address twice keeps one reservation.
 * `CubeDataReservationRelease(cube, user, address[, delimiter])` releases the reservation with
-  exactly that address (the user's, or else anyone's) and returns 1, or 0 when there is none.
+  exactly that address (the user's, or else, with `ManageDataReservation`, anyone's) and returns 1,
+  or 0 when there is none.
 * `CubeDataReservationReleaseAll(cube, user, address[, delimiter])` releases the user's (empty
   user: everyone's) reservations that lie within the address.
 * `CubeDataReservationGet(index, cube, user, delimiter)` gives the index-th reservation (newest
@@ -560,7 +850,9 @@ Processes follow `}ProcessSecurity` (`}Processes` x `}Groups`), as on the refere
 * A run started by a user outside `ADMIN` may change data and dimensions, but changing security
   (`AddClient`, `DeleteClient`, `AddGroup`, `DeleteGroup`, `AssignClientToGroup`,
   `RemoveClientFromGroup`) aborts it unless the process has `HasSecurityAccess`, and so does
-  writing a security cube's cells (`CellPutS` into `}ClientGroups`, `}CubeSecurity` and the others),
+  writing a security cube's cells (`CellPutS` into `}ClientGroups`, `}CubeSecurity` and the others)
+  and taking an element out of a dimension those cells are kept by (`UseSandbox` out of
+  `}Features` would lift every `DENY` of it),
   whatever the user may write in the cube, as on the reference server. With it, whoever may run
   the process changes security. Each process goes by its own `HasSecurityAccess`: one called with
   `ExecuteProcess` (or `RunProcess`) by a process that has it does not inherit it, and one that has
@@ -568,7 +860,8 @@ Processes follow `}ProcessSecurity` (`}Processes` x `}Groups`), as on the refere
 
 Chores follow `}ChoreSecurity` (`}Chores` x `}Groups`) the same way: users outside `ADMIN` see and
 run only chores with `READ`; only administrators change them. A chore's tasks run with the
-caller's security access. `ElementSecurityPut` also counts as a security change.
+caller's security access; one run on its schedule, or at the start, is the configured
+administrator's (`AdminUser`). `ElementSecurityPut` also counts as a security change.
 
 ## Private objects
 

@@ -54,6 +54,10 @@ impl Server {
     /// Databases without security (every caller is the system in `b`), or
     /// with Basic security where `b` takes every other database's users.
     pub fn start(names: &[&str], secured: bool) -> Server {
+        Server::start_with(names, secured, |_| {})
+    }
+
+    pub fn start_with(names: &[&str], secured: bool, set: impl Fn(&mut DatabaseConfig)) -> Server {
         let dir = tempfile::tempdir().unwrap();
         let databases = names
             .iter()
@@ -66,6 +70,7 @@ impl Server {
                 if *name == "b" {
                     d.security.trust_users_of = names.iter().filter(|n| **n != "b").map(|n| n.to_string()).collect();
                 }
+                set(&mut d);
                 d
             })
             .collect();

@@ -53,14 +53,17 @@ pub fn execute_taken(
 ) -> Result<CellsetResult> {
     let cube = model.cube(&query.cube.cube)?;
     let run = || -> Result<CellsetResult> {
-        let mut ev = Evaluator::new(model, cube, opts, filter)?;
-        if let Some(s) = source {
-            ev = ev.with_source(s);
-        }
-        if let Some(d) = databases {
-            ev = ev.with_databases(d);
-        }
-        let mut result = ev.execute(query)?;
+        let make = || -> Result<Evaluator<'_>> {
+            let mut ev = Evaluator::new(model, cube, opts, filter)?;
+            if let Some(s) = source {
+                ev = ev.with_source(s);
+            }
+            if let Some(d) = databases {
+                ev = ev.with_databases(d);
+            }
+            Ok(ev)
+        };
+        let mut result = Evaluator::worked_out(make, |ev| ev.execute(query))?;
         if crate::diagnostics::on(crate::diagnostics::Switch::CacheReport) {
             crate::diag!("[caches] {}", crate::rules::cache_report(model));
         }

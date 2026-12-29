@@ -176,6 +176,7 @@ struct OtherDatabases {
 /// A caller's view of another database's members.
 struct ForeignFilter {
     model: Arc<saltydb_core::Model>,
+    user: String,
     principal: parking_lot::Mutex<saltydb_core::security::Principal>,
 }
 
@@ -184,8 +185,65 @@ impl mdx::MemberFilter for ForeignFilter {
         self.principal.lock().element_allows(&self.model, dimension, element, saltydb_core::security::Level::Read)
     }
 
-    fn private_subset(&self, dimension: &str, hierarchy: &str, name: &str) -> Option<saltydb_core::dimension::Subset> {
+    fn restricts_elements(&self) -> bool {
+        self.principal.lock().restricts_elements(&self.model)
+    }
+
+    fn restricts_dimension(&self, dimension: &str) -> bool {
+        self.principal.lock().restricts_dimension(&self.model, dimension)
+    }
+
+    fn private_subset(
+        &self,
+        dimension: &str,
+        hierarchy: &str,
+        name: &str,
+    ) -> Option<Arc<saltydb_core::dimension::Subset>> {
         self.model.private_subset(&self.principal.lock().user, dimension, hierarchy, name).cloned()
+    }
+
+    fn user(&self) -> &str {
+        &self.user
+    }
+
+    // (Every question a query of that database itself asks: what is written
+    // inside the tuple reads cubes and cells there as such a query does.)
+    fn first_visible(
+        &self,
+        d: &saltydb_core::Dimension,
+        h: &saltydb_core::Hierarchy,
+    ) -> Option<saltydb_core::ElementId> {
+        self.principal.lock().first_seen(&self.model, d, h)
+    }
+
+    fn cube_readable(&self, cube: &saltydb_core::Cube) -> bool {
+        self.principal.lock().reads_cells(&self.model, cube)
+    }
+
+    fn dimension_readable(&self, dimension: &str) -> bool {
+        self.principal.lock().dimension_level(&self.model, dimension).can_read()
+    }
+
+    fn deepest_level(&self, d: &saltydb_core::Dimension, h: &saltydb_core::Hierarchy) -> Option<u32> {
+        self.principal.lock().seen_in(&self.model, d, h).map(|s| s.levels.len() as u32)
+    }
+
+    fn cube_masked(&self, cube: &saltydb_core::Cube) -> bool {
+        self.principal.lock().masks_values(&self.model, cube.name())
+    }
+
+    // (Not whether any right there hides a cell, as `ElementFilter` says:
+    // this one is made anew for every cell read, and telling may take a
+    // pass over the security cube.)
+    fn hides_cells(&self, cube: &saltydb_core::Cube) -> bool {
+        let p = self.principal.lock();
+        p.masks_values(&self.model, cube.name()) || p.cell_security(&self.model, cube).is_some()
+    }
+
+    fn cell_hidden(&self, cube: &saltydb_core::Cube, coords: &[saltydb_core::ElementId]) -> bool {
+        let p = self.principal.lock();
+        p.masks_values(&self.model, cube.name())
+            || p.cell_level(&self.model, cube, coords).is_some_and(|l| !l.can_read())
     }
 }
 
@@ -209,22 +267,18 @@ impl mdx::Databases for OtherDatabases {
         let target = (self.resolve)(database)?;
         let identity = crate::auth::identity_in(self.mode, &self.own, &self.identity, &target).ok_or_else(denied)?;
         let model = target.model();
-        let name = model.cube(cube)?.name().to_string();
-        let principal = identity.principal();
-        if !principal.cube_level(&model, &name).can_read() {
+        let principal = identity.principal_in(&target);
+        if !principal.reads_cells(&model, model.cube(cube)?) {
             return Err(denied());
         }
-        let cells = parking_lot::Mutex::new(identity.principal());
         Ok(Some(mdx::ForeignCube {
-            filter: Box::new(ForeignFilter { model: model.clone(), principal: parking_lot::Mutex::new(principal) }),
+            filter: Box::new(ForeignFilter {
+                model: model.clone(),
+                user: principal.user.clone(),
+                principal: parking_lot::Mutex::new(principal),
+            }),
             model,
             source: Some(target),
-            // (A cube read with its values masked there shows none: see
-            // `Principal::masks_values`.)
-            readable: Some(Box::new(move |model, cube, coords| {
-                let p = cells.lock();
-                !p.masks_values(model, cube.name()) && p.cell_level(model, cube, coords).is_none_or(|l| l.can_read())
-            })),
         }))
     }
 }
@@ -265,7 +319,9 @@ fn execute_query(
         ..svc.mdx
     };
     let cube = model.cube(&query.cube.cube).map_err(mdx_error)?.clone();
-    if !crate::rest::principal().cube_level(&model, cube.name()).can_read() {
+    // (Nor of a cube over a dimension hidden from the user, whether or not
+    // the query names it, as on the reference server.)
+    if !crate::rest::principal().reads_cells(&model, &cube) {
         return Err(Error::denied(Denial::NoRead).into());
     }
     let others = Arc::new(OtherDatabases {
@@ -286,7 +342,7 @@ fn execute_query(
                 let revision = t.model().sandbox(&owner, &name)?.revision();
                 Some((owner, name, revision))
             });
-            let session_subsets = if database.is_none() { db.session_subsets() } else { Vec::new() };
+            let session_subsets = if database.is_none() { db.session_subsets() } else { Default::default() };
             t.refuse_if_unfinished(cube.shard()).and_then(|()| {
                 cluster.execute_mdx(t.name(), cube.shard(), text, opts_mdx, &model, identity, sandbox, session_subsets)
             })
@@ -304,7 +360,7 @@ fn execute_query(
                 // token, see `saltydb_core::context`.)
                 ex.run(move || {
                     pin.run(|| {
-                        let p = identity.principal();
+                        let p = identity.principal_in(&d);
                         let filter = saltydb_core::security::ElementFilter::new(&m, &p);
                         mdx::execute_taken(&m, &q, opts_mdx, &filter, Some(&*d), Some(&*others), Some(taken))
                     })
@@ -421,6 +477,8 @@ fn update_cellset_as(
     let user = svc.identity.user.clone();
     let mut writes = Vec::new();
     let mut hold_ops = Vec::new();
+    // (A value reached a cell other than the one it was written to.)
+    let mut reached = false;
     let listed = {
         let set = target.as_ref().ok();
         let holds = set.and_then(|(_, m, c)| m.holds(&user, c.name()).cloned());
@@ -440,6 +498,10 @@ fn update_cellset_as(
                 };
                 src
             });
+        let locks = match set {
+            Some((_, m, c)) => saltydb_core::database::CellLocks::of(m, c).map_err(Reply::from),
+            None => Err(Reply::no_content()),
+        };
         let principal = crate::rest::principal();
         let picklist_filter = picklists.then(|| {
             let (_, target_model, _) = set.expect("picklists implies target");
@@ -457,7 +519,7 @@ fn update_cellset_as(
             && !masked_cube
             && set.is_some_and(|(other, m, c)| {
                 let level = principal.cube_level(m, c.name());
-                other.is_none() && level.can_read() && !level.can_write()
+                other.is_none() && level.can_read() && !(level.can_write() && principal.reads_cells(m, c))
             });
         // A cell of a control cube with an element read but not written is
         // refused 149 in a `PATCH`, as a data cube's is (the update action
@@ -466,6 +528,11 @@ fn update_cellset_as(
             .filter(|(other, _, c)| coded && !masked_cube && !read_only_cube && other.is_none() && c.is_control())
             .and_then(|(_, m, c)| m.cube_dimensions(c).ok());
         let mut pages = GridPages::default();
+        // (The list, until a value has its cell asked about by itself.)
+        let mut list = match &updates {
+            CellsetUpdates::Updates(body) | CellsetUpdates::Patch(body) => Some(*body),
+            CellsetUpdates::One(_) => None,
+        };
         let mut each = |event: crate::rest::ListEvent| -> R<()> {
             let (_, target_model, target_cube) = match &target {
                 Ok(set) => set,
@@ -476,6 +543,7 @@ fn update_cellset_as(
             let Some(u) = event else {
                 writes.clear();
                 hold_ops.clear();
+                reached = false;
                 return Ok(());
             };
             let Some(ordinal) = u.get("Ordinal").and_then(Value::as_u64).map(|o| o as usize) else {
@@ -521,9 +589,33 @@ fn update_cellset_as(
                     "The cell is a consolidation: write to its leaves, or spread a value over them.",
                 ));
             }
+            // (Asked of the cell itself, before what the value makes of it; a
+            // cell the cube no longer has is told so below.)
+            if cs.addresses(target_model, target_cube, cell_coords) {
+                // (A number for a leaf: with the others as they are written.)
+                if holds.is_some()
+                    || picklists
+                    || !crate::rest::is_plain(target_model, target_cube, cell_coords, &value)?
+                {
+                    let locks = locks.as_ref().map_err(Clone::clone)?;
+                    if let Some(body) = list.take() {
+                        crate::rest::rights_ahead(target_model, target_cube, body, |u| {
+                            let at = cells.coords(u.get("Ordinal")?.as_u64()? as usize)?.to_vec();
+                            cs.addresses(target_model, target_cube, &at).then_some(at)
+                        });
+                    }
+                    crate::rest::check_target(target_model, target_cube, locks, cell_coords, &value)?;
+                }
+                crate::rest::spread_capabilities(target_model, target_cube, cell_coords, &value)?;
+            }
             let e =
                 expand_cell(target_model, src, target_cube, cs, &cells, ordinal, value, holds.as_deref(), &mut pages)
                     .map_err(spread_error)?;
+            if !e.totals.is_empty() {
+                let locks = locks.as_ref().map_err(Clone::clone)?;
+                crate::rest::check_totals(target_model, target_cube, locks, &e)?;
+            }
+            reached |= e.writes.iter().any(|w| *cell_coords != *w.coords);
             if let [w] = e.writes.as_slice() {
                 if let Some(filter) = &picklist_filter {
                     if *cell_coords == *w.coords
@@ -564,20 +656,24 @@ fn update_cellset_as(
             "A cellset of another database's cube is not written inside a change set: write it outside one.",
         ));
     }
-    let mut batches = Vec::new();
-    if !hold_ops.is_empty() {
-        batches.push(hold_ops);
-    }
+    // (One change, the holds and the writes: whole or not at all.)
+    let mut ops = hold_ops;
     if !writes.is_empty() {
-        batches.push(vec![Op::WriteCells { cube: cs.cube.clone(), cells: writes }]);
+        ops.push(Op::WriteCells { cube: cs.cube.clone(), cells: writes });
     }
-    for ops in batches {
+    if !ops.is_empty() {
         match &other {
-            None => db.execute(ops).map_err(spread_error)?,
+            None => db.execute(ops).map_err(crate::rest::refused_of(reached)).map_err(spread_error)?,
             // Another database: checked against the caller's rights there.
             Some(o) => {
+                let lately = crate::rest::signed_in_lately(&*db, svc) && crate::rest::signed_in_lately_to(o, svc);
+                if !lately && ops.iter().any(crate::rest::needs_fresh_sign_in) {
+                    return Err(Error::sign_in_again("A change to users, groups, security or tokens").into());
+                }
                 let identity = crate::rest::identity_in(&*db, svc, o)?;
-                crate::rest::check_ops(&o.model(), &identity.principal(), &ops)?;
+                crate::rest::credentials::check_acting(&db.model(), Some(&svc.means), &ops)?;
+                crate::rest::check_ops(&o.model(), &identity.principal_in(o), &ops)
+                    .map_err(crate::rest::refused_of(reached))?;
                 saltydb_core::Database::execute(o, ops).map_err(spread_error)?;
             }
         };
@@ -625,7 +721,8 @@ pub(crate) fn apply_cell_security(
 
 /// The cells the caller may not read show no value (cell security, and a
 /// control cube read with its values masked); those cell security leaves
-/// below `WRITE` are read-only. Done as the query runs: values depend on it.
+/// below `WRITE` are read-only. Done as the query runs: what a
+/// cellset shows is settled then.
 fn hide_cells(model: &saltydb_core::Model, cube: &saltydb_core::Cube, cells: &mut saltydb_core::mdx::Cells) {
     let n = cells.len();
     let p = crate::rest::principal();
@@ -648,6 +745,7 @@ fn hide_cells(model: &saltydb_core::Model, cube: &saltydb_core::Cube, cells: &mu
     if !security.restricts(saltydb_core::security::Level::Write) {
         return;
     }
+    security.read_ahead((0..n).filter_map(|i| cells.coords(i)));
     for i in 0..n {
         let Some(level) = cells.coords(i).and_then(|k| security.level(k)) else { continue };
         if !level.can_write() {
@@ -696,7 +794,10 @@ pub(crate) fn restrict_writes(
         return;
     }
     // A user who may write nothing of the cube.
-    if crate::rest::read_only_user(model, &p.user) || !p.cube_level(model, cube.name()).can_write() {
+    if crate::rest::read_only_user(model, &p.user)
+        || !p.cube_level(model, cube.name()).can_write()
+        || !p.reads_cells(model, cube)
+    {
         for i in 0..n {
             cells.restrict(i);
         }
@@ -706,7 +807,7 @@ pub(crate) fn restrict_writes(
             .dimensions()
             .iter()
             .enumerate()
-            .filter(|(_, d)| model.cube(&format!("{}{d}", saltydb_core::security::ELEMENT_SECURITY_PREFIX)).is_ok())
+            .filter(|(_, d)| saltydb_core::security::secures_elements(model, d))
             .map(|(at, d)| (at, d.to_string()))
             .collect();
         let overlay = p.overlay(model, cube);

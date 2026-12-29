@@ -22,8 +22,11 @@ mod client_calls_more;
 mod client_writes;
 mod databases;
 mod display_flags;
+mod failing_rights;
 mod filters;
+mod meetings;
 mod model;
+mod one_value;
 mod process_library;
 mod reference_clients;
 mod requests;
@@ -32,6 +35,7 @@ mod sandboxes;
 mod schema;
 mod security_cubes;
 mod sessions;
+mod tags;
 mod updateable;
 
 pub struct Server {

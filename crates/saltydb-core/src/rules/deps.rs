@@ -407,8 +407,8 @@ pub(super) fn reach(model: &Model, cube: &Cube, compiled: &Compiled) -> Option<A
     })
 }
 
-/// Changes whenever the structure rules results depend on changes: the
-/// dimensions of the cube and of the cubes its rules lead to, the
+/// Changes whenever the structure rules results depend on changes: which
+/// cubes the rules lead to, the dimensions of the cube and of the cubes its rules lead to, the
 /// dimensions those rules name, and the rules of those cubes. Falls back to
 /// the model generation when rules compute cube or dimension names.
 pub(super) fn rules_structure(model: &Model, cube: &Cube, compiled: &Compiled) -> u64 {
@@ -422,6 +422,10 @@ fn structure_of(model: &Model, cube: &Cube, compiled: &Compiled) -> u64 {
         let mut parts: Vec<u64> = Vec::new();
         let cube_part = |c: &Cube, parts: &mut Vec<u64>| -> bool {
             let Ok(dims) = model.cube_dims(c) else { return false };
+            // (Which cube it is: one deleted and made again, written as
+            // often, has the versions of the first and other cells, and what
+            // was kept to be brought up to date took it as unchanged.)
+            parts.push(c.instance());
             parts.push(crate::model::structure_stamp(&dims));
             parts.push(model.cube_rules(c).map_or(0, |r| r.id));
             true

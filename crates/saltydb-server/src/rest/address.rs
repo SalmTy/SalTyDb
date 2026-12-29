@@ -44,7 +44,7 @@ pub(crate) fn names_nothing(db: &Arc<Database>, svc: &Services, path: &str) -> b
     if !of_the_model || !segs.iter().enumerate().all(by_name) || crate::annotations::handles(&segs) {
         return false;
     }
-    let principal = std::rc::Rc::new(svc.identity.principal());
+    let principal = std::rc::Rc::new(svc.identity.principal_in(db));
     let _scope = RequestScope::enter(principal, svc.sessions.clone(), attributes_of(db.model(), Some(db.clone())));
     resolve(&db.model(), svc, &segs).is_err_and(|reply| reply.status == 404)
 }
@@ -179,7 +179,7 @@ pub(super) fn resolve(model: &Model, svc: &Services, segs: &[Segment]) -> R<Targ
             }
             (Some(Target2::Entity(n)), None) => {
                 let Some(canonical) = n.nav_props().iter().find(|p| p.eq_ignore_ascii_case(&seg.name)) else {
-                    let props = n.props();
+                    let props = n.props_for(model, Some(std::slice::from_ref(&seg.name)));
                     let Some((path, value)) = props.into_iter().find(|(p, _)| *p == seg.name && !p.contains('@'))
                     else {
                         return Err(unresolved(&seg.name, n.type_name()));

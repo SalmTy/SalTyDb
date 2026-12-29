@@ -6,7 +6,9 @@
 //!
 //! * `}ElementAttributes_<dim>`: `WRITE` for every group that exists then,
 //!   but the built-in ones (`ADMIN`, `DataAdmin`, `SecurityAdmin`,
-//!   `OperationsAdmin`); a group made later gets nothing;
+//!   `OperationsAdmin`); a group made later gets nothing. None for the
+//!   attributes of `}Clients` and `}Groups`: who may say who a user is
+//!   is written there by an administrator, or nobody else may;
 //! * `}PickList_<cube>`: `READ` for the groups whose stored right on the
 //!   cube is `WRITE` or more then; what the cube's rights become later
 //!   does not change it.
@@ -51,8 +53,10 @@ pub(super) fn stage_attribute_objects(
     let has = model.cubes.contains_key(&NameKey::new(&ctrl));
     if has && !had {
         track_control_element(model, CUBES, &ctrl, true, effects, cache_limit, now)?;
-        let groups = granted_groups(model);
-        grant(model, &ctrl, &groups, "WRITE", effects)?;
+        if !crate::security::is_security_attribute_cube(&ctrl) {
+            let groups = granted_groups(model);
+            grant(model, &ctrl, &groups, "WRITE", effects)?;
+        }
     } else if had && !has {
         track_control_element(model, CUBES, &ctrl, false, effects, cache_limit, now)?;
     }

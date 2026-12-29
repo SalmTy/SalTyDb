@@ -366,6 +366,22 @@ impl Transaction<'_> {
                 "the process has no security access (HasSecurityAccess)",
             ));
         }
+        let ops = super::entering::with_guards_deleted(&self.model, ops);
+        super::entering::keep_unlocked(&self.model, &ops)?;
+        let cache_limit = self.db.config.engine.consolidation_cache_entries;
+        let mut ops = super::entering::with_users_deleted(&self.model, ops, cache_limit, self.now)?;
+        if ops.iter().any(super::entering::clears_accounts) {
+            // (Owned first: what is read is what is cleared.)
+            self.own_written(&ops)?;
+            self.materialize_all();
+            ops = super::entering::with_accounts_kept(&self.model(), &self.ops, ops)?;
+        }
+        self.execute_entered(ops)
+    }
+
+    /// [`Self::execute`] of operations asked about where they came in, or
+    /// that come of the transaction's own (what a commit sorts).
+    fn execute_entered(&mut self, ops: Vec<Op>) -> Result<()> {
         // (Whatever is staged here may change how the next cell is held.)
         self.last = None;
         let cache_limit = self.db.config.engine.consolidation_cache_entries;
@@ -517,6 +533,7 @@ impl Transaction<'_> {
                 let mut scratch = self.model.clone();
                 for op in &ops {
                     crate::security::keep_administrators(&scratch, op)?;
+                    crate::security::keep_shape(op, |c| scratch.cube(c).ok().map(|c| c.dimensions()))?;
                     stage(&mut scratch, op, &mut effects, cache_limit, self.now)?;
                 }
                 self.model = scratch;
@@ -830,7 +847,7 @@ impl Transaction<'_> {
         // Dimensions with sort settings are sorted once their structure changed.
         let sorts = sort_ops(&self.model, &self.ops);
         if !sorts.is_empty() {
-            self.execute(sorts)?;
+            self.execute_entered(sorts)?;
         }
         let db = self.db;
         let sandbox_writes_only = !self.ops.is_empty()
@@ -1089,6 +1106,8 @@ impl Transaction<'_> {
         // once the commit is done (as the last staging decided it).
         let left_out = std::cell::RefCell::new(Vec::new());
         let restage = |current: &Model, ops: &[Op], then: Option<&[Then]>, now: u64| -> Result<Restaged> {
+            // (Locked by another meanwhile.)
+            super::entering::keep_unlocked(current, ops)?;
             left_out.borrow_mut().clear();
             let mut model = current.clone();
             let mut effects = Vec::new();
@@ -1116,6 +1135,22 @@ impl Transaction<'_> {
                     followed.push((i, resolved));
                     continue;
                 }
+                // (Of the cubes as they are now: a cell security another
+                // made meanwhile goes with its cube, or holds for the one
+                // made here.)
+                if let Op::DeleteCube { name } = op {
+                    let named = |c: &str| model.cube(c).ok().map(|c| c.name().to_string());
+                    let guards = super::entering::guards_left(name, named, &ops[i + 1..]);
+                    super::entering::keep_unlocked(&model, &guards)?;
+                    for op in std::iter::once(op).chain(&guards) {
+                        stage(&mut model, op, &mut effects, cache_limit, now)?;
+                    }
+                    if !guards.is_empty() {
+                        followed.push((i, std::iter::once(op.clone()).chain(guards).collect()));
+                    }
+                    continue;
+                }
+                crate::security::keep_shape(op, |c| model.cube(c).ok().map(|c| c.dimensions()))?;
                 match dims.map_or(Followed::Same, |dims| follow(op, dims, &model)) {
                     Followed::Same => stage(&mut model, op, &mut effects, cache_limit, now)?,
                     Followed::Changed(op) => {

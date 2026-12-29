@@ -36,6 +36,80 @@ impl Remote for Cluster {
         self.read_cells_from(database, shard, cube, coords, None)
     }
 
+    fn read_total(
+        &self,
+        database: &str,
+        shard: u32,
+        cube: &str,
+        coords: &[ElementId],
+        totals: &saltydb_core::rules::Totals,
+    ) -> Result<CellValue> {
+        let catalog = self.catalog_seen(database);
+        let msg = || Msg::ReadTotal {
+            db: database.into(),
+            cube: cube.into(),
+            coords: coords.to_vec(),
+            totals: totals.iter().map(|t| t.as_ref().map(|t| t.parts())).collect(),
+            telling: false,
+            catalog,
+        };
+        self.route(database, Some(shard), true, &msg(), msg, |m| match m {
+            Msg::CellsAt { mut cells, positions } if cells.len() == 1 => {
+                self.saw_positions(database, &positions);
+                cells.pop()
+            }
+            _ => None,
+        })
+    }
+
+    fn read_total_telling(
+        &self,
+        database: &str,
+        shard: u32,
+        cube: &str,
+        coords: &[ElementId],
+        totals: &saltydb_core::rules::Totals,
+    ) -> Result<(CellValue, bool)> {
+        let catalog = self.catalog_seen(database);
+        let msg = || Msg::ReadTotal {
+            db: database.into(),
+            cube: cube.into(),
+            coords: coords.to_vec(),
+            totals: totals.iter().map(|t| t.as_ref().map(|t| t.parts())).collect(),
+            telling: true,
+            catalog,
+        };
+        self.route(database, Some(shard), true, &msg(), msg, |m| match m {
+            Msg::CellsToldAt { mut cells, undefined, positions } if cells.len() == 1 => {
+                self.saw_positions(database, &positions);
+                cells.pop().map(|v| (v, !undefined.is_empty()))
+            }
+            _ => None,
+        })
+    }
+
+    fn read_cells_telling(
+        &self,
+        database: &str,
+        shard: u32,
+        cube: &str,
+        coords: Places,
+    ) -> Result<Vec<(CellValue, bool)>> {
+        let catalog = self.catalog_seen(database);
+        let msg = || Msg::ReadCellsTelling { db: database.into(), cube: cube.into(), coords: coords.clone(), catalog };
+        self.route(database, Some(shard), true, &msg(), msg, |m| match m {
+            Msg::CellsToldAt { cells, undefined, positions } => {
+                self.saw_positions(database, &positions);
+                let mut told: Vec<(CellValue, bool)> = cells.into_iter().map(|v| (v, false)).collect();
+                for i in undefined {
+                    told.get_mut(i as usize)?.1 = true;
+                }
+                Some(told)
+            }
+            _ => None,
+        })
+    }
+
     fn read_cells_in_sandbox(
         &self,
         database: &str,

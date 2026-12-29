@@ -21,12 +21,17 @@ pub(super) fn is_of_values(func: Func, args: usize) -> bool {
         )
 }
 
+/// See `Evaluator::eval_level`.
+const NO_LEVEL: u32 = u32::MAX;
+
 /// The value of a function of its arguments' values alone (`is_of_values`),
-/// for the interpreter and for a block program alike.
+/// for the interpreter and for a block program alike. (Not of
+/// `CoalesceEmpty`, which reads its arguments only as far as it needs.)
 pub(super) fn of_values(func: Func, vals: &[V]) -> V {
     match func {
         Func::Abs | Func::Int | Func::Fix | Func::Sqr | Func::Sgn => match &vals[0] {
-            V::Empty => V::Empty,
+            // (Of a text nothing, as of any arithmetic with one.)
+            V::Empty | V::Str(_) => V::Empty,
             v => {
                 let n = Evaluator::num(v);
                 V::Num(match func {
@@ -38,15 +43,14 @@ pub(super) fn of_values(func: Func, vals: &[V]) -> V {
                 })
             }
         },
+        Func::Round if vals.iter().any(|v| matches!(v, V::Str(_))) => V::Empty,
         Func::Round => {
             let n = Evaluator::num(&vals[0]);
             let d = vals.get(1).map_or(0, |d| Evaluator::num(d) as i32);
             let f = 10f64.powi(d);
             V::Num((n * f).round() / f)
         }
-        Func::Isempty => V::Bool(Evaluator::is_empty(&vals[0])),
-        // The first of them that is not empty.
-        _ => vals.iter().find(|v| !matches!(v, V::Empty)).cloned().unwrap_or(V::Empty),
+        _ => V::Bool(Evaluator::is_empty(&vals[0])),
     }
 }
 
@@ -78,7 +82,7 @@ impl<'a> Evaluator<'a> {
                     return Ok(V::Num(set.len() as f64));
                 }
                 let i = args.and_then(|a| a.first()).ok_or_else(|| err("Item() expects an index"))?;
-                let i = place_asked(Self::num(&self.eval_scalar(i, ctx)?), "ITEM", 241)?;
+                let i = place_asked(self.number_given(i, ctx, "ITEM", 246)?, "ITEM", 241)?;
                 return Ok(item_of(set.get(i)));
             }
         }
@@ -97,7 +101,13 @@ impl<'a> Evaluator<'a> {
             }
             _ => None,
         };
-        let tv = match self.eval(target, ctx, upto) {
+        let before = self.met_hidden.replace(false);
+        let tv = self.eval(target, ctx, upto);
+        let hidden = self.met_hidden.replace(before);
+        if hidden {
+            self.met_hidden.set(true);
+        }
+        let tv = match tv {
             // `[d].[h].[x].Members` with no member or level x: the reference server's runtime error.
             Err(Error::NotFound { kind: "Element", name: missing }) if lname == "members" => {
                 return Err(Error::MdxRuntime(format!(
@@ -106,6 +116,23 @@ impl<'a> Evaluator<'a> {
             }
             other => other?,
         };
+        // (What is asked of a member hidden from the user, or of its cell.)
+        // An axis is told nothing of it, and goes on.
+        if hidden && Self::is_nowhere(&tv) {
+            match lname.as_str() {
+                "name" | "uniquename" | "caption" | "properties" | "value" if !self.in_formula => {
+                    self.take_empty();
+                }
+                "level" | "hierarchy" | "dimension" if !self.in_formula => {
+                    self.take_empty();
+                    return Ok(V::Member(None));
+                }
+                "members" => return Ok(V::Set(Vec::new())),
+                "name" | "uniquename" | "caption" | "properties" | "level" | "hierarchy" | "dimension" | "ordinal"
+                | "membervalue" | "value" => return self.hidden_cell(),
+                _ => {}
+            }
+        }
         let arg = |i: usize| args.and_then(|a| a.get(i));
         Ok(match (lname.as_str(), tv) {
             ("members" | "allmembers", V::Hier(h)) => {
@@ -147,7 +174,7 @@ impl<'a> Evaluator<'a> {
                     ("nextmember", _) => 1,
                     ("prevmember", _) => -1,
                     (l, Some(a)) => {
-                        let k = Self::num(&self.eval_scalar(a, ctx)?) as i64;
+                        let k = self.number_given(a, ctx, l, 211)? as i64;
                         if l == "lag" {
                             k.saturating_neg()
                         } else {
@@ -200,7 +227,7 @@ impl<'a> Evaluator<'a> {
             ("levels", V::Hier(h)) => match arg(0) {
                 Some(a) => match self.eval_scalar(a, ctx)? {
                     V::Num(n) => {
-                        let deepest = self.h(h).level_count().saturating_sub(1);
+                        let deepest = self.levels_seen(h).saturating_sub(1);
                         // (A level the hierarchy does not have is an error, as on the
                         // reference server.)
                         if n < 0.0 || n as u32 > deepest {
@@ -217,18 +244,18 @@ impl<'a> Evaluator<'a> {
                 },
                 None => V::Levels(h),
             },
-            ("count", V::Levels(h)) => V::Num(f64::from(self.h(h).level_count())),
+            ("count", V::Levels(h)) => V::Num(f64::from(self.levels_seen(h))),
             // Runtime errors the reference server reports as the cell value.
             ("ordinal", V::Member(_)) => V::Str("ORDINAL: Object not a level (rte 160)".into()),
             ("membervalue", V::Member(_)) => V::Str("MEMBERVALUE: the member has no value of its own".into()),
             ("hierarchy" | "dimension", V::Member(Some(m))) => V::Hier(m.h),
             ("hierarchy" | "dimension", V::Level(h, _)) => V::Hier(h),
             ("currentmember", V::Hier(h)) => V::Member(self.current_member(h, ctx)),
-            ("defaultmember", V::Hier(h)) => V::Member(self.first_root(h)),
+            ("defaultmember", V::Hier(h)) => V::Member(self.default_named(h)),
             ("count", v) => V::Num(self.to_set(v)?.len() as f64),
             ("item", v) => {
                 let i = arg(0).ok_or_else(|| err("Item() expects an index"))?;
-                let i = place_asked(Self::num(&self.eval_scalar(i, ctx)?), "ITEM", 241)?;
+                let i = place_asked(self.number_given(i, ctx, "ITEM", 246)?, "ITEM", 241)?;
                 match v {
                     V::Tuple(t) => V::Member(t.get(i).copied()),
                     other => item_of(self.to_set(other)?.get(i)),
@@ -238,11 +265,10 @@ impl<'a> Evaluator<'a> {
             ("properties", V::Member(Some(m))) => {
                 let p = arg(0).ok_or_else(|| err("Properties() expects a name"))?;
                 let p = Self::text(&self.eval_scalar(p, ctx)?);
-                let typed = match arg(1) {
-                    Some(a) => Self::flag(&self.eval(a, ctx, None)?).as_deref() == Some("TYPED"),
-                    None => false,
-                };
-                if typed {
+                self.told_of_parent(m, &p)?;
+                // (A second argument is the word TYPED: the parser takes no
+                // other.)
+                if arg(1).is_some() {
                     self.typed_property(m, &p)?
                 } else {
                     self.property(m, &p)?
@@ -293,7 +319,9 @@ impl<'a> Evaluator<'a> {
         let name = match m.id {
             MId::Element(e) => {
                 let mut path = Vec::new();
-                Self::member_path(&mut path, self.h(m.h), e, self.occurrence_ups(m).as_deref());
+                let seen = |e: ElementId| self.visible(Mem::el(m.h, e));
+                let seen = self.secured.then_some(&seen as names::Seen);
+                Self::member_path(&mut path, self.h(m.h), e, self.occurrence_ups(m).as_deref(), seen);
                 path.iter().rev().map(|id| hi.dim.element_name(*id)).collect::<Vec<_>>().join("^")
             }
             MId::Calc(_) => self.member_name(m),
@@ -310,20 +338,39 @@ impl<'a> Evaluator<'a> {
             && self.hiers[h as usize].dim.try_lookup_in(self.h(h), &parts[parts.len() - 1].name).is_some())
     }
 
+    /// A level given to a function. That of a member hidden from the user is
+    /// one that no member is at: the axis goes on without it. (It failed
+    /// the query.)
+    fn eval_level(&mut self, a: &Expr, ctx: &[Mem]) -> Result<V> {
+        Ok(match self.eval_hiding(a, ctx, None)? {
+            (v, true) if Self::is_nowhere(&v) => V::Level(0, NO_LEVEL),
+            (v, _) => v,
+        })
+    }
+
     /// A count given to a function (`Head`, `Tail`): a set there is an
     /// error, as on the reference server, not a number of 0.
     fn count_arg(&mut self, a: &Expr, ctx: &[Mem]) -> Result<V> {
-        match self.eval(a, ctx, None)? {
+        match self.eval_read(a, ctx)? {
             V::Set(_) => Err(err("a set is given where a number is taken")),
             v => self.scalar(v, ctx),
         }
     }
 
+    /// A number given to a function (a count, a place, a distance, a total
+    /// to reach): a text there is an error of the query.
+    fn number_given(&mut self, a: &Expr, ctx: &[Mem], function: &str, code: u32) -> Result<f64> {
+        number_of(&self.eval_scalar(a, ctx)?, function, code)
+    }
+
     /// A count given to a function, or 1 where none is (`Head`, `Tail`):
     /// below 0 is 0.
-    fn count_or_one(&mut self, a: Option<&Expr>, ctx: &[Mem]) -> Result<usize> {
+    fn count_or_one(&mut self, a: Option<&Expr>, ctx: &[Mem], function: &str) -> Result<usize> {
         Ok(match a {
-            Some(a) => Self::num(&self.count_arg(a, ctx)?).max(0.0) as usize,
+            Some(a) => {
+                let n = self.count_arg(a, ctx)?;
+                number_of(&n, function, 305)?.max(0.0) as usize
+            }
             None => 1,
         })
     }
@@ -360,17 +407,20 @@ impl<'a> Evaluator<'a> {
 
     /// The aggregate kept at `key`, if there is one; in a noting pass, empty
     /// for a key noted already (each is noted once).
-    fn kept_aggregate(&mut self, key: &Option<KeptKey>) -> Option<V> {
-        let k = key.as_ref()?;
+    fn kept_aggregate(&mut self, key: &Option<KeptKey>) -> Result<Option<V>> {
+        let Some(k) = key else { return Ok(None) };
+        self.known_hidden(k)?;
         if self.collecting.is_some() {
-            return (!self.noted.insert(k.clone())).then_some(V::Empty);
+            return Ok((!self.noted.insert(k.clone())).then_some(V::Empty));
         }
-        self.kept_aggregates.get(k).map(|(_, v)| v.clone())
+        Ok(self.kept_aggregates.get(k).map(|(_, v)| v.clone()))
     }
 
-    /// Keeps an aggregate worked out at `key` (not in a noting pass).
-    fn keep_aggregate(&mut self, key: Option<KeptKey>, set: &SetRead, v: &V) {
+    /// Keeps an aggregate worked out at `key` (not in a noting pass);
+    /// `before`: see `mark`.
+    fn keep_aggregate(&mut self, key: Option<KeptKey>, set: &SetRead, v: &V, before: u64) {
         if let (Some(k), SetRead::Shared(s), None) = (key, set, &self.collecting) {
+            self.mark(&k, before);
             self.kept_aggregates.insert(k, (s.clone(), v.clone()));
         }
     }
@@ -386,8 +436,41 @@ impl<'a> Evaluator<'a> {
         })
     }
 
+    /// `Properties(name)`: a built-in property or an attribute, as text.
     pub(super) fn property(&self, m: Mem, p: &str) -> Result<V> {
-        Ok(match p.to_ascii_uppercase().as_str() {
+        if let Some(v) = self.built_in_property(m, p)? {
+            return Ok(v);
+        }
+        Ok(match m.id {
+            MId::Element(e) => match self.model.attribute(&self.hiers[m.h as usize].dim, p, e)?.as_deref() {
+                Some(AttrValue::Text(t)) => V::Str(t.clone()),
+                // A numeric attribute read as text has six decimals.
+                Some(AttrValue::Number(n)) => V::Str(format!("{n:.6}")),
+                None => V::Str(String::new()),
+            },
+            MId::Calc(_) => V::Str(String::new()),
+        })
+    }
+
+    /// A built-in property of a member (`MEMBER_NAME`, `LEVEL_NUMBER`, ...);
+    /// `None`: none is called so. It is read also where the dimension has an
+    /// attribute of its name, as on the reference server, but for the key
+    /// and the caption (there an attribute `Caption` comes before one called
+    /// `MEMBER_CAPTION`, and that before the member's name) and the names
+    /// that server has none by (`NAME`, `KEY`, `UNIQUE_NAME`): `None` then,
+    /// for the attribute.
+    fn built_in_property(&self, m: Mem, p: &str) -> Result<Option<V>> {
+        let name = p.to_ascii_uppercase();
+        let dim = &self.hiers[m.h as usize].dim;
+        let yields = match name.as_str() {
+            "NAME" | "KEY" | "UNIQUE_NAME" | "MEMBER_KEY" => true,
+            "MEMBER_CAPTION" => dim.attribute("Caption").is_none(),
+            _ => false,
+        };
+        if yields && matches!(m.id, MId::Element(_)) && dim.attribute(p).is_some() {
+            return Ok(None);
+        }
+        Ok(Some(match name.as_str() {
             "MEMBER_NAME" | "NAME" => V::Str(self.member_name(m)),
             // The reference server leaves out the hierarchy when it is named like the dimension.
             // (With or without strict names.)
@@ -395,12 +478,16 @@ impl<'a> Evaluator<'a> {
             "MEMBER_CAPTION" => V::Str(self.caption(m)?),
             // Like every property read without TYPED, the numbers come as text.
             "LEVEL_NUMBER" => V::Str(self.mdepth(m).to_string()),
-            "CHILDREN_CARDINALITY" => V::Str(self.children(m).len().to_string()),
-            "PARENT_UNIQUE_NAME" => match self.parent(m) {
+            // (Of its children and its parent, those the user may read.)
+            "CHILDREN_CARDINALITY" => {
+                let seen = |c: &Mem| !self.secured || self.visible(*c);
+                V::Str(self.children(m).iter().filter(|c| seen(c)).count().to_string())
+            }
+            "PARENT_UNIQUE_NAME" => match self.seen_parent(m) {
                 Some(p) => self.property(p, "MEMBER_UNIQUE_NAME")?,
                 None => V::Str(String::new()),
             },
-            "PARENT_LEVEL" => V::Str(self.parent(m).map_or(0, |p| self.mdepth(p)).to_string()),
+            "PARENT_LEVEL" => V::Str(self.seen_parent(m).map_or(0, |p| self.mdepth(p)).to_string()),
             "PARENT_COUNT" => V::Str("1".into()),
             // The weight under its parent (a root's: 0).
             "MEMBER_WEIGHT" => V::Str(format!("{:.6}", self.member_weight(m))),
@@ -428,21 +515,29 @@ impl<'a> Evaluator<'a> {
                 MId::Element(e) => self.hiers[m.h as usize].dim.element_level(self.h(m.h), e).to_string(),
                 MId::Calc(_) => "0".into(),
             }),
-            _ => match m.id {
-                MId::Element(e) => match self.model.attribute(&self.hiers[m.h as usize].dim, p, e)?.as_deref() {
-                    Some(AttrValue::Text(t)) => V::Str(t.clone()),
-                    // A numeric attribute read as text has six decimals.
-                    Some(AttrValue::Number(n)) => V::Str(format!("{n:.6}")),
-                    None => V::Str(String::new()),
-                },
-                MId::Calc(_) => V::Str(String::new()),
-            },
-        })
+            _ => return Ok(None),
+        }))
+    }
+
+    /// Asked before a property is read that tells of a member's parent
+    /// (`PARENT_UNIQUE_NAME`, `PARENT_LEVEL`, `MEMBER_WEIGHT`): of one the
+    /// user may not know of, an axis has what a member without a parent
+    /// has, and a formula gives nothing. (An amount times a weight of 0 is
+    /// a figure nobody else is shown.)
+    fn told_of_parent(&mut self, m: Mem, p: &str) -> Result<()> {
+        const OF_PARENT: [&str; 3] = ["PARENT_UNIQUE_NAME", "PARENT_LEVEL", "MEMBER_WEIGHT"];
+        if self.secured
+            && OF_PARENT.iter().any(|q| q.eq_ignore_ascii_case(p))
+            && self.parent(m).is_some_and(|parent| !self.visible(parent))
+        {
+            self.hidden_cell()?;
+        }
+        Ok(())
     }
 
     /// A member's weight under its parent (0 without one).
     fn member_weight(&self, m: Mem) -> f64 {
-        let (MId::Element(e), Some(Mem { id: MId::Element(p), .. })) = (m.id, self.parent(m)) else { return 0.0 };
+        let (MId::Element(e), Some(Mem { id: MId::Element(p), .. })) = (m.id, self.seen_parent(m)) else { return 0.0 };
         self.h(m.h).children(p).iter().find(|(c, _)| *c == e).map_or(0.0, |(_, w)| *w)
     }
 
@@ -479,11 +574,19 @@ impl<'a> Evaluator<'a> {
         format!("[{}].[{}]", esc(hi.dim.name()), esc(&hi.hier))
     }
 
-    /// `Properties(name, TYPED)`: numeric attributes as numbers.
+    /// `Properties(name, TYPED)`: numeric attributes as numbers. (The
+    /// built-in properties are texts all the same.)
     pub(super) fn typed_property(&self, m: Mem, p: &str) -> Result<V> {
         if let MId::Element(e) = m.id {
             let dim = &self.hiers[m.h as usize].dim;
             if let Some(def) = dim.attribute(p) {
+                // (Every built-in name an attribute gives way to has an
+                // underscore: the others are not looked for.)
+                if p.contains('_') {
+                    if let Some(v) = self.built_in_property(m, p)? {
+                        return Ok(v);
+                    }
+                }
                 return Ok(match (def.kind, self.model.attribute(dim, p, e)?.as_deref()) {
                     (_, Some(AttrValue::Number(n))) => V::Num(*n),
                     // (One never written is 0, as on the reference server.)
@@ -505,6 +608,9 @@ impl<'a> Evaluator<'a> {
         }
         let Ok(dim) = self.model.dimension(&parts[0].name) else { return Ok(None) };
         let dim = dim.clone();
+        if !self.may_name(&dim) {
+            return Ok(None);
+        }
         let attr = &parts[parts.len() - 1].name;
         if dim.attribute(attr).is_none() {
             return Ok(None);
@@ -529,66 +635,21 @@ impl<'a> Evaluator<'a> {
             return Ok(None);
         }
         Ok(Some(match self.current_member(h, ctx) {
-            Some(m) => self.typed_property(m, attr)?,
+            Some(m) => {
+                self.told_of_parent(m, attr)?;
+                self.typed_property(m, attr)?
+            }
+            // (The default member, hidden from the user: see `default_named`.)
+            None if self.secured => self.hidden_cell()?,
             None => V::Empty,
         }))
     }
 
-    /// `[database].[cube].(tuple)`: reads a cell of a cube of another
-    /// database. The tuple is evaluated in that database (its dimensions,
-    /// members and subsets). A dimension the tuple leaves out takes the
-    /// query's current member of the dimension of the same name, when that
-    /// database has such a member, else its default member there.
-    pub(super) fn foreign_cube_tuple(&mut self, database: &str, cube: &str, items: &[Expr], ctx: &[Mem]) -> Result<V> {
-        let Some(databases) = self.databases else {
-            return Err(Error::not_found("Database", database));
-        };
-        let Some(foreign) = databases.open(database, cube)? else {
-            return self.cube_tuple(cube, items, ctx);
-        };
-        let target = foreign.model.cube(cube)?.clone();
-        let mut there = Evaluator::new(&foreign.model, &target, self.opts, &*foreign.filter)?;
-        if let Some(source) = &foreign.source {
-            there = there.with_source(&**source);
-        }
-        let mut c = there.default_context()?;
-        for p in 0..there.dims.len() {
-            let dim = there.dims[p].clone();
-            let key = NameKey::new(dim.name());
-            let Some(m) = ctx.iter().find(|m| NameKey::new(self.hiers[m.h as usize].dim.name()) == key) else {
-                continue;
-            };
-            let MId::Element(e) = m.id else { continue };
-            let here = &self.hiers[m.h as usize];
-            if dim.hierarchy(&here.hier).is_none() {
-                continue;
-            }
-            let h = there.hier_index(&dim, &here.hier.clone());
-            if let Some(same) = there.find_member(h, here.dim.element_name(e)) {
-                c[p] = same;
-            }
-        }
-        let start = c.clone();
-        for i in items {
-            match there.eval(i, &start, None)? {
-                V::Member(None) => return Ok(V::Empty),
-                other => {
-                    let t = there.to_tuple(other)?;
-                    c = there.apply_tuple(&c, &t);
-                }
-            }
-        }
-        let Some(ids) = element_ids(&c[..there.dims.len()]) else { return Ok(V::Empty) };
-        if foreign.readable.as_ref().is_some_and(|readable| !readable(&foreign.model, &target, &ids)) {
-            return Ok(V::Empty);
-        }
-        let key = (format!("{database}\u{0}{cube}"), ids);
-        if let Some(v) = self.foreign.get(&key) {
-            return Ok(v.clone());
-        }
-        let v = V::from(there.read_raw(&target, &key.1)?);
-        self.foreign.insert(key, v.clone());
-        Ok(v)
+    /// How many levels a hierarchy has for the user: down to the deepest
+    /// with a member they may read.
+    fn levels_seen(&self, h: u16) -> u32 {
+        let (d, h) = (&self.hiers[h as usize].dim, self.h(h));
+        self.filter.deepest_level(d, h).unwrap_or_else(|| h.level_count())
     }
 
     /// Notes that a calculated member's cell is being worked out (in this
@@ -602,178 +663,13 @@ impl<'a> Evaluator<'a> {
         let mut h = rustc_hash::FxHasher::default();
         calc.hash(&mut h);
         coords.hash(&mut h);
-        self.elsewhere.as_ref().map(|e| Arc::as_ptr(&e.cube) as usize).hash(&mut h);
+        self.place().hash(&mut h);
         let key = h.finish();
         if self.evaluating.contains(&key) {
             return None;
         }
         self.evaluating.push(key);
         Some(self.evaluating.len() - 1)
-    }
-
-    /// A cell of the cube a calculated member is worked out in (see
-    /// `Elsewhere`): of the calculated members at the positions that cube
-    /// has, the one of the highest solve order gives it; with none, the
-    /// cube's own cell.
-    pub(super) fn cell_elsewhere(&mut self, coords: &[Mem]) -> Result<V> {
-        let Some(there) = self.elsewhere.as_ref() else { return Ok(V::Empty) };
-        let calc = there
-            .at
-            .iter()
-            .filter_map(|p| match p {
-                Ok(p) => match coords[*p].id {
-                    MId::Calc(c) => Some(c),
-                    MId::Element(_) => None,
-                },
-                Err(_) => None,
-            })
-            .reduce(|a, b| self.outer_calc(a, b));
-        if let Some(c) = calc {
-            return Ok(self.calc_cell(c, coords)?.unwrap_or_else(|| V::Str(RECURSION.into())));
-        }
-        let ids: Vec<ElementId> = there
-            .at
-            .iter()
-            .map(|p| match p {
-                Ok(p) => match coords[*p].id {
-                    MId::Element(e) => e,
-                    MId::Calc(_) => unreachable!("no calculated member is left"),
-                },
-                Err(e) => *e,
-            })
-            .collect();
-        let target = there.cube.clone();
-        self.read_named(&target, ids)
-    }
-
-    /// Whether cells of a cube an expression names may be hidden from the
-    /// user; an error when the user may not read the cube at all (the
-    /// reference server's, as for the cube of a query).
-    pub(super) fn named_cube(&mut self, target: &Arc<Cube>) -> Result<bool> {
-        let at = Arc::as_ptr(target) as usize;
-        if let Some((_, hides)) = self.named_cubes.iter().find(|(p, _)| *p == at) {
-            return Ok(*hides);
-        }
-        if !self.filter.cube_readable(target) {
-            return Err(Error::denied(crate::Denial::NoRead));
-        }
-        let hides = self.filter.hides_cells(target);
-        self.named_cubes.push((at, hides));
-        Ok(hides)
-    }
-
-    /// A cell of a cube by its elements, read once per query (and asked for
-    /// with the others when cells are read ahead).
-    pub(super) fn read_named(&mut self, target: &Arc<Cube>, ids: Vec<ElementId>) -> Result<V> {
-        // A cell the user may not read is empty to an expression, by its
-        // cube's name as by its members alone (see `cell`).
-        if self.named_cube(target)? && self.filter.cell_hidden(target, &ids) {
-            return Ok(V::Empty);
-        }
-        let key = (target.name().to_string(), ids);
-        if let Some(v) = self.foreign.get(&key) {
-            return Ok(v.clone());
-        }
-        if let Some(wanted) = self.collecting.as_mut() {
-            wanted.named.push(key);
-            return Ok(V::Empty);
-        }
-        let v = V::from(self.read_raw(target, &key.1)?);
-        self.foreign.insert(key, v.clone());
-        Ok(v)
-    }
-
-    /// `[cube].(tuple)`: reads a cell of any cube (see `Expr::CubeTuple`).
-    pub(super) fn cube_tuple(&mut self, cube: &str, items: &[Expr], ctx: &[Mem]) -> Result<V> {
-        // (A tuple names its cube: what a member is being worked out in
-        // does not reach into it.)
-        let outer = self.elsewhere.take();
-        let v = self.cube_tuple_cell(cube, items, ctx);
-        self.elsewhere = outer;
-        v
-    }
-
-    pub(super) fn cube_tuple_cell(&mut self, cube: &str, items: &[Expr], ctx: &[Mem]) -> Result<V> {
-        let target = self.model.cube(cube)?.clone();
-        self.named_cube(&target)?;
-        let mut given: Vec<Mem> = Vec::new();
-        for i in items {
-            let v = self.eval(i, ctx, None)?;
-            match v {
-                V::Member(None) => return Ok(V::Empty),
-                other => given.extend(self.to_tuple(other)?),
-            }
-        }
-        // The query's own cube, at a calculated member of the query (named
-        // in the tuple, or the current member of a dimension it leaves
-        // out): the cell of that tuple as it is without the cube's name,
-        // the member's formula worked out there. (Such a cell read empty:
-        // a lookup through `[Version].[x]`, itself `[Locked] + 0`, gave
-        // nothing where the reference server gives the locked amount, and
-        // every member built on it went wrong.)
-        // (By the members' positions in the cube, which the context is
-        // laid out by: looking the dimensions up by name for every tuple
-        // made an ORDER of 2,000 members by such a cell a third slower.)
-        let n = self.dims.len();
-        if self.cube.is_some_and(|c| std::ptr::eq(c, &*target)) && ctx.len() >= n {
-            let mut ids = Vec::with_capacity(n);
-            for (p, current) in ctx[..n].iter().enumerate() {
-                let m = given.iter().rev().find(|m| self.hiers[m.h as usize].pos == Some(p)).unwrap_or(current);
-                match m.id {
-                    MId::Element(e) if m == current || !self.must_meet(*current, *m) => ids.push(e),
-                    // (A calculated member, or a member of another
-                    // hierarchy than the cell's: met.)
-                    MId::Element(_) | MId::Calc(_) => {
-                        let c = self.apply_tuple(ctx, &given);
-                        return self.cell(&c);
-                    }
-                }
-            }
-            return self.read_named(&target, ids);
-        }
-        let tdims = self.model.cube_dimensions(&target)?;
-        let mut ids = Vec::with_capacity(tdims.len());
-        // Another cube, at a calculated member of a dimension it has too:
-        // the member's formula worked out in that cube, the cells it reads
-        // that cube's (the reference server: a difference of two versions
-        // looked up in a cube of rates is the difference of their rates).
-        let mut calculated = false;
-        for d in &tdims {
-            let key = NameKey::new(d.name());
-            let of_dim = |m: &Mem| NameKey::new(self.hiers[m.h as usize].dim.name()) == key;
-            let m = given.iter().rev().find(|m| of_dim(m)).copied().or_else(|| ctx.iter().find(|m| of_dim(m)).copied());
-            let id = match m {
-                Some(Mem { id: MId::Element(e), .. }) => e,
-                Some(_) => {
-                    calculated = true;
-                    0
-                }
-                None => {
-                    let h = names::main_hierarchy(d)?;
-                    h.roots()
-                        .next()
-                        .or_else(|| h.members().next())
-                        .ok_or_else(|| err(format!("dimension '{}' is empty", d.name())))?
-                }
-            };
-            ids.push(id);
-        }
-        if calculated {
-            let at = tdims
-                .iter()
-                .zip(&ids)
-                .map(|(d, id)| {
-                    let key = NameKey::new(d.name());
-                    self.dims.iter().position(|q| NameKey::new(q.name()) == key).ok_or(*id)
-                })
-                .collect();
-            let c = self.apply_tuple(ctx, &given);
-            self.elsewhere = Some(Elsewhere { cube: target, at });
-            let v = self.cell_unmasked(&c);
-            self.elsewhere = None;
-            return v;
-        }
-        self.read_named(&target, ids)
     }
 
     pub(super) fn flag(v: &V) -> Option<String> {
@@ -812,12 +708,18 @@ impl<'a> Evaluator<'a> {
                 // percentage of the set's total.
                 need(3)?;
                 let set = self.eval_set(&args[0], ctx, None)?;
-                let target = Self::num(&self.eval_scalar(&args[1], ctx)?);
-                let mut keyed = Vec::with_capacity(set.len());
-                for t in set {
-                    let c = self.apply_tuple(ctx, &t);
-                    keyed.push((Self::num(&self.eval_scalar(&args[2], &c)?), t));
+                let target = self.number_given(&args[1], ctx, lname, 175)?;
+                // (Texts are in the order of texts, and add nothing to the
+                // total.)
+                let mut keys = Keys::with_capacity(set.len());
+                for t in &set {
+                    let c = self.apply_tuple(ctx, t);
+                    keys.push(self.eval_scalar(&args[2], &c)?);
                 }
+                let has_text = keys.has_text();
+                let amounts = keys.amounts().to_vec();
+                let mut keyed: Vec<(f64, f64, Tuple)> =
+                    keys.into_keys().into_iter().zip(amounts).zip(set).map(|((k, v), t)| (k, v, t)).collect();
                 let top = lname.starts_with("top");
                 if top {
                     keyed.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -825,14 +727,16 @@ impl<'a> Evaluator<'a> {
                     keyed.sort_by(|a, b| a.0.total_cmp(&b.0));
                 }
                 let goal = if lname.ends_with("percent") {
-                    keyed.iter().map(|(v, _)| *v).sum::<f64>() * target / 100.0
+                    keyed.iter().map(|(_, v, _)| *v).sum::<f64>() * target / 100.0
                 } else {
                     target
                 };
                 let mut out = Vec::new();
                 let mut running = 0.0;
-                for (v, t) in keyed {
-                    if (top && running >= goal) || (!top && running >= goal && !out.is_empty()) {
+                // (BOTTOM gives one tuple at the least, except among
+                // texts: a target of nothing is reached without any.)
+                for (_, v, t) in keyed {
+                    if running >= goal && (top || has_text || !out.is_empty()) {
                         break;
                     }
                     running += v;
@@ -844,7 +748,7 @@ impl<'a> Evaluator<'a> {
             // that is not there.
             Func::Periodstodate | Func::Openingperiod | Func::Closingperiod if args.is_empty() => V::Member(None),
             Func::Periodstodate | Func::Openingperiod | Func::Closingperiod => {
-                let lv = self.eval(&args[0], ctx, None)?;
+                let lv = self.eval_level(&args[0], ctx)?;
                 let V::Level(h, depth) = lv else {
                     return Err(err(format!("{}() expects a level", name.to_ascii_uppercase())));
                 };
@@ -855,7 +759,7 @@ impl<'a> Evaluator<'a> {
                     }
                     None => self.current_member(h, ctx),
                 };
-                let Some(m) = m else {
+                let Some(m) = m.filter(|_| depth != NO_LEVEL) else {
                     return Ok(Some(if lname == "periodstodate" { V::Set(vec![]) } else { V::Member(None) }));
                 };
                 if lname == "periodstodate" {
@@ -951,7 +855,7 @@ impl<'a> Evaluator<'a> {
                 need(1)?;
                 let set = self.eval_set(&args[0], ctx, None)?;
                 let level = match args.get(1) {
-                    Some(a) => match self.eval(a, ctx, None)? {
+                    Some(a) => match self.eval_level(a, ctx)? {
                         V::Level(_, d) => Some(d),
                         _ => None,
                     },
@@ -1029,9 +933,8 @@ impl<'a> Evaluator<'a> {
             Func::Nametoset => {
                 need(1)?;
                 let s = Self::text(&self.eval_scalar(&args[0], ctx)?);
-                let e = crate::mdx::parser::parse_expression(&s)
-                    .map_err(|e| Error::MdxRuntime(format!("NAMETOSET: {e}")))?;
-                match self.eval(&e, ctx, None)? {
+                let runtime = |e: Error| Error::MdxRuntime(format!("NAMETOSET: {e}"));
+                match self.with_parsed(&s, |me, e| me.eval(e, ctx, None)).map_err(runtime)?? {
                     V::Member(Some(m)) => V::Set(self.secure(vec![vec![m]], limit)),
                     V::Member(None) => V::Set(vec![]),
                     _ => return Err(err("NAMETOSET() expects a member name")),
@@ -1039,10 +942,10 @@ impl<'a> Evaluator<'a> {
             }
             Func::Isgeneration => {
                 need(2)?;
-                let v = self.eval(&args[0], ctx, None)?;
-                let n = Self::num(&self.eval_scalar(&args[1], ctx)?) as i64;
+                let m = self.member_asked(&args[0], ctx)?;
+                let n = self.number_given(&args[1], ctx, "ISGENERATION", 345)? as i64;
                 // Generations count from the leaves (0).
-                V::Bool(self.to_member(v)?.is_some_and(|m| self.generation(m) as i64 == n))
+                V::Bool(m.is_some_and(|m| self.generation(m) as i64 == n))
             }
             Func::Distinctcount => {
                 // Distinct tuples (like the reference server, without
@@ -1065,7 +968,8 @@ impl<'a> Evaluator<'a> {
                         Some(e) => self.eval_scalar(e, &c)?,
                         None => self.cell(&c)?,
                     };
-                    if !matches!(y, V::Empty) && !matches!(x, V::Empty) {
+                    // (A text is no number: left out as an empty one is.)
+                    if [&y, &x].iter().all(|v| !matches!(v, V::Empty | V::Str(_))) {
                         pairs.push((Self::num(&y), Self::num(&x)));
                     }
                 }
@@ -1136,7 +1040,7 @@ impl<'a> Evaluator<'a> {
                 // set is. (A member counting the items of a set of 20,000
                 // over a threshold filtered the set again in each of 100
                 // cells: 0.76 s.)
-                let shared = match self.kept_set(&args[0], Some(&args[1]), 30, ctx, limit)? {
+                let shared = match self.kept_set(&args[0], Some(&args[1]), FILTER, ctx, limit)? {
                     Kept::Done(out) => return Ok(V::Set(self.secure(out, limit))),
                     Kept::Compute(key, set) => Some((key, set)),
                     Kept::Not => None,
@@ -1160,7 +1064,7 @@ impl<'a> Evaluator<'a> {
                     if limit.is_some() {
                         key = None;
                     }
-                    let pred = args[1].clone();
+                    let before = self.taken_empty.get();
                     let mut out = Vec::new();
                     // (Where in the set the tuples that pass are: what is kept.)
                     let mut passed: Vec<u32> = Vec::new();
@@ -1180,14 +1084,15 @@ impl<'a> Evaluator<'a> {
                     while at < end && upto.is_none_or(|l| out.len() < l) {
                         let part = &set[at..end.min(at.saturating_add(step))];
                         if cond.is_none() {
-                            self.prefetch_for(part, ctx, |me, c| me.eval_scalar(&pred, c).map(|_| ()))?;
+                            self.prefetch_for(part, ctx, |me, c| me.eval_scalar(&args[1], c).map(|_| ()))?;
                         }
                         for (i, t) in part.iter().enumerate() {
                             if upto.is_some_and(|l| out.len() >= l) {
                                 break;
                             }
                             let c = self.apply_tuple(ctx, t);
-                            if Self::truthy(&self.eval_scalar(&args[1], &c)?) {
+                            let passes = self.eval_scalar(&args[1], &c);
+                            if Self::truthy(&self.keep_hidden(key.as_ref().map(|(k, _)| k), passes)?) {
                                 out.push(t.clone());
                                 passed.push((at + i) as u32);
                             }
@@ -1195,41 +1100,38 @@ impl<'a> Evaluator<'a> {
                         at += part.len();
                         step = step.saturating_mul(4);
                     }
-                    if let (Some(k), Some(l), None) = (firsts, upto, &self.collecting) {
+                    // (Not where a hidden cell was taken as empty: these are
+                    // no formula's.)
+                    let told = self.taken_empty.get() > before;
+                    if let (Some(k), Some(l), None, false) = (firsts, upto, &self.collecting, told) {
                         self.limited.insert(k, (set.clone(), Arc::new(out.clone()), out.len() < l));
                     }
-                    self.keep_set(key, &passed);
+                    self.keep_set(key, &passed, before);
                     return Ok(V::Set(self.secure(out, limit)));
                 }
                 // (Under a limit the set is asked for as far as is needed:
                 // see `pull_first`.)
                 let mut ask = self.pull_first(&args[0], limit);
                 let mut set = self.eval_set(&args[0], ctx, ask)?;
-                let pred = args[1].clone();
                 // (Under a limit, cells are read ahead as the tuples are
                 // reached: see below.)
                 if cond.is_none() && limit.is_none() {
-                    self.prefetch_for(&set, ctx, |me, c| me.eval_scalar(&pred, c).map(|_| ()))?;
+                    self.prefetch_for(&set, ctx, |me, c| me.eval_scalar(&args[1], c).map(|_| ()))?;
                 }
                 // A condition on one hierarchy's current member alone (or on
-                // none) is asked once per member of it. (A filter of 100
-                // sides by 3,000 items on the side's region asked 300,000
-                // times: 0.41 s.)
+                // none) is asked once per member that may be it: the one the
+                // tuple has of the dimension, whichever hierarchy it is of
+                // (see `current_member`), and every time for a tuple that
+                // has several. (A filter of 100 sides by 3,000 items on the
+                // side's region asked 300,000 times: 0.41 s.)
                 let by: Option<Option<u16>> = match &cond {
                     _ if self.opts.cell_by_cell => None,
                     None => None,
                     Some(None) => Some(None),
-                    Some(Some(parts)) => {
-                        let current = Expr::Method {
-                            target: Box::new(Expr::Id(parts.clone())),
-                            name: "CurrentMember".into(),
-                            args: None,
-                        };
-                        match self.eval(&current, ctx, None) {
-                            Ok(V::Member(Some(m))) => Some(Some(m.h)),
-                            _ => None,
-                        }
-                    }
+                    Some(Some(parts)) => match self.eval(&Expr::Id(parts.clone()), ctx, None) {
+                        Ok(V::Hier(h)) => Some(Some(h)),
+                        _ => None,
+                    },
                 };
                 let mut asked: HashMap<Option<Mem>, bool> = HashMap::default();
                 // (While cells are noted nothing passes: the cells of the
@@ -1248,10 +1150,18 @@ impl<'a> Evaluator<'a> {
                         if limit.is_some() && cond.is_none() && i == ahead {
                             ahead = set.len().min(i.saturating_add(step));
                             step = step.saturating_mul(4);
-                            self.prefetch_for(&set[i..ahead], ctx, |me, c| me.eval_scalar(&pred, c).map(|_| ()))?;
+                            self.prefetch_for(&set[i..ahead], ctx, |me, c| me.eval_scalar(&args[1], c).map(|_| ()))?;
                         }
                         let t = t.clone();
-                        let key = by.map(|h| h.and_then(|h| t.iter().find(|m| m.h == h).copied()));
+                        let key = match by {
+                            Some(Some(h)) => {
+                                let mut may_be = t.iter().filter(|m| self.same_dimension(m.h, h));
+                                let one = may_be.next().copied();
+                                may_be.next().is_none().then_some(one)
+                            }
+                            Some(None) => Some(None),
+                            None => None,
+                        };
                         let pass = match key.and_then(|k| asked.get(&k).copied()) {
                             Some(p) => p,
                             None => {
@@ -1279,22 +1189,22 @@ impl<'a> Evaluator<'a> {
             }
             Func::Head => {
                 need(1)?;
-                let n = self.count_or_one(args.get(1), ctx)?;
+                let n = self.count_or_one(args.get(1), ctx, lname)?;
                 let n = limit.map_or(n, |l| l.min(n));
                 V::Set(self.eval_set(&args[0], ctx, Some(n))?)
             }
             Func::Tail => {
                 need(1)?;
-                let n = self.count_or_one(args.get(1), ctx)?;
+                let n = self.count_or_one(args.get(1), ctx, lname)?;
                 let s = self.set_to_read(&args[0], ctx)?;
                 let start = s.len().saturating_sub(n);
                 V::Set(self.secure(s[start..].to_vec(), limit))
             }
             Func::Subset => {
                 need(2)?;
-                let start = Self::num(&self.eval_scalar(&args[1], ctx)?);
+                let start = self.number_given(&args[1], ctx, "SUBSET", 306)?;
                 let count = match args.get(2) {
-                    Some(a) => Some(place_asked(Self::num(&self.eval_scalar(a, ctx)?), "SUBSET", 305)?),
+                    Some(a) => Some(place_asked(self.number_given(a, ctx, "SUBSET", 306)?, "SUBSET", 305)?),
                     None => None,
                 };
                 // (Before the first there is nothing.)
@@ -1333,17 +1243,18 @@ impl<'a> Evaluator<'a> {
                     Kept::Compute(key, set) => (key, SetRead::Shared(set)),
                     Kept::Not => (None, SetRead::Own(self.eval_set(&args[0], ctx, None)?)),
                 };
-                let key_expr = args[1].clone();
-                if member_condition(&key_expr).is_none() {
-                    self.prefetch_for(&set, ctx, |me, c| me.eval_scalar(&key_expr, c).map(|_| ()))?;
+                let before = self.taken_empty.get();
+                if member_condition(&args[1]).is_none() {
+                    self.prefetch_for(&set, ctx, |me, c| me.eval_scalar(&args[1], c).map(|_| ()))?;
                 }
                 let mut values = Vec::with_capacity(set.len());
                 for t in set.iter() {
                     let c = self.apply_tuple(ctx, t);
-                    values.push(self.eval_scalar(&args[1], &c)?);
+                    let v = self.eval_scalar(&args[1], &c);
+                    values.push(self.keep_hidden(key.as_ref().map(|(k, _)| k), v)?);
                 }
                 let cmp = |a: &V, b: &V| {
-                    let o = compare(a, b, false).unwrap_or(std::cmp::Ordering::Equal);
+                    let o = keys::sort_order(a, b);
                     if desc {
                         o.reverse()
                     } else {
@@ -1351,13 +1262,14 @@ impl<'a> Evaluator<'a> {
                     }
                 };
                 let places = if hierarchical {
-                    self.order_hierarchically(&set, values, &key_expr, ctx, desc)?
+                    self.order_hierarchically(&set, values, &args[1], ctx, desc)?
                 } else {
+                    let values = keys::one_kind(values);
                     let mut places: Vec<u32> = (0..set.len() as u32).collect();
                     places.sort_by(|a, b| cmp(&values[*a as usize], &values[*b as usize]));
                     places
                 };
-                self.keep_set(key, &places);
+                self.keep_set(key, &places, before);
                 // (All of them where elements are hidden from the user:
                 // they go before the limit counts.)
                 let upto = if self.secured { places.len() } else { limit.unwrap_or(places.len()) };
@@ -1365,7 +1277,8 @@ impl<'a> Evaluator<'a> {
             }
             Func::Topcount | Func::Bottomcount => {
                 need(2)?;
-                let n = place_asked(Self::num(&self.eval_scalar(&args[1], ctx)?), &lname.to_ascii_uppercase(), 174)?;
+                let function = lname.to_ascii_uppercase();
+                let n = place_asked(self.number_given(&args[1], ctx, &function, 173)?, &function, 174)?;
                 // Without a value to order by: the first n as they come
                 // for the top, the last n, the last first, for the bottom
                 // (the reference server; they were ordered by the cell
@@ -1392,20 +1305,12 @@ impl<'a> Evaluator<'a> {
                         Kept::Compute(key, set) => (key, SetRead::Shared(set)),
                         Kept::Not => (None, SetRead::Own(self.eval_set(&args[0], ctx, None)?)),
                     };
-                let value_expr = args.get(2).cloned();
-                self.prefetch_for(&set, ctx, |me, c| match &value_expr {
-                    Some(e) => me.eval_scalar(e, c).map(|_| ()),
-                    None => me.cell(c).map(|_| ()),
-                })?;
-                let mut values = Vec::with_capacity(set.len());
-                for t in set.iter() {
-                    let c = self.apply_tuple(ctx, t);
-                    let v = match args.get(2) {
-                        Some(e) => self.eval_scalar(e, &c)?,
-                        None => self.cell(&c)?,
-                    };
-                    values.push(Self::num(&v));
-                }
+                let before = self.taken_empty.get();
+                self.prefetch_for(&set, ctx, |me, c| me.eval_scalar(&args[2], c).map(|_| ()))?;
+                // (Texts as `Order` puts them, not by the number written
+                // in them.)
+                let values = self.rank_keys(&set, &args[2], ctx);
+                let values = self.keep_hidden(key.as_ref().map(|(k, _)| k), values)?;
                 // The tuples' places in order of their values, equal ones
                 // as they stand in the set. (The tuples were sorted, a
                 // copy of a set held elsewhere, and the result copied again
@@ -1424,7 +1329,7 @@ impl<'a> Evaluator<'a> {
                     places.truncate(n);
                 }
                 places.sort_unstable_by(by);
-                self.keep_set(key, &places);
+                self.keep_set(key, &places, before);
                 V::Set(self.secure(placed(set, &places, n), limit))
             }
             Func::Hierarchize => {
@@ -1681,10 +1586,18 @@ impl<'a> Evaluator<'a> {
                 let mut flag = "SELF_BEFORE_AFTER".to_string();
                 let mut depth_arg: Option<V> = None;
                 for a in &args[1..] {
-                    let v = self.eval(a, ctx, None)?;
+                    let v = self.eval_level(a, ctx)?;
                     match v {
+                        V::Level(_, NO_LEVEL) => return Ok(V::Set(Vec::new())),
                         V::Flag(f) => flag = f,
-                        V::Str(s) => flag = s.to_ascii_uppercase(),
+                        V::Str(s) => {
+                            flag = s.to_ascii_uppercase();
+                            // (Any other text was passed over, a distance
+                            // written as one too.)
+                            if !DESCENDANTS_FLAGS.contains(&flag.as_str()) {
+                                return Err(no_number("DESCENDANTS", 168));
+                            }
+                        }
                         V::Empty => {}
                         other => depth_arg = Some(other),
                     }
@@ -1712,11 +1625,11 @@ impl<'a> Evaluator<'a> {
                 need(2)?;
                 let m = self.eval(&args[0], ctx, None)?;
                 let Some(m) = self.to_member(m)? else { return Ok(V::Member(None)) };
-                let v = self.eval(&args[1], ctx, None)?;
+                let v = self.eval_level(&args[1], ctx)?;
                 let target = match v {
                     V::Level(_, d) => d,
                     // (Above the root there is nothing.)
-                    other => match self.mdepth(m).checked_sub(Self::num(&other) as u32) {
+                    other => match self.mdepth(m).checked_sub(number_of(&other, "ANCESTOR", 163)? as u32) {
                         Some(target) => target,
                         None if lname == "ancestor" => return Ok(V::Member(None)),
                         None => return Ok(V::Set(vec![])),
@@ -1776,7 +1689,7 @@ impl<'a> Evaluator<'a> {
                 need(3)?;
                 let set = self.eval_set(&args[0], ctx, None)?;
                 let targets = self.first_members(&args[1], ctx)?;
-                let n = Self::num(&self.eval_scalar(&args[2], ctx)?).max(0.0) as usize;
+                let n = self.number_given(&args[2], ctx, lname, 130)?.max(0.0) as usize;
                 let top = lname.ends_with("top");
                 let mut out = Vec::new();
                 for t in set {
@@ -1791,10 +1704,10 @@ impl<'a> Evaluator<'a> {
             Func::Drilldownleveltop | Func::Drilldownlevelbottom => {
                 need(2)?;
                 let set = self.eval_set(&args[0], ctx, None)?;
-                let n = Self::num(&self.eval_scalar(&args[1], ctx)?).max(0.0) as usize;
+                let n = self.number_given(&args[1], ctx, lname, 122)?.max(0.0) as usize;
                 let level = match args.get(2) {
                     Some(Expr::Null) | None => None,
-                    Some(a) => match self.eval(a, ctx, None)? {
+                    Some(a) => match self.eval_level(a, ctx)? {
                         V::Level(_, d) => Some(d),
                         _ => None,
                     },
@@ -1863,7 +1776,7 @@ impl<'a> Evaluator<'a> {
             }
             Func::Lastperiods => {
                 need(1)?;
-                let n = Self::num(&self.eval_scalar(&args[0], ctx)?) as i64;
+                let n = self.number_given(&args[0], ctx, "LASTPERIODS", 310)? as i64;
                 let m = match args.get(1) {
                     Some(a) => {
                         let v = self.eval(a, ctx, None)?;
@@ -1883,9 +1796,9 @@ impl<'a> Evaluator<'a> {
             }
             Func::Parallelperiod if args.is_empty() => V::Member(None),
             Func::Parallelperiod => {
-                let lv = self.eval(&args[0], ctx, None)?;
+                let lv = self.eval_level(&args[0], ctx)?;
                 let n = match args.get(1) {
-                    Some(a) => Self::num(&self.eval_scalar(a, ctx)?) as i64,
+                    Some(a) => self.number_given(a, ctx, "PARALLELPERIOD", 312)? as i64,
                     None => 1,
                 };
                 let m = match args.get(2) {
@@ -1935,11 +1848,8 @@ impl<'a> Evaluator<'a> {
                 let mut set = self.eval_set(&args[0], ctx, ask)?;
                 let mut levels = Vec::new();
                 for a in &args[1..] {
-                    levels.push(place_asked(
-                        Self::num(&self.eval_scalar(a, ctx)?),
-                        &crate::compat::FILTER_BY_LEVEL.to_ascii_uppercase(),
-                        191,
-                    )? as u32);
+                    let function = crate::compat::FILTER_BY_LEVEL.to_ascii_uppercase();
+                    levels.push(place_asked(self.number_given(a, ctx, &function, 191)?, &function, 191)? as u32);
                 }
                 let s = loop {
                     let got = set.len();
@@ -1970,7 +1880,10 @@ impl<'a> Evaluator<'a> {
                 for t in set {
                     let Some(m) = t.first() else { continue };
                     let text = match &attr {
-                        Some(a) => self.text_to_match(*m, a)?,
+                        Some(a) => {
+                            self.told_of_parent(*m, a)?;
+                            self.text_to_match(*m, a)?
+                        }
                         None => self.member_name(*m),
                     };
                     if !text.is_empty() && pattern.matches(&text) {
@@ -1982,7 +1895,7 @@ impl<'a> Evaluator<'a> {
             // The member at an index (from 0) of a member or a tuple.
             Func::ExtMember => {
                 need(2)?;
-                let i = Self::num(&self.eval_scalar(&args[1], ctx)?);
+                let i = self.number_given(&args[1], ctx, lname, 349)?;
                 let t: Tuple = match self.eval(&args[0], ctx, None)? {
                     V::Member(Some(m)) => vec![m],
                     V::Member(None) | V::Empty => vec![],
@@ -2023,24 +1936,27 @@ impl<'a> Evaluator<'a> {
                     format!("{cube}.({text})")
                 };
                 let runtime = |e: Error| Error::MdxRuntime(format!("LOOKUPCUBE: {e}"));
-                let e = crate::mdx::parser::parse_expression(&src).map_err(runtime)?;
-                self.eval_scalar(&e, ctx).map_err(runtime)?
+                self.with_parsed(&src, |me, e| me.eval_scalar(e, ctx)).and_then(|v| v).map_err(runtime)?
             }
             Func::Strtoset | Func::Strtomember | Func::Strtotuple => {
                 need(1)?;
                 let s = Self::text(&self.eval_scalar(&args[0], ctx)?);
                 // Failures inside the string are runtime errors (the reference server code 248).
                 let runtime = |e: Error| Error::MdxRuntime(format!("{}: {e}", name.to_ascii_uppercase()));
-                let e = crate::mdx::parser::parse_expression(&s).map_err(runtime)?;
-                match self.eval(&e, ctx, limit).map_err(runtime)? {
+                let (v, element) = self
+                    .with_parsed(&s, |me, e| {
+                        let v = me.eval(e, ctx, limit)?;
+                        let nobodys = func == Func::Strtomember && matches!(v, V::Member(None));
+                        Ok((v, nobodys && me.names_an_element(e)?))
+                    })
+                    .and_then(|v| v)
+                    .map_err(runtime)?;
+                match v {
                     // (Text that names no member is an error, not nothing.)
                     // (One that is hidden from the caller is none, as a member
                     // named in the query is; as one that is not there where
                     // unknown members are concealed.)
-                    V::Member(None)
-                        if func == Func::Strtomember
-                            && (self.opts.conceal_unknown_members || !self.names_an_element(&e)?) =>
-                    {
+                    V::Member(None) if func == Func::Strtomember && (self.opts.conceal_unknown_members || !element) => {
                         return Err(runtime(Error::not_found("Member", s.clone())))
                     }
                     v => v,
@@ -2060,7 +1976,7 @@ impl<'a> Evaluator<'a> {
                 for a in args {
                     // (A cell without text is empty; a text of none is a
                     // text.)
-                    let found = self.eval(a, ctx, None)?;
+                    let found = self.eval_read(a, ctx)?;
                     let cell = matches!(found, V::Member(_) | V::Tuple(_));
                     let v = self.scalar(found, ctx)?;
                     if !(matches!(v, V::Empty) || cell && Self::is_empty(&v)) {
@@ -2096,20 +2012,24 @@ impl<'a> Evaluator<'a> {
                     _ => 5,
                 };
                 let key = self.aggregate_key(&set, args.get(1), tag, ctx);
-                if let Some(v) = self.kept_aggregate(&key) {
+                if let Some(v) = self.kept_aggregate(&key)? {
                     return Ok(v);
                 }
+                let before = self.taken_empty.get();
                 let mut vals = Vec::new();
                 for t in set.iter() {
                     let c = self.apply_tuple(ctx, t);
                     let v = match args.get(1) {
-                        Some(e) if lname != "count" => self.eval_scalar(e, &c)?,
-                        _ => self.cell(&c)?,
+                        Some(e) if lname != "count" => self.eval_scalar(e, &c),
+                        _ => self.cell(&c),
                     };
+                    let v = self.keep_hidden(key.as_ref(), v)?;
                     // (An empty string is an empty cell: `Count(set,
                     // EXCLUDEEMPTY)` over a string measure counted every
                     // tuple.)
-                    let empty = if lname == "count" { Self::is_empty(&v) } else { matches!(v, V::Empty) };
+                    // (Text is no number, whatever is written in it: left
+                    // out, as on the reference server.)
+                    let empty = if lname == "count" { Self::is_empty(&v) } else { matches!(v, V::Empty | V::Str(_)) };
                     if !empty {
                         vals.push(Self::num(&v));
                     }
@@ -2122,7 +2042,7 @@ impl<'a> Evaluator<'a> {
                     "max" => V::Num(vals.iter().copied().fold(f64::NEG_INFINITY, f64::max)),
                     _ => V::Num(vals.iter().sum()),
                 };
-                self.keep_aggregate(key, &set, &v);
+                self.keep_aggregate(key, &set, &v, before);
                 v
             }
             Func::Median
@@ -2148,18 +2068,23 @@ impl<'a> Evaluator<'a> {
                     _ => 44,
                 };
                 let key = self.aggregate_key(&set, args.get(1), tag, ctx);
-                if let Some(v) = self.kept_aggregate(&key) {
+                if let Some(v) = self.kept_aggregate(&key)? {
                     return Ok(v);
                 }
+                let before = self.taken_empty.get();
                 let mut vals = Vec::new();
                 for t in set.iter() {
                     let c = self.apply_tuple(ctx, t);
                     let v = match args.get(1) {
-                        Some(e) => self.eval_scalar(e, &c)?,
-                        None => self.cell(&c)?,
+                        Some(e) => self.eval_scalar(e, &c),
+                        None => self.cell(&c),
                     };
-                    // (An empty cell counts as 0, as on the reference server.)
-                    vals.push(Self::num(&v));
+                    let v = self.keep_hidden(key.as_ref(), v)?;
+                    // (An empty cell counts as 0, as on the reference
+                    // server; a text is no number and is left out.)
+                    if !matches!(v, V::Str(_)) {
+                        vals.push(Self::num(&v));
+                    }
                 }
                 let n = vals.len() as f64;
                 let population = matches!(lname, "stdevp" | "stddevp" | "varp" | "variancep");
@@ -2177,37 +2102,34 @@ impl<'a> Evaluator<'a> {
                     let var = ss / if population { n } else { n - 1.0 };
                     V::Num(if lname.starts_with("std") { var.sqrt() } else { var })
                 };
-                self.keep_aggregate(key, &set, &v);
+                self.keep_aggregate(key, &set, &v, before);
                 v
             }
             Func::Isleaf => {
                 need(1)?;
-                let m = self.eval(&args[0], ctx, None)?;
-                V::Bool(self.to_member(m)?.is_some_and(|m| self.children(m).is_empty()))
+                V::Bool(self.member_asked(&args[0], ctx)?.is_some_and(|m| self.children(m).is_empty()))
             }
             Func::Isancestor => {
                 need(2)?;
-                let a = self.eval(&args[0], ctx, None)?;
-                let b = self.eval(&args[1], ctx, None)?;
-                V::Bool(match (self.to_member(a)?, self.to_member(b)?) {
+                V::Bool(match (self.member_asked(&args[0], ctx)?, self.member_asked(&args[1], ctx)?) {
                     (Some(a), Some(b)) => self.is_ancestor(a, b),
                     _ => false,
                 })
             }
             Func::Issibling => {
                 need(2)?;
-                let a = self.eval(&args[0], ctx, None)?;
-                let b = self.eval(&args[1], ctx, None)?;
                 // (A member is a sibling of itself, as on the reference server.)
-                V::Bool(match (self.to_member(a)?, self.to_member(b)?) {
+                V::Bool(match (self.member_asked(&args[0], ctx)?, self.member_asked(&args[1], ctx)?) {
                     (Some(a), Some(b)) => a.same_element(&b) || self.siblings(a).contains(&b),
                     _ => false,
                 })
             }
             Func::Rank => {
                 need(2)?;
-                let t = self.eval(&args[0], ctx, None)?;
-                let t = self.to_tuple(t)?;
+                let t = match self.eval_hiding(&args[0], ctx, None)? {
+                    (v, true) if Self::is_nowhere(&v) => return self.hidden_cell(),
+                    (v, _) => self.to_tuple(v)?,
+                };
                 let set = self.set_to_read(&args[1], ctx)?;
                 if let SetRead::Shared(shared) = &set {
                     if let Some(r) = self.ranked(shared.clone(), args.get(2), ctx, &t)? {
@@ -2218,26 +2140,18 @@ impl<'a> Evaluator<'a> {
                     None => V::Num(set.iter().position(|x| *x == t).map_or(0.0, |p| (p + 1) as f64)),
                     Some(e) => {
                         // Rank by value, descending; ties share a rank.
-                        if !set.contains(&t) {
-                            return Ok(V::Num(0.0));
-                        }
-                        let c = self.apply_tuple(ctx, &t);
-                        let own = Self::num(&self.eval_scalar(e, &c)?);
-                        let mut higher = 0;
-                        for x in set.iter() {
-                            let c = self.apply_tuple(ctx, x);
-                            if Self::num(&self.eval_scalar(e, &c)?) > own {
-                                higher += 1;
-                            }
-                        }
-                        V::Num((higher + 1) as f64)
+                        let Some(own) = set.iter().position(|x| *x == t) else { return Ok(V::Num(0.0)) };
+                        let keys = self.rank_keys(&set, e, ctx)?;
+                        V::Num((keys.iter().filter(|k| **k > keys[own]).count() + 1) as f64)
                     }
                 }
             }
             Func::Membertostr | Func::Tupletostr => {
                 need(1)?;
-                let v = self.eval(&args[0], ctx, None)?;
-                V::Str(self.tuple_text(&self.to_tuple(v)?))
+                match self.eval_hiding(&args[0], ctx, None)? {
+                    (v, true) if Self::is_nowhere(&v) => return self.hidden_cell(),
+                    (v, _) => V::Str(self.tuple_text(&self.to_tuple(v)?)),
+                }
             }
             Func::Settostr => {
                 need(1)?;
@@ -2281,15 +2195,15 @@ impl<'a> Evaluator<'a> {
             Func::Left | Func::Right => {
                 need(2)?;
                 let s: Vec<char> = Self::text(&self.eval_scalar(&args[0], ctx)?).chars().collect();
-                let n = (Self::num(&self.eval_scalar(&args[1], ctx)?).max(0.0) as usize).min(s.len());
+                let n = (self.number_given(&args[1], ctx, lname, 391)?.max(0.0) as usize).min(s.len());
                 V::Str(if lname == "left" { s[..n].iter().collect() } else { s[s.len() - n..].iter().collect() })
             }
             Func::Mid => {
                 need(2)?;
                 let s: Vec<char> = Self::text(&self.eval_scalar(&args[0], ctx)?).chars().collect();
-                let start = (Self::num(&self.eval_scalar(&args[1], ctx)?).max(1.0) as usize - 1).min(s.len());
+                let start = (self.number_given(&args[1], ctx, "MID", 391)?.max(1.0) as usize - 1).min(s.len());
                 let len = match args.get(2) {
-                    Some(a) => Self::num(&self.eval_scalar(a, ctx)?).max(0.0) as usize,
+                    Some(a) => self.number_given(a, ctx, "MID", 391)?.max(0.0) as usize,
                     None => s.len(),
                 };
                 V::Str(s[start..start.saturating_add(len).min(s.len())].iter().collect())
@@ -2299,10 +2213,7 @@ impl<'a> Evaluator<'a> {
                 // (From a place on, where one is named.)
                 let (start, rest) = match args.len() {
                     0..=2 => (1.0, args),
-                    _ => match self.eval_scalar(&args[0], ctx)? {
-                        V::Str(_) => return Err(Error::invalid("INSTR: Incorrect parameter type(s) (rte 143)")),
-                        start => (Self::num(&start), &args[1..]),
-                    },
+                    _ => (self.number_given(&args[0], ctx, "INSTR", 143)?, &args[1..]),
                 };
                 if start < 1.0 {
                     return Err(Error::invalid("INSTR: Start position must be greater than zero (rte 144)"));
@@ -2321,8 +2232,7 @@ impl<'a> Evaluator<'a> {
                 need(1)?;
                 let text = Self::text(&self.eval_scalar(&args[0], ctx)?);
                 let wrong = || Error::invalid("STRTOVALUE: Error in value expression: \"\"  (rte 336)");
-                let e = crate::mdx::parser::parse_expression(&text).map_err(|_| wrong())?;
-                match self.eval_scalar(&e, ctx) {
+                match self.with_parsed(&text, |me, e| me.eval_scalar(e, ctx)).map_err(|_| wrong())? {
                     Err(Error::Invalid(_) | Error::MdxRuntime(_) | Error::NotFound { .. }) => return Err(wrong()),
                     done => done?,
                 }
@@ -2359,6 +2269,23 @@ pub(super) fn all_different(tuples: &[Tuple]) -> bool {
         }
         _ => false,
     })
+}
+
+/// The texts `Descendants` takes for a flag, as the words themselves.
+const DESCENDANTS_FLAGS: [&str; 8] =
+    ["SELF", "AFTER", "BEFORE", "BEFORE_AND_AFTER", "SELF_AND_AFTER", "SELF_AND_BEFORE", "SELF_BEFORE_AFTER", "LEAVES"];
+
+/// A text given where a function takes a number.
+fn no_number(function: &str, code: u32) -> Error {
+    Error::invalid(format!("{}: Incorrect parameter type(s) (rte {code})", function.to_ascii_uppercase()))
+}
+
+/// The number a function is given, no text whatever is written in it.
+fn number_of(v: &V, function: &str, code: u32) -> Result<f64> {
+    match v {
+        V::Str(_) => Err(no_number(function, code)),
+        v => Ok(Evaluator::num(v)),
+    }
 }
 
 /// A place or a count a function is given: one below 0 is an error of the

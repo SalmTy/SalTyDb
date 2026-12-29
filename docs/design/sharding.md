@@ -544,7 +544,9 @@ node left on another release stays out of the cluster until it runs the same one
 ## S2 implementation notes
 
 * Peer protocol: length-prefixed CBOR frames over TCP, wire-version and shared-secret handshake, pooled
-  connections. Messages: `Execute` (transaction on the catalog or a shard owner), `ReadCells`,
+  connections. Messages: `Execute` (transaction on the catalog or a shard owner), `ReadCells`
+  (`ReadCellsTelling` for a right a rule gives: each cell with whether it rests on one that has no
+  value), `ReadTotal` (a cell at a total made for a query, told likewise where a right reads it),
   `ExecuteMdx` (pushdown), lock and two-phase-commit messages, and the Raft messages of each
   consensus group (the catalog is a Raft group of its own; transactions over several shards
   commit by two-phase commit: a shard's prepare carries the transaction's cells as one frame

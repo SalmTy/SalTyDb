@@ -11,6 +11,7 @@ pub(crate) mod kept;
 mod preds;
 pub(crate) mod stored;
 mod support;
+mod totals;
 
 pub(in crate::rules) use expand::*;
 pub(in crate::rules) use inter::*;
@@ -18,6 +19,7 @@ pub(in crate::rules) use kept::*;
 pub(in crate::rules) use preds::*;
 pub(in crate::rules) use stored::*;
 pub(in crate::rules) use support::*;
+pub(in crate::rules) use totals::*;
 
 /// Leaf cells in `region` that may be non-zero: stored cells plus what the
 /// leaf statements can produce. `None` when unbounded (a region dimension
@@ -47,15 +49,20 @@ pub(super) fn nonzero_keys(
     let keep = compiled.is_none() || cacheable(stamp);
     let t = std::time::Instant::now();
     let parts = region_parts(region);
+    // (What can lead to a cell without a value is another question of the
+    // same region: see `undefined`.)
+    let doubting = doubting();
+    let other = if doubting { DOUBT_KEYS } else { 0 };
     let key = NzKey {
         // The cube instance, not its name: databases may share cube names.
         cube: cube.instance() as usize,
-        generation: match compiled {
-            Some(c) => rules_structure(model, cube, c),
-            None => crate::model::structure_stamp(dims),
-        },
+        generation: other
+            ^ match compiled {
+                Some(c) => rules_structure(model, cube, c),
+                None => crate::model::structure_stamp(dims),
+            },
         stamp,
-        region: region_fingerprint(&parts),
+        region: other ^ region_fingerprint(&parts),
         dense,
     };
     stats::bump(|s| s.ns_fingerprint += t.elapsed().as_nanos() as u64);
@@ -104,7 +111,7 @@ pub(super) fn nonzero_keys(
             NZ_CACHE.write().insert(key, out.clone());
             return Ok(out);
         }
-        if IN_PROGRESS.with(|p| p.borrow().is_empty()) {
+        if !doubting && IN_PROGRESS.with(|p| p.borrow().is_empty()) {
             versions = data_versions(model, cube, compiled);
             if let Some(now) = &versions {
                 if let Some(out) = updated_set(model, cube, compiled, dims, region, &key, now)? {
@@ -299,6 +306,9 @@ pub(super) fn nonzero_keys_uncached(
     depth: u32,
     dense: bool,
 ) -> Result<Option<KeySet>> {
+    if let Some(doubts) = doubts_followed() {
+        return doubtful_keys(model, cube, compiled, dims, region, depth, &doubts);
+    }
     let delta = delta_mode();
     if depth > 16 {
         // (Not bounded; when bringing a set up to date, nothing to add.)

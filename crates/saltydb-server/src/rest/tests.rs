@@ -238,11 +238,8 @@ fn backend_decorators_forward_sandbox_and_session_subsets() {
     }
 
     let mut stub = Stub { model: Arc::new(Model::default()) };
-    let subsets = vec![(
-        "D".to_string(),
-        "D".to_string(),
-        saltydb_core::dimension::Subset { name: "S".into(), elements: vec!["a".into()], expression: None },
-    )];
+    let subset = saltydb_core::dimension::Subset { name: "S".into(), elements: vec!["a".into()], expression: None };
+    let subsets = Arc::new(vec![("D".to_string(), "D".to_string(), Arc::new(subset))]);
     let mut in_session = InSession { inner: &mut stub, subsets: subsets.clone(), seen: std::cell::RefCell::new(None) };
     let mut sandboxed = Sandboxed { inner: &mut in_session, owner: "u1".into(), name: "sb".into() };
     // Sandboxed wrapping InSession must still expose session_subsets.
@@ -254,6 +251,7 @@ fn backend_decorators_forward_sandbox_and_session_subsets() {
         inner: &mut sandboxed,
         principal: saltydb_core::security::Principal::new("u1".into(), Vec::new(), false).into(),
         fresh: true,
+        svc: None,
     };
     assert_eq!(secured.sandbox(), Some(("u1".into(), "sb".into())));
     assert_eq!(secured.session_subsets().len(), 1);

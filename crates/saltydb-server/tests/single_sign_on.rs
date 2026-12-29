@@ -1002,3 +1002,135 @@ fn a_token_does_not_make_the_configured_administrator() {
     let a = send(&base, &configured, "POST", "Groups", json!({ "Name": GROUP }));
     assert_eq!(a.status, 201, "{}", a.text);
 }
+
+/// A session opened by a provider's token and gone on with by its cookie
+/// alone: the groups the token named stay with it, those of the database
+/// are the user's at each request, and it ends with the token, with the
+/// user's being disabled, and once the user has a password (the user is
+/// the database's own then).
+#[test]
+fn a_session_of_a_token_goes_on_as_the_token_would() {
+    let authority = Authority::start();
+    let key = rsa("s", true);
+    let all = providers();
+    let p = all.iter().find(|p| p.name == "Okta").unwrap();
+    let jwks_url = authority.publish_provider(p.issuer, p.jwks_path, std::slice::from_ref(&key.jwk));
+    let site = Site::start(SecurityMode::Mixed, oauth_for(p, jwks_url), &[GROUP, "stored"]);
+    let sign = |groups: &[&str], exp: Option<u64>| {
+        let mut claims = (p.claims)(p, groups);
+        if let Some(exp) = exp {
+            claims["iat"] = json!(exp - 3600);
+            claims["nbf"] = json!(exp - 3600);
+            claims["exp"] = json!(exp);
+        }
+        token(Algorithm::RS256, &key, &claims)
+    };
+    let open = |headers: &[(&str, &str)]| {
+        let r = http::send("GET", &format!("{}/Configuration", site.base), headers, None).unwrap();
+        (r.code(), r.header("Set-Cookie").map(|c| c.split(';').next().unwrap().to_string()))
+    };
+    let session = |auth: &str| open(&[("Authorization", auth)]).1.expect("a session");
+    // Whether the session is one still, and its user in a group that
+    // reads the dimension (every group made here does).
+    let reads = |cookie: &str| {
+        let url = format!("{}/Dimensions('{DIMENSION}')?$select=Name", site.base);
+        match http::send("GET", &url, &[("Cookie", cookie)], None).unwrap().code() {
+            200 => Some(true),
+            404 => Some(false),
+            401 => None,
+            other => panic!("status {other}"),
+        }
+    };
+    let user = format!("Users('{}')", p.account);
+    let set = |body: Value| {
+        let a = site.as_admin("PATCH", &user, body);
+        assert!(a.status < 300, "{} {}", a.status, a.text);
+    };
+    let stored = |names: &[&str]| {
+        let binds: Vec<String> = names.iter().map(|g| format!("Groups('{g}')")).collect();
+        set(json!({ "Groups@odata.bind": binds }));
+    };
+    let with = session(&sign(&[GROUP], None));
+    let without = session(&sign(&[], None));
+    assert_eq!((reads(&with), reads(&without)), (Some(true), Some(false)));
+    stored(&["stored"]);
+    assert_eq!((reads(&with), reads(&without)), (Some(true), Some(true)), "a group given");
+    stored(&[]);
+    assert_eq!(reads(&without), Some(false), "a group taken away");
+    assert_eq!(reads(&with), Some(true), "the token's own group is kept");
+    // So are they by the tokens themselves, each sent again and again: the
+    // groups one names are nobody else's, nor kept for the next of the user.
+    let by = |token: &str| {
+        let url = format!("{}/Dimensions('{DIMENSION}')?$select=Name", site.base);
+        http::send("GET", &url, &[("Authorization", token)], None).unwrap().code()
+    };
+    let (naming, bare) = (sign(&[GROUP], None), sign(&[], None));
+    for given in [&["stored"][..], &[], &["stored"], &[]] {
+        stored(given);
+        for n in 0..3 {
+            let open = if given.is_empty() { 404 } else { 200 };
+            assert_eq!((by(&naming), by(&bare)), (200, open), "{given:?}, request {n}");
+            assert_eq!((reads(&with), reads(&without)), (Some(true), Some(open == 200)), "{given:?}, request {n}");
+        }
+    }
+    // A group gone is the token's no longer.
+    assert_eq!(site.as_admin("DELETE", &format!("Groups('{GROUP}')"), Value::Null).status, 204);
+    assert_eq!(reads(&with), Some(false));
+
+    // The token's end is its session's, unless a later token is given.
+    let end = now() - 50;
+    let brief = session(&sign(&[], Some(end)));
+    let renewed = session(&sign(&["none"], Some(end)));
+    let later = sign(&[], Some(now() + 3000));
+    assert_eq!(open(&[("Cookie", &renewed), ("Authorization", &later)]), (200, None), "the same session");
+    while now() <= end + 61 {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    assert_eq!(reads(&brief), None, "the session outlives its token");
+    assert_eq!(reads(&renewed), Some(false), "gone on with by the later one");
+
+    set(json!({ "Enabled": false }));
+    assert_eq!(reads(&with), None, "disabled");
+    set(json!({ "Enabled": true }));
+    let last = session(&sign(&["none"], None));
+    set(json!({ "Password": "Pier-Lamp-7741" }));
+    assert_eq!(reads(&last), None, "the database's own user now");
+}
+
+/// Whoever manages security, signed in with a provider's token: among the
+/// users of a group the token gives them they find themselves, beside those
+/// the database has in it and in the order of the users; to an
+/// administrator, who is given none, they are not in it.
+#[test]
+fn a_group_a_token_gives_has_the_user_who_asks_too() {
+    let authority = Authority::start();
+    let key = rsa("m", true);
+    let all = providers();
+    let p = all.iter().find(|p| p.name == "Okta").unwrap();
+    let jwks_url = authority.publish_provider(p.issuer, p.jwks_path, std::slice::from_ref(&key.jwk));
+    let site = Site::start(SecurityMode::Mixed, oauth_for(p, jwks_url), &[GROUP]);
+    let auth = token(Algorithm::RS256, &key, &(p.claims)(p, &[GROUP]));
+    let ok = |a: Answer| {
+        assert!(a.status < 300, "{} {}", a.status, a.text);
+        a.json()
+    };
+    let user = |name: &str| {
+        let groups = json!([format!("Groups('{GROUP}')")]);
+        ok(site.as_admin("POST", "Users", json!({ "Name": name, "Groups@odata.bind": groups })));
+    };
+    user("before");
+    ok(site.as_admin("POST", "Users", json!({ "Name": p.account, "Groups@odata.bind": ["Groups('SecurityAdmin')"] })));
+    user("after");
+    let names = |v: &Value| -> Vec<String> {
+        v.as_array().unwrap().iter().map(|u| u["Name"].as_str().unwrap().to_string()).collect()
+    };
+    let ask = |auth: &str, path: &str| ok(send(&site.base, auth, "GET", path, Value::Null));
+    for _ in 0..3 {
+        for (auth, want) in [(&auth, vec!["before", p.account, "after"]), (&site.admin, vec!["before", "after"])] {
+            assert_eq!(names(&ask(auth, &format!("Groups('{GROUP}')/Users"))["value"]), want);
+            let all = ask(auth, "Groups?$expand=Users($select=Name)");
+            let group = all["value"].as_array().unwrap().iter().find(|g| g["Name"] == GROUP).unwrap();
+            assert_eq!(names(&group["Users"]), want);
+        }
+    }
+}

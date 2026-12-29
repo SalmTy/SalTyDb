@@ -22,12 +22,23 @@ use super::*;
 ///   of a consensus entry as one of a write, a batch or a piece, and the
 ///   cells of a prepared transaction as one frame at their ids (a name a
 ///   position a cell before).
-/// * 4: the members of a group with the entry that made them so (its
-///   voters alone before), a group's change of members with the asking
-///   node's catalog position, the nodes another one knows, a node asked for its number and given one,
-///   the end of a node's log of the catalog with the cubes it knows owned, since
-///   where in its shard's log a write's transaction owns each cube, and in the
-///   handshake the number of which cluster the connection is for.
+/// * 4, of messages: the members of a group with the entry that made them so
+///   (its voters alone before), a group's change of members with the asking
+///   node's catalog position, the nodes another one knows, a node asked for
+///   its number and given one, the end of a node's log of the catalog with
+///   the cubes it knows owned, since where in its shard's log a write's
+///   transaction owns each cube, and in the handshake the number of which
+///   cluster the connection is for; cells read for a right, each told
+///   whether it rests on a cell that has no value (`ReadCellsTelling`,
+///   answered `CellsToldAt`), and a cell at totals made for a query
+///   (`ReadTotal`, answered `CellsAt`, or `CellsToldAt` where it is read
+///   for a right).
+///
+///   Not a message, but a reason of its own to keep the nodes of releases
+///   before it out: what a new cube of attributes gives the groups is worked
+///   out by each node as it applies the change, and from this version on one
+///   of the users or of the groups gives none a right (every group had
+///   `WRITE`). Nodes of both would have had different rights.
 pub(super) const WIRE_VERSION: u32 = 4;
 
 /// What a connection between nodes begins with, before the version. (Read

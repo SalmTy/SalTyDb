@@ -43,16 +43,33 @@ pub trait MemberFilter: Send + Sync {
     fn restricts_dimension(&self, _dimension: &str) -> bool {
         self.restricts_elements()
     }
+    /// The first element of a hierarchy the user may see, a root before any
+    /// other: where a cell is read whose place names nothing of the
+    /// dimension.
+    fn first_visible(&self, d: &Dimension, h: &Hierarchy) -> Option<ElementId> {
+        let seen = |e: &ElementId| self.visible(d.name(), h.name(), *e);
+        h.roots().find(seen).or_else(|| h.members().find(seen))
+    }
     /// The requesting user's private subset of that name (it takes
     /// precedence over a public subset with the same name).
-    fn private_subset(&self, _dimension: &str, _hierarchy: &str, _name: &str) -> Option<crate::dimension::Subset> {
+    fn private_subset(&self, _dimension: &str, _hierarchy: &str, _name: &str) -> Option<Arc<crate::dimension::Subset>> {
         None
     }
-    /// Whether the user may read `cube` at all: asked for a cube an
-    /// expression names (`[cube].(tuple)`, `LookupCube`), which need not
+    /// Whether the user may read cells of `cube` at all (the cube and each
+    /// of its dimensions): asked for a cube an expression names (`[cube].(tuple)`, `LookupCube`), which need not
     /// be the one the query is of.
     fn cube_readable(&self, _cube: &Cube) -> bool {
         true
+    }
+    /// Whether the user may read `dimension` at all: asked for one an
+    /// expression names, which need not be of the query's cube.
+    fn dimension_readable(&self, _dimension: &str) -> bool {
+        true
+    }
+    /// How many levels of a hierarchy have a member the user may read, down
+    /// to the deepest that has one (`None`: nothing of it is hidden).
+    fn deepest_level(&self, _dimension: &Dimension, _hierarchy: &Hierarchy) -> Option<u32> {
+        None
     }
     /// Whether cells of `cube` may be hidden from the user (cell security).
     fn hides_cells(&self, _cube: &Cube) -> bool {
@@ -68,12 +85,15 @@ pub trait MemberFilter: Send + Sync {
     fn user(&self) -> &str {
         ""
     }
-    /// Whether the user may not read a cell of `cube`. Such a cell is
-    /// empty to every expression of a query (a filter's condition, the
-    /// value a set is ordered or cut by, a calculated member's formula).
+    /// Whether the user may not read a cell of `cube`. It is shown without
+    /// a value, and a formula that reads it gives nothing; where a set is
+    /// made by values (a condition, an order, a cut) it counts as empty.
     fn cell_hidden(&self, _cube: &Cube, _coords: &[ElementId]) -> bool {
         false
     }
+    /// Many cells `cell_hidden` is about to be asked about, a cell at a
+    /// time: what the answers take of other nodes is asked for together.
+    fn ask_ahead(&self, _cube: &Cube, _cells: &mut dyn Iterator<Item = &[ElementId]>) {}
 }
 
 /// The server's other databases, for `[database].[cube].(tuple)`.
@@ -90,8 +110,6 @@ pub struct ForeignCube {
     pub filter: Box<dyn MemberFilter>,
     /// Where its cells are read (`None`: from the model).
     pub source: Option<Arc<dyn CellSource + Send + Sync>>,
-    /// Whether the caller may read a cell (`None`: every cell).
-    pub readable: Option<Box<dyn Fn(&Model, &Cube, &[ElementId]) -> bool + Send + Sync>>,
 }
 
 /// Where cell values come from (a database reads other nodes' shards
@@ -103,16 +121,15 @@ pub trait CellSource: Sync {
     /// another node).
     fn read_cells(&self, model: &Model, cube: &Cube, coords: crate::places::Places) -> Result<Vec<CellValue>>;
 
-    /// A cell at totals made for the query (see `rules::read_total`), or
-    /// `None` where the source cannot work it out here (the cube's cells
-    /// are another node's): the totals' members are then summed.
+    /// A cell at totals made for the query (see `rules::read_total`), from
+    /// the node that has the cube's cells.
     fn read_total(
         &self,
         model: &Model,
         cube: &Cube,
         coords: &[ElementId],
         totals: &crate::rules::Totals,
-    ) -> Result<Option<CellValue>>;
+    ) -> Result<CellValue>;
 
     /// [`Self::read_cells`] over borrowed addresses (a source that reads
     /// locally needs no copy of them).
@@ -313,6 +330,9 @@ const RECURSION: &str = "#error (recursion)";
 struct Elsewhere {
     cube: Arc<Cube>,
     at: Vec<std::result::Result<usize, ElementId>>,
+    /// The positions of that cube at which the row's members of several
+    /// hierarchies meet, of a dimension the query's cube does not have.
+    met: Vec<(usize, Arc<Meet>)>,
 }
 
 impl Mem {
@@ -322,6 +342,13 @@ impl Mem {
 
     fn calc(h: u16, c: u32) -> Mem {
         Mem { h, id: MId::Calc(c), via: NO_VIA }
+    }
+
+    fn element(&self) -> Option<ElementId> {
+        match self.id {
+            MId::Element(e) => Some(e),
+            MId::Calc(_) => None,
+        }
     }
 
     fn same_element(&self, o: &Mem) -> bool {
@@ -655,9 +682,9 @@ struct HInfo {
     at: usize,
     /// Position of the dimension in the cube, if it is a cube dimension.
     pos: Option<usize>,
-    /// Context slot (after the cube positions) for hierarchies outside the
-    /// cube, so `CurrentMember` works for them too.
-    slot: Option<usize>,
+    /// The first hierarchy of the same dimension the query has met: the
+    /// same for all the hierarchies of a dimension, and for them alone.
+    first: u16,
 }
 
 /// Members of several hierarchies of one dimension in one cell: the cell
@@ -673,9 +700,36 @@ struct Meet {
     /// The leaves under every one of them, each with the product of its
     /// weights under them.
     leaves: Vec<(ElementId, f64)>,
-    /// The leaves as a set (of the first part's hierarchy), when every
-    /// weight is 1: read as one total.
-    set: Option<Arc<Vec<Tuple>>>,
+    /// The leaves as one total of the cube, each by its weight (see
+    /// `rules::Total`): the leaf itself where one of the members is that
+    /// leaf, a consolidation of them otherwise.
+    total: crate::rules::Total,
+}
+
+impl Meet {
+    /// The element of one member alone (see `Evaluator::placed`): its own
+    /// cell.
+    fn alone(&self) -> Option<ElementId> {
+        match self.parts[..] {
+            [Mem { id: MId::Element(e), .. }] => Some(e),
+            _ => None,
+        }
+    }
+
+    /// The elements whose cells of `cube` say who may read the cell: the
+    /// leaf where there is one, else the members that meet. (A sum of
+    /// attributes, which no other total of the cube shows, by its leaves
+    /// too: see `Evaluator::at_hidden_leaf`.)
+    fn stands_at(&self, cube: &Cube) -> Vec<ElementId> {
+        let parts = self.parts.iter().filter_map(|m| m.element());
+        match self.leaves[..] {
+            [(leaf, _)] if self.parts.len() > 1 => vec![leaf],
+            _ if self.parts.len() > 1 && cube.attribute_dimension().is_some() => {
+                parts.chain(self.leaves.iter().map(|(leaf, _)| *leaf)).collect()
+            }
+            _ => parts.collect(),
+        }
+    }
 }
 
 struct Calc {
@@ -692,10 +746,14 @@ struct Calc {
     format: Option<String>,
 }
 
+mod cubes;
 mod display;
+mod hiding;
+mod keys;
 mod names;
 mod result;
 mod values;
+use keys::Keys;
 pub use result::*;
 
 mod memory;
@@ -717,10 +775,18 @@ pub struct Evaluator<'a> {
     rules_kind: Option<(bool, bool)>,
     hiers: Vec<HInfo>,
     calcs: Vec<Calc>,
-    set_exprs: HashMap<NameKey, Expr>,
+    set_exprs: HashMap<NameKey, Arc<Expr>>,
     /// The query's sets (`WITH SET`) worked out so far: each once, as the
     /// user may see it, and shared by everything that refers to it.
     sets: HashMap<NameKey, Arc<Vec<Tuple>>>,
+    /// The dynamic subsets worked out so far, the same way, by their
+    /// expressions and whether unknown members were nothing in them (see
+    /// `dynamic_set`).
+    subset_sets: HashMap<(String, bool), Arc<Vec<Tuple>>>,
+    /// The expressions of texts that a `KeptKey` names (see `with_parsed`).
+    parsed: HashMap<String, Vec<Arc<Expr>>>,
+    /// How many `KeptKey`s were made.
+    keys_made: u64,
     /// Sets written out in the query that are the same wherever they are
     /// evaluated (see [`Self::inline_set`]), by what they are written as.
     inline_sets: HashMap<u64, Vec<(Expr, InlineSet)>>,
@@ -738,8 +804,6 @@ pub struct Evaluator<'a> {
     /// tuple is one stored cell, and those that hold nothing were not
     /// listed), not a superset to be tested cell by cell.
     sparse_exact: bool,
-    /// Hierarchy of each context slot after the cube positions.
-    extra_slots: Vec<u16>,
     /// The hierarchies the starts of paths were found to name, by the
     /// names as written (see `resolve_hierarchy`).
     named_hiers: Vec<NamedHier>,
@@ -751,6 +815,8 @@ pub struct Evaluator<'a> {
     foreign: HashMap<(String, Vec<ElementId>), V>,
     /// Elements may be hidden from the user (see `hidden`).
     secured: bool,
+    /// They were not known to be when the query began: see `hier_index`.
+    pub(super) secured_late: bool,
     /// Whether an element a query named or reached is hidden from the user,
     /// by hierarchy and element (asked once).
     hidden_seen: HashMap<(u16, ElementId), bool>,
@@ -778,14 +844,17 @@ pub struct Evaluator<'a> {
     /// The dynamic subsets being worked out, outermost first, the same way.
     making_subsets: Vec<(u16, NameKey)>,
     /// The members made for members of several hierarchies (see `Meet`),
-    /// by their parts in the order of their hierarchies.
+    /// by their parts in the order they came: a hierarchy that is none of
+    /// theirs reads the last of them (see `current_member`), so that the
+    /// same members in another order are another meeting. (The one made
+    /// first stood for both, and a row's answer hung on the rows before it.)
     meets: HashMap<Vec<Mem>, Mem>,
     /// The default member at each position of the cube, once asked for:
     /// what a context holds where the query has put nothing.
     defaults: Vec<Mem>,
-    /// Whether the default member at each position of the cube holds every
-    /// leaf of its dimension once, where it was asked (see `placed`).
-    covers: HashMap<usize, bool>,
+    /// Whether the default member of a dimension holds every leaf of it
+    /// once, where it was asked (see `placed`), by its first hierarchy.
+    covers: HashMap<u16, bool>,
     /// What the query holds (see `memory`).
     holding: memory::Holding,
     /// The hierarchy the axes of the grid being worked out put at each
@@ -803,7 +872,8 @@ pub struct Evaluator<'a> {
     /// a kept one), and the rank tables of `Rank` over one, by the set,
     /// the value expression and the context the set's tuples do not replace
     /// (see `Evaluator::kept_key`); the set is held so that its address
-    /// is not used again. A share of the sum over 20 groups summed the 20
+    /// is not used again (the expression: see `with_parsed`). A share of
+    /// the sum over 20 groups summed the 20
     /// at each of 40,000 cells; a rank among 2,000 evaluated the 2,000
     /// values at each of 2,000 rows.
     kept_aggregates: HashMap<KeptKey, (Arc<Vec<Tuple>>, V)>,
@@ -837,12 +907,38 @@ pub struct Evaluator<'a> {
     /// or first child of a leaf, the parent of a root, an item past the
     /// end): see `eval_axes`.
     missing_member: std::cell::Cell<bool>,
+    /// What is being evaluated met an element hidden from the user: named,
+    /// reached from another, or left out of a set (see `eval_hiding`).
+    met_hidden: std::cell::Cell<bool>,
+    /// The kept sets, by their addresses, hidden elements were left out of.
+    cut_sets: rustc_hash::FxHashSet<usize>,
+    /// How often outside a formula a cell hidden from the user was taken as
+    /// an empty one, or a question about a hidden member answered no.
+    taken_empty: std::cell::Cell<u64>,
+    /// The kept sets, by their addresses, that were made so (see `met_set`).
+    guessed_sets: rustc_hash::FxHashSet<usize>,
+    /// A value is being worked out, not the members of an axis or a set
+    /// (see `default_named`).
+    in_value: bool,
+    /// The formula of a calculated member is being worked out: a cell in
+    /// it that is hidden from the user ends it (see `hidden_cell`).
+    in_formula: bool,
+    /// Whether the error on its way is that one.
+    hid: bool,
+    /// Functions over a set that is the same everywhere which read a hidden
+    /// cell, by their keys (see `keep_hidden`, `mark`).
+    hidden_at: std::collections::HashSet<KeptKey>,
 }
 
 /// See `Evaluator::kept_aggregates`: the set's and the expression's
-/// addresses, the function, and the context with the set's hierarchies set
-/// to its first tuple.
-type KeptKey = (usize, usize, u8, Vec<Mem>);
+/// addresses, the function, the place it is worked out in, and the context
+/// with the set's hierarchies set to its first tuple.
+type KeptKey = (usize, usize, u8, Option<Place>, Vec<Mem>);
+
+/// What tells one `Elsewhere` from another: the cube, what is at its
+/// positions, and the members that meet there (held by the query, so by
+/// their addresses).
+type Place = (usize, Vec<std::result::Result<usize, ElementId>>, Vec<(usize, usize)>);
 
 /// Most cells of calculated members one query keeps; past it, the rest
 /// are worked out again where they are asked for again (memory audit 16).
@@ -851,6 +947,9 @@ const CELL_MEMO: usize = 1 << 20;
 /// Most tuples one query keeps of set functions' results over sets that
 /// are the same everywhere; past it, they are computed again.
 pub(super) const KEPT_TUPLES: usize = 1 << 21;
+
+/// The function of a filter's `KeptKey`.
+const FILTER: u8 = 30;
 
 /// What `Evaluator::kept_set` found.
 enum Kept {
@@ -893,6 +992,7 @@ impl<'a> Evaluator<'a> {
         ev.dims = model.cube_dimensions(cube)?;
         ev.cube = Some(cube);
         ev.masks = filter.hides_cells(cube);
+        ev.secured |= ev.dims.iter().any(|d| filter.restricts_dimension(d.name()));
         Ok(ev)
     }
 
@@ -910,19 +1010,22 @@ impl<'a> Evaluator<'a> {
             calcs: Vec::new(),
             set_exprs: HashMap::default(),
             sets: HashMap::default(),
+            subset_sets: HashMap::default(),
+            parsed: HashMap::default(),
+            keys_made: 0,
             inline_sets: HashMap::default(),
             levels: Default::default(),
             occurrences: Default::default(),
             cache: Default::default(),
             depth: 0,
             sparse_exact: false,
-            extra_slots: Vec::new(),
             named_hiers: Vec::new(),
             lenient_members: false,
             source: None,
             foreign: HashMap::default(),
             named_cubes: Vec::new(),
             secured: filter.restricts_elements(),
+            secured_late: false,
             hidden_seen: HashMap::default(),
             hidden_ids: Default::default(),
             prefetched: Default::default(),
@@ -948,6 +1051,14 @@ impl<'a> Evaluator<'a> {
             limited: Default::default(),
             distinct: HashMap::default(),
             missing_member: std::cell::Cell::new(false),
+            met_hidden: std::cell::Cell::new(false),
+            cut_sets: Default::default(),
+            taken_empty: std::cell::Cell::new(0),
+            guessed_sets: Default::default(),
+            in_value: false,
+            in_formula: false,
+            hid: false,
+            hidden_at: Default::default(),
         }
     }
 
@@ -993,14 +1104,21 @@ impl<'a> Evaluator<'a> {
         let pos = self.dims.iter().position(|d| names_equal(d.name(), dim.name()));
         let at = dim.hierarchy_position(hier).expect("hierarchy checked by caller");
         let name = dim.hierarchy_at(at).expect("hierarchy checked by caller").name().to_string();
-        let slot = if pos.is_none() {
-            self.extra_slots.push(self.hiers.len() as u16);
-            Some(self.dims.len() + self.extra_slots.len() - 1)
-        } else {
-            None
-        };
-        self.hiers.push(HInfo { dim: dim.clone(), hier: name, at, pos, slot });
+        let first = self.hiers.iter().position(|h| names_equal(h.dim.name(), dim.name())).unwrap_or(self.hiers.len());
+        // (The users, of whom an ordinary one sees themselves alone also in a
+        // model without element security. How much of a set is asked for was
+        // decided as if nothing were hidden: see `worked_out`.)
+        if !self.secured && self.filter.restricts_dimension(dim.name()) {
+            self.secured = true;
+            self.secured_late = true;
+        }
+        self.hiers.push(HInfo { dim: dim.clone(), hier: name, at, pos, first: first as u16 });
         (self.hiers.len() - 1) as u16
+    }
+
+    /// Whether two hierarchies are of one dimension.
+    fn same_dimension(&self, a: u16, b: u16) -> bool {
+        self.hiers[a as usize].first == self.hiers[b as usize].first
     }
 
     fn h(&self, h: u16) -> &Hierarchy {
@@ -1033,6 +1151,10 @@ impl<'a> Evaluator<'a> {
     /// dimension's default hierarchy (the reference server behavior).
     fn default_member(&mut self, pos: usize) -> Result<Mem> {
         let dim = self.dims[pos].clone();
+        self.default_of(&dim)
+    }
+
+    fn default_of(&mut self, dim: &Arc<Dimension>) -> Result<Mem> {
         // (One emptied has none: the first of a hierarchy that has.)
         let hname = dim
             .default_hierarchy()
@@ -1041,7 +1163,7 @@ impl<'a> Evaluator<'a> {
             .or_else(|| dim.hierarchies().next())
             .map(|h| h.name().to_string())
             .ok_or_else(|| err(format!("dimension '{}' has no hierarchy", dim.name())))?;
-        let h = self.hier_index(&dim, &hname);
+        let h = self.hier_index(dim, &hname);
         self.first_root(h).ok_or_else(|| err(format!("hierarchy '{}' is empty", hname)))
     }
 
@@ -1091,6 +1213,11 @@ impl<'a> Evaluator<'a> {
         self.hiers.iter().filter(|h| h.pos == Some(p)).count() > 1
     }
 
+    /// Whether `m` is the default member at a position of the cube.
+    fn is_default(&self, p: usize, m: Mem) -> bool {
+        self.defaults.get(p).is_some_and(|d| d.same_element(&m))
+    }
+
     /// Whether `m`, put where a context holds `base`, meets it instead of
     /// taking its place: both are elements (or `base` is such a meeting
     /// already), of different hierarchies, and `base` was put there by the
@@ -1129,40 +1256,43 @@ impl<'a> Evaluator<'a> {
     /// the two are the same.)
     fn placed(&mut self, m: Mem) -> Mem {
         let Some(p) = self.hiers[m.h as usize].pos else { return m };
-        if !self.several_at(p) || self.defaults.get(p).is_none_or(|d| d.h != m.h || d.id != m.id) {
+        if !self.is_default(p, m) || !self.several_at(p) {
             return m;
         }
-        let covers = match self.covers.get(&p) {
-            Some(covers) => *covers,
-            None => {
-                let covers = match m.id {
-                    MId::Element(e) => {
-                        let dim = &self.dims[p];
-                        let under = dim.leaf_weights(e);
-                        let leaves = (0..dim.id_capacity() as ElementId)
-                            .filter(|e| dim.element(*e).is_some() && dim.element_type(*e).is_leaf())
-                            .count();
-                        under.len() == leaves && under.iter().all(|(_, w)| w == 1.0)
-                    }
-                    MId::Calc(_) => true,
-                };
-                self.covers.insert(p, covers);
-                covers
-            }
-        };
-        if covers {
+        if self.holds_every_leaf(m) {
             m
         } else {
             self.meeting(vec![m])
         }
     }
 
+    /// Whether the default member of a dimension holds every leaf of it
+    /// once. (It is everyone's default member that a row is read without:
+    /// a user from whom that one is hidden has another, and what the cells
+    /// of the rows that name it are must not depend on who asks.)
+    fn holds_every_leaf(&mut self, default: Mem) -> bool {
+        let MId::Element(e) = default.id else { return true };
+        if self.secured && self.first_root_of(default.h) != Some(default) {
+            return false;
+        }
+        let hi = &self.hiers[default.h as usize];
+        if let Some(covers) = self.covers.get(&hi.first) {
+            return *covers;
+        }
+        let dim = &hi.dim;
+        let under = dim.leaf_weights(e);
+        let leaves = (0..dim.id_capacity() as ElementId)
+            .filter(|e| dim.element(*e).is_some() && dim.element_type(*e).is_leaf())
+            .count();
+        let covers = under.len() == leaves && under.iter().all(|(_, w)| w == 1.0);
+        self.covers.insert(hi.first, covers);
+        covers
+    }
+
     /// The member that stands for `parts`, members of as many hierarchies.
     fn meeting(&mut self, parts: Vec<Mem>) -> Mem {
         let last = *parts.last().expect("a member at least");
-        let mut key = parts.clone();
-        key.sort_by_key(|x| x.h);
-        if let Some(made) = self.meets.get(&key) {
+        if let Some(made) = self.meets.get(&parts) {
             return *made;
         }
         let dim = self.hiers[last.h as usize].dim.clone();
@@ -1178,14 +1308,12 @@ impl<'a> Evaluator<'a> {
             }
         }
         leaves.retain(|(_, w)| *w != 0.0);
-        let h = parts[0].h;
-        let set = leaves
-            .iter()
-            .all(|(_, w)| *w == 1.0)
-            .then(|| Arc::new(leaves.iter().map(|(l, _)| vec![Mem::el(h, *l)]).collect()));
+        let of: Vec<ElementId> = parts.iter().filter_map(|m| m.element()).collect();
+        let total = crate::rules::Total::met(&of, &leaves);
         let name = parts.iter().map(|x| self.member_name(*x)).collect::<Vec<_>>().join(" & ");
+        let key = parts.clone();
         self.calcs.push(Calc {
-            meet: Some(Arc::new(Meet { parts, leaves, set })),
+            meet: Some(Arc::new(Meet { parts, leaves, total })),
             parent: None,
             h: last.h,
             name,
@@ -1201,10 +1329,14 @@ impl<'a> Evaluator<'a> {
     }
 
     /// The cell of members of several hierarchies (see `Meet`): the total
-    /// of the leaves under all of them, worked out as a total of the cube
-    /// is (its rules apply); leaf by leaf where the leaves have weights.
+    /// of the leaves under all of them, each by its weights, worked out as
+    /// a total of the cube is (its rules apply).
     fn meet_value(&mut self, meet: &Meet, coords: &[Mem]) -> Result<V> {
-        let h = meet.parts[0].h;
+        let Some(cube) = self.cube else { return Ok(V::Empty) };
+        if self.at_hidden_leaf(cube, meet) {
+            return self.hidden_cell();
+        }
+        let Some(h) = meet.parts.first().map(|m| m.h) else { return Ok(V::Empty) };
         let Some(p) = self.hiers[h as usize].pos else { return Ok(V::Empty) };
         // One member alone (see `placed`): its own cell.
         if let [one] = meet.parts.as_slice() {
@@ -1217,17 +1349,23 @@ impl<'a> Evaluator<'a> {
             c[p] = Mem::el(h, leaf);
             c
         };
-        match (meet.leaves.as_slice(), &meet.set) {
-            ([], _) => return Ok(V::Empty),
+        match meet.leaves.as_slice() {
+            [] => return Ok(V::Empty),
             // One leaf: its cell, text too.
-            ([(leaf, w)], _) if *w == 1.0 => return self.cell_unmasked(&at(*leaf)),
-            (_, Some(set)) => {
-                if let Some(v) = self.aggregate_cell(set, coords)? {
-                    return Ok(v);
-                }
-            }
+            [(leaf, w)] if *w == 1.0 => return self.cell_unmasked(&at(*leaf)),
             _ => {}
         }
+        // (Not read ahead: it is read as one cell.)
+        if self.collecting.is_some() {
+            return Ok(V::Empty);
+        }
+        let mut totals = vec![None; self.dims.len()];
+        totals[p] = Some(meet.total.clone());
+        if let Some(v) = self.total_at(totals, false, coords)? {
+            return Ok(v);
+        }
+        // Beside a calculated member worked out within it (of the lowest
+        // solve order there is): leaf by leaf.
         let mut sum = 0.0;
         for (n, (leaf, w)) in meet.leaves.iter().enumerate() {
             crate::cancel::check_every(n, 1024)?;
@@ -1244,7 +1382,11 @@ impl<'a> Evaluator<'a> {
             return self.meet_value(&meet, coords);
         }
         let expr = self.calcs[c as usize].expr.clone();
-        match crate::with_stack(|| self.eval_scalar(&expr, coords)) {
+        let in_formula = std::mem::replace(&mut self.in_formula, true);
+        let v = crate::with_stack(|| self.eval_scalar(&expr, coords));
+        self.in_formula = in_formula;
+        match v {
+            Err(e) if self.hid => Err(e),
             // What is wrong with one cell is what that cell says: the query
             // is answered.
             Err(e) => match cell_error(&e) {
@@ -1341,8 +1483,14 @@ impl<'a> Evaluator<'a> {
     fn secure(&self, set: Vec<Tuple>, limit: Option<usize>) -> Vec<Tuple> {
         // (Nobody's elements are hidden from an administrator: the set as
         // it is, not asked about member by member.)
-        let mut out: Vec<Tuple> =
-            if self.secured { set.into_iter().filter(|t| t.iter().all(|m| self.visible(*m))).collect() } else { set };
+        let mut out = set;
+        if self.secured {
+            let all = out.len();
+            out.retain(|t| t.iter().all(|m| self.visible(*m)));
+            if out.len() < all {
+                self.met_hidden.set(true);
+            }
+        }
         if let Some(l) = limit {
             out.truncate(l);
         }
@@ -1351,22 +1499,29 @@ impl<'a> Evaluator<'a> {
 
     // ----- cells -----
 
-    /// A cell's value as an expression of the query reads it: a cell the
-    /// user may not read (cell security) is empty. (It was read as it is:
-    /// a filter on a hidden cell's value, a `TopCount` by it or a
-    /// calculated member over it told the user what the cell holds. The
-    /// reference server reads such a cell as empty.)
+    /// A cell's value as an expression of the query reads it. A formula
+    /// that reads a cell the user may not read (cell security) gives
+    /// nothing (see `hidden_cell`); a condition or an order of an axis
+    /// takes it as empty. (Read as it is, it was told by a filter on its
+    /// value, a `TopCount` by it or a calculated member over it.)
     fn cell(&mut self, coords: &[Mem]) -> Result<V> {
         let v = self.cell_unmasked(coords)?;
-        if self.masks && !matches!(v, V::Empty) {
-            let ids = element_ids(&coords[..self.dims.len().min(coords.len())]);
-            if let (Some(ids), Some(cube)) = (ids, self.cube) {
-                if self.filter.cell_hidden(cube, &ids) {
-                    return Ok(V::Empty);
-                }
-            }
+        // (A cell of another cube was asked about there: see `met_cell`.)
+        // (Whatever it holds: a formula that went on over an empty one, or
+        // read a figure or a set an axis had made of it, told the user
+        // which are. Only an axis's cells being noted need no asking.)
+        let noted = self.collecting.is_some() && !self.in_formula;
+        if self.masks && !noted && self.elsewhere.is_none() && self.cell_masked(coords) {
+            return self.hidden_cell();
         }
         Ok(v)
+    }
+
+    /// Where a calculated member is worked out: `None` in the query's cube.
+    fn place(&self) -> Option<Place> {
+        let e = self.elsewhere.as_ref()?;
+        let met = e.met.iter().map(|(p, meet)| (*p, Arc::as_ptr(meet) as usize)).collect();
+        Some((Arc::as_ptr(&e.cube) as usize, e.at.clone(), met))
     }
 
     /// Of two calculated members a cell names (`a` of the earlier dimension
@@ -1382,11 +1537,36 @@ impl<'a> Evaluator<'a> {
         }
     }
 
+    /// What of a context a cell is worked out from: a member at each
+    /// position of the cube, and for a calculated member's formula the
+    /// default members the row has too (see `apply_tuple`).
+    fn cell_context<'c>(&self, coords: &'c [Mem]) -> std::borrow::Cow<'c, [Mem]> {
+        let (cell, rest) = coords.split_at(self.dims.len().min(coords.len()));
+        let named = |m: &&Mem| self.hiers[m.h as usize].pos.is_some();
+        if !rest.iter().any(|m| named(&m)) || !cell.iter().any(|m| matches!(m.id, MId::Calc(_))) {
+            return cell.into();
+        }
+        cell.iter().chain(rest.iter().filter(named)).copied().collect()
+    }
+
     /// A cell's value as it is, whoever asks (see `cell`): for what the
     /// query's grid shows (the server blanks what the user may not read)
     /// and for which tuples zero suppression keeps.
     fn cell_unmasked(&mut self, coords: &[Mem]) -> Result<V> {
-        let coords = &coords[..self.dims.len().min(coords.len())];
+        match self.cell_worked_out(coords) {
+            // (A calculated member whose formula reads a hidden cell: it is
+            // one to what reads it. It is not kept: a formula that reads it
+            // later gives nothing either.)
+            Err(_) if self.hid => {
+                self.hid = false;
+                self.hidden_cell()
+            }
+            v => v,
+        }
+    }
+
+    fn cell_worked_out(&mut self, coords: &[Mem]) -> Result<V> {
+        let coords = &*self.cell_context(coords);
         if self.elsewhere.is_some() {
             return self.cell_elsewhere(coords);
         }
@@ -1400,6 +1580,7 @@ impl<'a> Evaluator<'a> {
                 _ => None,
             })
             .reduce(|a, b| self.outer_calc(a, b));
+        let before = self.taken_empty.get();
         let v = match calc {
             Some(c) => match self.calc_cell(c, coords)? {
                 Some(v) => v,
@@ -1424,7 +1605,8 @@ impl<'a> Evaluator<'a> {
                 V::from(self.read_raw(cube, &ids)?)
             }
         };
-        if self.collecting.is_none() && self.cache.len() < CELL_MEMO {
+        // (Not a hidden cell taken as empty, which each reading is told.)
+        if self.collecting.is_none() && self.taken_empty.get() == before && self.cache.len() < CELL_MEMO {
             self.cache.insert(coords.into(), v.clone());
         }
         Ok(v)
@@ -1501,11 +1683,14 @@ impl<'a> Evaluator<'a> {
             }
         };
         Ok(match known {
-            Some(InlineSet::Kept(set)) => Some(set),
+            Some(InlineSet::Kept(set)) => {
+                self.met_set(&set)?;
+                Some(set)
+            }
             Some(InlineSet::Varies) => None,
             Some(InlineSet::Seen) if visit => {
                 if self.same_everywhere(e)? {
-                    let set = Arc::new(self.eval_set_anew(e, ctx, None)?);
+                    let set = self.set_kept(|me| me.eval_set_anew(e, ctx, None))?;
                     INLINE_SETS_KEPT.with(|n| n.set(n.get() + 1));
                     put(self, InlineSet::Kept(set.clone()));
                     Some(set)
@@ -1559,8 +1744,23 @@ impl<'a> Evaluator<'a> {
                 if !name.func().is_some_and(|f| SET_FUNCTIONS_OF_THEIR_ARGUMENTS.contains(&f)) {
                     return Ok(false);
                 }
-                for a in args {
-                    if !self.same_everywhere(a)? {
+                // (Past the first, what these take is a number, a text or a
+                // level: see `fixed`.)
+                let of_sets = matches!(
+                    name.func(),
+                    Some(
+                        Func::Hierarchize
+                            | Func::Distinct
+                            | Func::Union
+                            | Func::Except
+                            | Func::Intersect
+                            | Func::Crossjoin
+                            | Func::Drilldownmember
+                            | Func::ExtDrilldownmember
+                    )
+                );
+                for (i, a) in args.iter().enumerate() {
+                    if !(if i == 0 || of_sets { self.same_everywhere(a)? } else { self.fixed(a)? }) {
                         return Ok(false);
                     }
                 }
@@ -1573,12 +1773,27 @@ impl<'a> Evaluator<'a> {
                     return Ok(false);
                 }
                 for a in args.iter().flatten() {
-                    if !self.same_everywhere(a)? {
+                    if !self.fixed(a)? {
                         return Ok(false);
                     }
                 }
                 true
             }
+            _ => false,
+        })
+    }
+
+    /// Whether an argument that is no set (a count, a place, a level) is
+    /// the same everywhere. A member or a tuple there is read for its
+    /// cell, which is each row's own. (`Head(s, [M].[v])` was the head of
+    /// the row evaluated second for every row after it.)
+    fn fixed(&mut self, e: &Expr) -> Result<bool> {
+        Ok(match e {
+            Expr::Id(parts) => !self.members_by_id.contains_key(parts.as_slice()) && self.same_everywhere(e)?,
+            Expr::Method { name, .. } => {
+                matches!(name.to_ascii_lowercase().as_str(), "levels" | "level") && self.same_everywhere(e)?
+            }
+            Expr::Number(_) | Expr::Str(_) => true,
             _ => false,
         })
     }
@@ -1608,6 +1823,7 @@ impl<'a> Evaluator<'a> {
                     return Ok(V::Member(Some(*m)));
                 }
                 if self.secured && self.hidden_ids.contains(parts.as_slice()) {
+                    self.met_hidden.set(true);
                     return Ok(V::Member(None));
                 }
                 // Bare flag words used as function arguments (ASC, SELF, ...).
@@ -1674,10 +1890,7 @@ impl<'a> Evaluator<'a> {
                 };
                 V::Set(self.secure(set, limit))
             }
-            Expr::Unary { op: UnOp::Neg, expr } => match self.eval_scalar(expr, ctx)? {
-                V::Empty => V::Empty,
-                v => V::Num(-Self::num(&v)),
-            },
+            Expr::Unary { op: UnOp::Neg, expr } => negated(&self.eval_scalar(expr, ctx)?),
             Expr::Unary { op: UnOp::Not, expr } => V::Bool(!Self::truthy(&self.eval_scalar(expr, ctx)?)),
             // (Operators and methods in a row are as deep as the row is long.)
             Expr::Binary { op, left, right } => crate::with_stack(|| self.binary(*op, left, right, ctx, limit))?,
@@ -1690,7 +1903,8 @@ impl<'a> Evaluator<'a> {
                     let hit = match &subject {
                         Some(s) => {
                             let wv = self.eval_scalar(w, ctx)?;
-                            compare(s, &wv, !self.model.mdx_ignores_case) == Some(std::cmp::Ordering::Equal)
+                            // (As `=` compares: a number is no text.)
+                            Self::truthy(&scalar_binary(BinOp::Eq, !self.model.mdx_ignores_case, s, &wv))
                         }
                         None => Self::truthy(&self.eval_scalar(w, ctx)?),
                     };
@@ -1705,7 +1919,7 @@ impl<'a> Evaluator<'a> {
             }
             Expr::Is { expr, what } => {
                 if matches!(**what, Expr::Null) {
-                    let v = self.eval(expr, ctx, None)?;
+                    let v = self.eval_read(expr, ctx)?;
                     return Ok(V::Bool(match v {
                         V::Member(m) => m.is_none(),
                         other => matches!(self.scalar(other, ctx)?, V::Empty),
@@ -1715,15 +1929,7 @@ impl<'a> Evaluator<'a> {
                     let v = self.eval_scalar(expr, ctx)?;
                     return Ok(V::Bool(Self::is_empty(&v)));
                 }
-                let a = self.eval(expr, ctx, None)?;
-                let b = self.eval(what, ctx, None)?;
-                // (Levels and hierarchies are compared too.)
-                match (&a, &b) {
-                    (V::Level(h, d), V::Level(k, e)) => return Ok(V::Bool((h, d) == (k, e))),
-                    (V::Hier(h), V::Hier(k)) => return Ok(V::Bool(h == k)),
-                    _ => {}
-                }
-                V::Bool(self.to_member(a)? == self.to_member(b)?)
+                self.is_same(expr, what, ctx)?
             }
             Expr::Method { target, name, args } => {
                 crate::with_stack(|| self.method(target, name, args.as_deref(), ctx, limit))?
@@ -1867,7 +2073,7 @@ impl<'a> Evaluator<'a> {
                     }
                 }
             }
-            let l = self.eval(left, ctx, each)?;
+            let l = self.eval_part(left, ctx, each)?;
             if matches!(l, V::Set(_)) {
                 let r = self.eval(right, ctx, each)?;
                 let (a, b) = (self.to_set(l)?, self.to_set(r)?);

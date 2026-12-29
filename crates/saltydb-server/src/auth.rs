@@ -13,7 +13,7 @@ use argon2::Argon2;
 use axum::http::HeaderMap;
 use base64::Engine;
 use parking_lot::{Mutex, RwLock};
-use saltydb_core::security::{Principal, ADMIN, SECURITY_ADMIN};
+use saltydb_core::security::{Memberships, Principal, ADMIN, SECURITY_ADMIN};
 use saltydb_core::{Database, Op};
 
 use crate::config::SecurityMode;
@@ -21,25 +21,48 @@ use serde_json::Value;
 
 use crate::rest::{Body, Reply};
 
+mod acting;
+mod means;
+use acting::{impersonate, may_act_as};
+pub use means::Means;
+use means::{may_be_let_in, Stamp};
+
 /// Who a request runs as (sendable; turned into a `Principal` per request).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Identity {
     pub user: String,
     pub groups: Vec<String>,
     pub admin: bool,
+    /// Those of `groups` the provider's token gives (see
+    /// `Principal::given`).
+    pub given: Vec<String>,
+}
+
+/// A user with their groups, as the memberships are now.
+fn principal_of(model: &saltydb_core::Model, user: &str) -> Option<Principal> {
+    #[cfg(test)]
+    MEMBERSHIPS_READ.with(|n| n.set(n.get() + 1));
+    Principal::for_user(model, user)
 }
 
 impl Identity {
     pub fn system() -> Identity {
-        Identity { user: "Admin".into(), groups: vec![ADMIN.into()], admin: true }
+        Identity { user: "Admin".into(), groups: vec![ADMIN.into()], admin: true, given: Vec::new() }
     }
 
     pub fn principal(&self) -> Principal {
-        Principal::new(self.user.clone(), self.groups.clone(), self.admin)
+        let mut p = Principal::new(self.user.clone(), self.groups.clone(), self.admin);
+        p.given.clone_from(&self.given);
+        p
+    }
+
+    /// The same, for rights asked in `db` (see `Principal::in_database`).
+    pub fn principal_in(&self, db: &Database) -> Principal {
+        self.principal().in_database(db)
     }
 
     fn from_principal(p: &Principal) -> Identity {
-        Identity { user: p.user.clone(), groups: p.groups.clone(), admin: p.admin }
+        Identity { user: p.user.clone(), groups: p.groups.clone(), admin: p.admin, given: p.given.clone() }
     }
 }
 
@@ -95,8 +118,9 @@ struct Open {
     /// its own, kept until the idle timeout: a thousand requests a second
     /// were millions of sessions an hour.
     by_credential: HashMap<String, (u64, String)>,
-    /// Session numbers currently tracked in `by_credential`, for `O(1)` lookup.
-    credential_sids: std::collections::HashSet<u64>,
+    /// What each session's user signed in with last (see `Means`): the
+    /// session goes on while that would let them in again.
+    means: HashMap<u64, Means>,
     /// What a session's identity was last read from (see `Stamp`): read
     /// again when the users or their groups have changed since.
     read_at: HashMap<u64, Stamp>,
@@ -122,36 +146,6 @@ struct Open {
     context: HashMap<u64, String>,
     /// When idle sessions were last swept out.
     swept: Instant,
-}
-
-/// What a user's groups are read from, as it was when they were read: the
-/// version of the memberships, and the dimensions of users and of groups
-/// (by their addresses, held so that they stay their own).
-#[derive(Clone)]
-struct Stamp {
-    memberships: u64,
-    clients: Arc<saltydb_core::Dimension>,
-    groups: Option<Arc<saltydb_core::Dimension>>,
-}
-
-impl Stamp {
-    fn of(model: &saltydb_core::Model, clients: &Arc<saltydb_core::Dimension>) -> Stamp {
-        Stamp {
-            memberships: model.cube(saltydb_core::security::CLIENT_GROUPS).map_or(0, |c| c.data_version()),
-            clients: clients.clone(),
-            groups: model.dimension(saltydb_core::security::GROUPS).ok().cloned(),
-        }
-    }
-
-    fn same(&self, other: &Stamp) -> bool {
-        self.memberships == other.memberships
-            && Arc::ptr_eq(&self.clients, &other.clients)
-            && match (&self.groups, &other.groups) {
-                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                (None, None) => true,
-                _ => false,
-            }
-    }
 }
 
 /// Idle sessions are swept out at most this often (a session past its time
@@ -181,9 +175,9 @@ impl Open {
         self.proved.retain(|sid, _| map.contains_key(sid));
         unconfirmed.retain(|sid| map.contains_key(sid));
         self.by_credential.retain(|_, (sid, _)| map.contains_key(sid));
-        self.credential_sids.retain(|sid| map.contains_key(sid));
         self.read_at.retain(|sid, _| map.contains_key(sid));
         self.password_at.retain(|sid, _| map.contains_key(sid));
+        self.means.retain(|sid, _| map.contains_key(sid));
         self.context.retain(|sid, _| map.contains_key(sid));
     }
 }
@@ -217,9 +211,9 @@ impl Sessions {
             open: Mutex::new(Open {
                 map: HashMap::new(),
                 by_credential: HashMap::new(),
-                credential_sids: std::collections::HashSet::new(),
                 read_at: HashMap::new(),
                 password_at: HashMap::new(),
+                means: HashMap::new(),
                 context: HashMap::new(),
                 unconfirmed: std::collections::HashSet::new(),
                 opened: HashMap::new(),
@@ -292,28 +286,23 @@ impl Sessions {
         Some(identity)
     }
 
-    /// The identity of a session as its user is now: none once the user
-    /// is gone or disabled (the session is closed), and with the groups
-    /// the user has now, not those of the day the session was opened. A
-    /// session kept busy outlived everything it was given otherwise: a
-    /// dismissed administrator stayed one. (Read again only when the users
-    /// or the memberships have changed. A session a credential opens with
-    /// every request keeps that credential's groups, which are read with
-    /// each of its requests.)
-    fn current(&self, token: &str, db: &Database) -> Option<Identity> {
+    /// The identity of a session as its user is now, and what they signed
+    /// in with last: none once the user
+    /// is gone or disabled or what they signed in with lets nobody in any
+    /// more (the session is closed), and with the groups the user has now,
+    /// not those of the day the session was opened. A session kept busy
+    /// outlived everything it was given otherwise: a dismissed
+    /// administrator stayed one. (Read again only when the users or the
+    /// memberships have changed.)
+    fn let_in(&self, token: &str, db: &Database) -> Option<(Identity, Option<Means>)> {
         let (sid, user) = self.decode(token)?;
         let model = db.model();
-        let clients = model.dimension(saltydb_core::security::CLIENTS).ok();
-        if let Some(clients) = clients {
-            let known = clients.lookup_default(&user).is_some();
-            if !known || model.user(&user).is_some_and(|u| !u.enabled) {
-                self.open.lock().map.remove(&sid);
-                return None;
-            }
-        }
-        let password = clients.is_some().then(|| password_print(&model, &user));
-        let stamp = clients.map(|c| Stamp::of(&model, c));
-        let identity = {
+        let Some(stamp) = Stamp::of(&model).filter(|_| may_be_let_in(&model, &user)) else {
+            self.open.lock().map.remove(&sid);
+            return None;
+        };
+        let password = password_print(&model, &user);
+        let (user, means) = {
             let mut open = self.open.lock();
             let now = Instant::now();
             open.sweep(self.timeout, self.lifetime, now, false);
@@ -332,36 +321,40 @@ impl Sessions {
             *last = now;
             let current = held.clone();
             open.unconfirmed.remove(&sid);
-            if let Some(password) = password {
-                match open.password_at.get(&sid) {
-                    Some(known) if *known != password => {
-                        open.map.remove(&sid);
-                        return None;
-                    }
-                    Some(_) => {}
-                    None => {
-                        open.password_at.insert(sid, password);
-                    }
-                }
+            let changed = *open.password_at.entry(sid).or_insert(password) != password;
+            let means = open.means.get(&sid).cloned();
+            if changed || means.as_ref().is_some_and(|m| !m.lasts(&model)) {
+                open.map.remove(&sid);
+                return None;
             }
-            match stamp {
-                None => return Some(current),
-                Some(ref s)
-                    if open.credential_sids.contains(&sid)
-                        || open.read_at.get(&sid).is_some_and(|read| read.same(s)) =>
-                {
-                    return Some(current);
-                }
-                Some(s) => (current.user, s),
+            if open.read_at.get(&sid).is_some_and(|read| *read == stamp) {
+                return Some((current, means));
             }
+            (current.user, means)
         };
-        let fresh = Principal::for_user(&model, &identity.0).map(|p| Identity::from_principal(&p))?;
+        let fresh = match &means {
+            Some(means) => means.identity(&model, &user),
+            None => principal_of(&model, &user).map(|p| Identity::from_principal(&p)),
+        };
         let mut open = self.open.lock();
-        if let Some((held, _)) = open.map.get_mut(&sid) {
-            *held = fresh.clone();
+        let Some(fresh) = fresh else {
+            open.map.remove(&sid);
+            return None;
+        };
+        // (Not where another credential was given for it meanwhile: the
+        // groups are that one's.)
+        if open.means.get(&sid) == means.as_ref() {
+            if let Some((held, _)) = open.map.get_mut(&sid) {
+                *held = fresh.clone();
+                open.read_at.insert(sid, stamp);
+            }
         }
-        open.read_at.insert(sid, identity.1);
-        Some(fresh)
+        Some((fresh, means))
+    }
+
+    #[cfg(test)]
+    fn current(&self, token: &str, db: &Database) -> Option<Identity> {
+        self.let_in(token, db).map(|(identity, _)| identity)
     }
 
     fn sign(&self, user: &str, sid: u64) -> String {
@@ -387,22 +380,29 @@ impl Sessions {
     /// `Open::by_credential`): its cookie, and whether it was opened just
     /// now. The session is the identity's as it is at this request (the
     /// user's groups may have changed since the last one).
-    fn for_credential(&self, key: &str, identity: &Identity) -> (String, bool) {
+    fn for_credential(&self, key: &str, identity: &Identity, password: u64, means: &Means) -> (String, bool) {
         let mut open = self.open.lock();
         let now = Instant::now();
         open.sweep(self.timeout, self.lifetime, now, false);
         if let Some((sid, token)) = open.by_credential.get(key).cloned() {
             // (Past its lifetime: a new session, the credential being proved
             // again with each request.)
-            let expired = past(&open.opened, sid, self.lifetime, now);
+            // Of an earlier password of its user, or of who acts as them,
+            // likewise.
+            let expired = past(&open.opened, sid, self.lifetime, now)
+                || open.password_at.get(&sid).is_some_and(|known| *known != password)
+                || open.means.get(&sid).is_some_and(|held| !means.those_of(held));
             if let Some((held, last)) =
                 open.map.get_mut(&sid).filter(|(_, last)| !expired && now.duration_since(*last) < self.timeout)
             {
                 if held.user.eq_ignore_ascii_case(&identity.user) {
+                    *last = now;
                     if held != identity {
                         *held = identity.clone();
+                        // (Read from an older model, maybe, than the
+                        // session's last request saw: to be read again.)
+                        open.read_at.remove(&sid);
                     }
-                    *last = now;
                     open.proved.insert(sid, now);
                     return (token, false);
                 }
@@ -413,10 +413,7 @@ impl Sessions {
         open.map.insert(sid, (identity.clone(), now));
         open.opened.insert(sid, now);
         open.proved.insert(sid, now);
-        if let Some((old_sid, _)) = open.by_credential.insert(key.to_string(), (sid, token.clone())) {
-            open.credential_sids.remove(&old_sid);
-        }
-        open.credential_sids.insert(sid);
+        open.by_credential.insert(key.to_string(), (sid, token.clone()));
         (token, true)
     }
 
@@ -477,16 +474,55 @@ impl Sessions {
         }
     }
 
-    /// Takes the user's password as it is now as the one a session knows:
-    /// when it is opened, and after the session itself changed it.
+    /// Takes the user's password as it is now as the one a session knows,
+    /// after the session itself changed it.
     pub fn pin_password(&self, token: &str, model: &saltydb_core::Model) {
-        if let Some((sid, user)) = self.decode(token) {
-            let password = password_print(model, &user);
+        if let Some((_, user)) = self.decode(token) {
+            self.pin(token, password_print(model, &user));
+        }
+    }
+
+    /// The password (see `password_print`) a session knows its user by.
+    fn pin(&self, token: &str, password: u64) {
+        if let Some((sid, _)) = self.decode(token) {
             let mut open = self.open.lock();
             if open.map.contains_key(&sid) {
                 open.password_at.insert(sid, password);
             }
         }
+    }
+
+    /// Whether a session knows its user by `password`, as far as it knows
+    /// any. One of an earlier password has ended, whatever credential comes
+    /// with its cookie: whoever else holds the cookie does not go on in it.
+    fn is_of(&self, token: &str, password: u64) -> bool {
+        let Some((sid, _)) = self.decode(token) else { return false };
+        self.open.lock().password_at.get(&sid).is_none_or(|known| *known == password)
+    }
+
+    /// Notes what a session's user signed in with, with this request: the
+    /// session goes on by it from now on. Answered as the session has it
+    /// (where it is what it signed in with before, with what is known of
+    /// it: see `Found`).
+    fn signed_in_by(&self, token: &str, means: Means) -> Means {
+        if let Some((sid, _)) = self.decode(token) {
+            let mut open = self.open.lock();
+            if let Some(held) = open.means.get(&sid).filter(|held| **held == means) {
+                return held.clone();
+            }
+            if open.map.contains_key(&sid) {
+                open.means.insert(sid, means.clone());
+                open.read_at.remove(&sid);
+            }
+        }
+        means
+    }
+
+    /// What an open session's user signed in with last.
+    fn means_of(&self, token: &str) -> Option<Means> {
+        let (sid, _) = self.decode(token)?;
+        let open = self.open.lock();
+        open.map.contains_key(&sid).then(|| open.means.get(&sid).cloned())?
     }
 
     /// Notes that a session's user gave their credentials with this request.
@@ -519,6 +555,21 @@ impl Sessions {
         self.open.lock().map.values().any(|(i, _)| i.user.eq_ignore_ascii_case(user))
     }
 
+    /// Lets the sessions of a user on this server in no more, the user
+    /// disabled here or enabled again, nor those the user opened acting as
+    /// another: each closes at its next request with its cookie alone.
+    /// (Listed until then, and the user active.)
+    pub fn end_when_used(&self, user: &str) {
+        let mut open = self.open.lock();
+        let acts = |sid: &u64| {
+            let by = open.means.get(sid).and_then(Means::acting);
+            by.is_some_and(|by| by.eq_ignore_ascii_case(user))
+        };
+        let of_user = open.map.iter().filter(|(sid, (i, _))| i.user.eq_ignore_ascii_case(user) || acts(sid));
+        let sids: Vec<u64> = of_user.map(|(sid, _)| *sid).collect();
+        open.password_at.extend(sids.into_iter().map(|sid| (sid, NOBODYS)));
+    }
+
     /// Ends the sessions of a user on this server, when the user is
     /// deleted here. (They ended with their next request, and until then
     /// counted for whoever had the name: a user made again under it was
@@ -528,12 +579,18 @@ impl Sessions {
     }
 }
 
-/// A fingerprint of a user's password hash (0 without one).
+/// A fingerprint no user has (`password_print` gives 0 or an odd one).
+const NOBODYS: u64 = 2;
+
+/// A fingerprint of a user and of their password hash (0: no such user).
+/// (Of the user too, by their element among the users, whose id is never
+/// given to another: one without a password, deleted and made again, was
+/// taken for the first one in a session opened before.)
 fn password_print(model: &saltydb_core::Model, user: &str) -> u64 {
     use std::hash::{Hash, Hasher};
-    let Some(hash) = model.user(user).and_then(|u| u.password_hash.as_deref()) else { return 0 };
+    let Some(known) = model.user(user) else { return 0 };
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    hash.hash(&mut h);
+    (model.control_id(saltydb_core::security::CLIENTS, user), &known.password_hash).hash(&mut h);
     h.finish() | 1
 }
 
@@ -566,20 +623,33 @@ fn token_hash(token: &str) -> String {
     ring::digest::digest(&ring::digest::SHA256, token.as_bytes()).as_ref().iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Milliseconds since the Unix epoch.
+fn epoch_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+/// Whether an application token is past its end.
+fn token_expired(token: &saltydb_core::security::ApiToken) -> bool {
+    token.expires_ms.is_some_and(|e| e <= epoch_ms())
+}
+
 /// The user an application token signs in as (a token that is known, not
 /// expired, and whose user is enabled).
-fn api_token(db: &Arc<Database>, token: &str) -> Option<Identity> {
+fn api_token(db: &Arc<Database>, token: &str) -> Option<(Identity, Means)> {
     let model = db.model();
-    let (user, t) = model.token(&token_hash(token))?;
-    let now =
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
-    if !user.enabled || t.expires_ms.is_some_and(|e| e <= now) {
+    let hash = token_hash(token);
+    let (user, t) = model.token(&hash)?;
+    if !user.enabled || token_expired(t) {
         return None;
     }
     if !may_sign_in(db, user, None) {
         return None;
     }
-    Principal::for_user(&model, &user.name).map(|p| Identity::from_principal(&p))
+    let identity = principal_of(&model, &user.name).map(|p| Identity::from_principal(&p))?;
+    let password = password_print(&model, &user.name);
+    let token_ends = t.expires_ms;
+    let means = Means { token: Some(hash), token_ends, ..Means::of_password(&identity.user, password) };
+    Some((identity, means))
 }
 
 const DAY_MS: u64 = 86_400_000;
@@ -608,8 +678,15 @@ pub fn judge_accounts_days_ahead(days: u64) {
 /// never disabled or locked out by a rule of the configuration (nobody
 /// could enable it again).
 fn only_administrator(model: &saltydb_core::Model, user: &str) -> bool {
-    let administers = |name: &str| Principal::for_user(model, name).is_some_and(|p| p.admin);
+    let members = Memberships::of(model);
+    let administers = |name: &str| Principal::among(model, name, &members).is_some_and(|p| p.admin);
     administers(user) && !model.users().any(|u| u.enabled && !u.name.eq_ignore_ascii_case(user) && administers(&u.name))
+}
+
+/// Whether an enabled user is an administrator.
+pub fn any_administrator(model: &saltydb_core::Model) -> bool {
+    let members = Memberships::of(model);
+    model.users().any(|u| u.enabled && Principal::among(model, &u.name, &members).is_some_and(|p| p.admin))
 }
 
 /// Whether an account whose credentials were right may sign in, by
@@ -695,41 +772,6 @@ fn note_sign_in(db: &Database, user: &saltydb_core::security::UserInfo) {
     }
 }
 
-/// The user an administrator acts as (the impersonation header: see
-/// `compat::IMPERSONATE_HEADER`), or why not, as the reference server
-/// decides: administrators and data administrators may, never as an
-/// administrator, and a data administrator not as a security administrator
-/// (rights it does not have).
-fn impersonate(db: &Arc<Database>, caller: &Identity, headers: &HeaderMap) -> Result<Option<Identity>, Reply> {
-    let Some(target) = headers.get(crate::compat::IMPERSONATE_HEADER).and_then(|v| v.to_str().ok()).map(str::trim)
-    else {
-        return Ok(None);
-    };
-    if target.is_empty() {
-        return Ok(None);
-    }
-    let text = |status: u16, text: &str| Reply::new(status, Body::Text(text.to_string()));
-    let caller = caller.principal();
-    if !caller.can_change_model() {
-        return Err(text(
-            403,
-            "Error: Forbidden\nYou need to be a (data-)administrator to be able to impersonate another user.\n",
-        ));
-    }
-    let model = db.model();
-    let Some(user) = model.user(target) else {
-        return Err(text(400, "Error: Bad Request\nThe user specified in the impersonation request does not exist.\n"));
-    };
-    let Some(p) = Principal::for_user(&model, &user.name) else {
-        return Err(text(400, "Error: Bad Request\nThe user specified in the impersonation request does not exist.\n"));
-    };
-    if p.admin || !user.enabled || (p.in_group(SECURITY_ADMIN) && !caller.admin) {
-        return Err(text(403, "Error: Forbidden\nYou have insufficient rights to impersonate the user specified!\n"));
-    }
-    tracing::info!(database = db.name(), administrator = caller.user, user = user.name, "acting as another user");
-    Ok(Some(Identity::from_principal(&p)))
-}
-
 /// Whether a password is the configured administrator's first one
 /// (`AdminPassword`, or the password `AdminPasswordHash` was made from).
 fn is_first_password(cfg: &crate::config::SecurityConfig, password: &str) -> bool {
@@ -768,11 +810,6 @@ pub fn hash_password(password: &str) -> String {
     Argon2::default().hash_password(password.as_bytes()).map(|h| h.to_string()).unwrap_or_default()
 }
 
-/// Whether `password` is the user's current one.
-pub(crate) fn is_password_of(model: &saltydb_core::Model, user: &str, password: &str) -> bool {
-    model.user(user).and_then(|u| u.password_hash.as_deref()).is_some_and(|h| verify_password(h, password))
-}
-
 pub fn verify_password(hash: &str, password: &str) -> bool {
     #[cfg(test)]
     CHECKS_SPENT.with(|n| n.set(n.get() + 1));
@@ -785,6 +822,8 @@ thread_local! {
     /// The password checks made on this thread (tests count them: a check
     /// spent where no password is compared takes the time one takes).
     static CHECKS_SPENT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How often a user's groups were read on this thread.
+    static MEMBERSHIPS_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// A turn at checking a password: each check takes a core and some 19 MiB
@@ -1012,7 +1051,14 @@ impl Jwks {
 }
 
 pub enum Outcome {
-    Allowed { identity: Identity, new_session: Option<String> },
+    /// (`means`: what the request, or the session of its cookie, signed in
+    /// with, as it was when the request was let in. Asked of the session
+    /// later, nobody acted as the user once it was closed.)
+    Allowed {
+        identity: Identity,
+        means: Means,
+        new_session: Option<String>,
+    },
     Denied(Reply),
 }
 
@@ -1048,12 +1094,14 @@ pub fn authenticate(
 ) -> Outcome {
     let cfg = crate::config::security(db);
     if cfg.mode == SecurityMode::None {
-        return Outcome::Allowed { identity: Identity::system(), new_session: None };
+        return Outcome::Allowed { identity: Identity::system(), means: Means::default(), new_session: None };
     }
     let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).map(str::trim).unwrap_or("");
     if auth.is_empty() {
-        if let Some(identity) = sessions.id_of(headers).and_then(|id| sessions.current(&id, db)) {
-            return Outcome::Allowed { identity, new_session: None };
+        // (A session ends with what it was opened by: see `Means::lasts`.)
+        let open = |id: String| sessions.let_in(&id, db);
+        if let Some((identity, Some(means))) = sessions.id_of(headers).and_then(open) {
+            return Outcome::Allowed { identity, means, new_session: None };
         }
         return Outcome::Denied(unauthorized(cfg.mode));
     }
@@ -1069,7 +1117,7 @@ pub fn authenticate(
     };
     // (A token is sent with every request: its requests share a session.)
     let mut stateless = false;
-    let identity = match scheme.to_ascii_lowercase().as_str() {
+    let signed_in = match scheme.to_ascii_lowercase().as_str() {
         // Application tokens sign in whatever the mode (there is security).
         "bearer" if value.starts_with(API_TOKEN_PREFIX) => {
             stateless = true;
@@ -1085,10 +1133,11 @@ pub fn authenticate(
     // An administrator acting as another user: the request, and the session
     // it opens, are that user's. (Read with credentials only: a session's
     // requests keep the session's user.)
-    let identity = match identity {
-        Some(caller) => match impersonate(db, &caller, headers) {
-            Ok(Some(user)) => Some(user),
-            Ok(None) => Some(caller),
+    let signed_in = match signed_in {
+        Some((caller, means)) => match impersonate(db, &caller, headers) {
+            // (Who names themselves acts as nobody.)
+            Ok(Some(user)) if user.user != caller.user => Some((user, Means { acting: true, ..means })),
+            Ok(_) => Some((caller, means)),
             Err(reply) => {
                 if reply.status == 403 {
                     let target = headers.get(crate::compat::IMPERSONATE_HEADER).and_then(|v| v.to_str().ok());
@@ -1099,12 +1148,22 @@ pub fn authenticate(
         },
         None => None,
     };
-    match identity {
-        Some(identity) => {
-            // Reuse the client's session when it is still valid.
-            let (new_session, opened) = match sessions.id_of(headers).and_then(|id| sessions.get(&id).map(|i| (id, i)))
-            {
-                Some((id, existing)) if existing == identity => {
+    match signed_in {
+        Some((identity, means)) => {
+            // The password a session opened now knows its user by: the one
+            // just checked, or that of the user acted as.
+            let password = match means.acting().is_some() {
+                true => password_print(&db.model(), &identity.user),
+                false => means.password,
+            };
+            // Reuse the client's session when it is still valid, and was
+            // opened by what the request signs in with. (One that has ended
+            // is not opened again: whoever else has its cookie would go on
+            // in it.)
+            let session =
+                sessions.id_of(headers).filter(|id| sessions.means_of(id).is_some_and(|m| means.those_of(&m)));
+            let (new_session, opened) = match session.and_then(|id| sessions.get(&id).map(|i| (id, i))) {
+                Some((id, existing)) if existing == identity && sessions.is_of(&id, password) => {
                     sessions.proved(&id);
                     (None, false)
                 }
@@ -1112,25 +1171,30 @@ pub fn authenticate(
                     // Keyed by the credential and who it acts as (an
                     // administrator's token acts as several users).
                     let key = format!("{}\n{}", token_hash(value), identity.user.to_lowercase());
-                    let (token, opened) = sessions.for_credential(&key, &identity);
+                    let (token, opened) = sessions.for_credential(&key, &identity, password, &means);
                     if opened {
+                        sessions.pin(&token, password);
                         sessions.name_client(&token, headers);
                     }
                     (Some(token), opened)
                 }
                 _ => {
                     let token = sessions.create(identity.clone());
-                    sessions.pin_password(&token, &db.model());
+                    sessions.pin(&token, password);
                     sessions.name_client(&token, headers);
                     (Some(token), true)
                 }
+            };
+            let means = match new_session.clone().or_else(|| sessions.id_of(headers)) {
+                Some(session) => sessions.signed_in_by(&session, means),
+                None => means,
             };
             // A sign-in is a new session (a session's later requests, and a
             // token's, are not sign-ins of their own).
             if opened && first_sign_in_lately(db, &identity.user, &from, how) {
                 db.audit_event(&identity.user, "User", &identity.user, format!("Signed in with {how} from {from}"));
             }
-            Outcome::Allowed { identity, new_session }
+            Outcome::Allowed { identity, means, new_session }
         }
         None => {
             // (The name asked for, as given: it may be no user's.)
@@ -1189,12 +1253,23 @@ pub fn identity_in(
     if !security.trust_users_of.iter().any(|d| d.eq_ignore_ascii_case(caller_database)) {
         return None;
     }
-    Principal::for_user(&target.model(), &caller.user).map(|p| Identity::from_principal(&p))
+    // (Disabled there, they do not sign in there: nor by this road.)
+    let model = target.model();
+    let p = principal_of(&model, &caller.user)?;
+    model.user(&p.user).is_none_or(|u| u.enabled).then(|| Identity::from_principal(&p))
 }
 
-/// Failed Basic logins in a row, by (database, user).
-static FAILED_LOGINS: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashMap<(String, NameKey), u32>>> =
-    std::sync::LazyLock::new(Default::default);
+/// Failed Basic logins in a row, by the database's folder and the user (by
+/// their element among the users: one made later under the name begins
+/// anew, as in another database of the same name).
+static FAILED_LOGINS: std::sync::LazyLock<Mutex<HashMap<Account, u32>>> = std::sync::LazyLock::new(Default::default);
+
+type Account = (String, Option<saltydb_core::ElementId>);
+
+fn account(db: &Database, user: &str) -> Account {
+    let id = db.model().control_id(saltydb_core::security::CLIENTS, user);
+    (db.config().storage.data_directory.to_string_lossy().into_owned(), id)
+}
 
 /// Refused sign-ins of an address written to the audit log one by one in a
 /// minute; the rest of the minute are counted, and the count written.
@@ -1316,9 +1391,10 @@ fn failed_login(db: &Arc<Database>, user: &str, max: u32) {
     if max == 0 {
         return;
     }
+    let account = account(db, user);
     let n = {
         let mut fails = FAILED_LOGINS.lock();
-        let n = fails.entry((db.name().to_lowercase(), NameKey::new(user))).or_insert(0);
+        let n = fails.entry(account.clone()).or_insert(0);
         *n += 1;
         *n
     };
@@ -1332,7 +1408,7 @@ fn failed_login(db: &Arc<Database>, user: &str, max: u32) {
                 attempts = n,
                 "failed logins of the only administrator: not disabled"
             );
-            FAILED_LOGINS.lock().remove(&(db.name().to_lowercase(), NameKey::new(user)));
+            FAILED_LOGINS.lock().remove(&account);
             return;
         }
         match db.execute(vec![Op::UpdateUser {
@@ -1345,7 +1421,7 @@ fn failed_login(db: &Arc<Database>, user: &str, max: u32) {
             Ok(_) => {
                 tracing::warn!(database = db.name(), user, attempts = n, "account disabled after failed logins");
                 db.audit_event(user, "User", user, format!("Disabled after {n} failed sign-ins"));
-                FAILED_LOGINS.lock().remove(&(db.name().to_lowercase(), NameKey::new(user)));
+                FAILED_LOGINS.lock().remove(&account);
             }
             Err(e) => {
                 tracing::error!(
@@ -1360,7 +1436,54 @@ fn failed_login(db: &Arc<Database>, user: &str, max: u32) {
     }
 }
 
-fn basic(db: &Arc<Database>, value: &str, peer: Option<std::net::IpAddr>) -> Option<Identity> {
+/// A password given as the user's current one by a request already signed
+/// in: whether it is, a wrong one counted as a wrong sign-in is. It holds
+/// off the next (`false` unseen meanwhile, as a sign-in is refused), and
+/// is one of those `Security.MaximumLoginAttempts` counts, which `count`
+/// is given to do (it may write the model, and the request may hold its
+/// lock).
+///
+/// An administrator acting as the user (`acting`) is held off for
+/// themselves and counted towards nobody's account: they do not shut the
+/// user out by it.
+pub fn gives_current(
+    db: &Database,
+    user: &saltydb_core::security::UserInfo,
+    password: &str,
+    peer: Option<std::net::IpAddr>,
+    acting: Option<&str>,
+    count: impl FnOnce(),
+) -> bool {
+    // (Nothing to guess of a user without one.)
+    let Some(hash) = user.password_hash.as_deref() else { return false };
+    let who = match acting {
+        Some(by) => guesser(db, &format!("{by}\n{}", user.name), peer),
+        None => guesser(db, &user.name, peer),
+    };
+    if held_off(&who) {
+        return false;
+    }
+    if verify_password(hash, password) {
+        GUESSES.lock().remove(&who);
+        if acting.is_none() {
+            FAILED_LOGINS.lock().remove(&account(db, &user.name));
+        }
+        return true;
+    }
+    guessed_wrong(who);
+    if acting.is_none() {
+        count();
+    }
+    false
+}
+
+/// Counts a wrong password given for a user by a request signed in as them
+/// (see `gives_current`).
+pub fn wrong_current(db: &Arc<Database>, user: &str) {
+    failed_login(db, user, crate::config::security(db).maximum_login_attempts);
+}
+
+fn basic(db: &Arc<Database>, value: &str, peer: Option<std::net::IpAddr>) -> Option<(Identity, Means)> {
     let decoded = base64::engine::general_purpose::STANDARD.decode(value).ok()?;
     let text = String::from_utf8(decoded).ok()?;
     let (user, password) = text.split_once(':')?;
@@ -1370,7 +1493,7 @@ fn basic(db: &Arc<Database>, value: &str, peer: Option<std::net::IpAddr>) -> Opt
     if held_off(&who) {
         return None;
     }
-    match model.user(user) {
+    let verified = match model.user(user) {
         Some(u) => {
             if !u.enabled {
                 spend_a_check(password);
@@ -1389,11 +1512,12 @@ fn basic(db: &Arc<Database>, value: &str, peer: Option<std::net::IpAddr>) -> Opt
                 return None;
             }
             GUESSES.lock().remove(&who);
-            FAILED_LOGINS.lock().remove(&(db.name().to_lowercase(), NameKey::new(&u.name)));
+            FAILED_LOGINS.lock().remove(&account(db, &u.name));
             let from = peer.map_or_else(|| "an unknown address".to_string(), |p| p.to_string());
             if !may_sign_in(db, u, Some(&from)) {
                 return None;
             }
+            password_print(&model, &u.name)
         }
         // First login of the configured administrator creates it: while
         // the database has no administrator. (The configured password made
@@ -1404,7 +1528,7 @@ fn basic(db: &Arc<Database>, value: &str, peer: Option<std::net::IpAddr>) -> Opt
         // until the first one signed in.)
         None if user.eq_ignore_ascii_case(&cfg.admin_user)
             && is_first_password(cfg, password)
-            && !model.users().any(|u| u.enabled && Principal::for_user(&model, &u.name).is_some_and(|p| p.admin)) =>
+            && !any_administrator(&model) =>
         {
             let ops = vec![Op::CreateUser {
                 name: cfg.admin_user.clone(),
@@ -1416,15 +1540,18 @@ fn basic(db: &Arc<Database>, value: &str, peer: Option<std::net::IpAddr>) -> Opt
                 let _ =
                     db.execute(vec![Op::SetUserGroups { user: cfg.admin_user.clone(), groups: vec![ADMIN.into()] }]);
             }
+            password_print(&db.model(), user)
         }
         None => {
             spend_a_check(password);
             guessed_wrong(who);
             return None;
         }
-    }
+    };
     let model = db.model();
-    Principal::for_user(&model, user).map(|p| Identity::from_principal(&p))
+    let identity = principal_of(&model, user).map(|p| Identity::from_principal(&p))?;
+    let means = Means::of_password(&identity.user, verified);
+    Some((identity, means))
 }
 
 /// A claim of a token by the name the configuration gives it: the claim of
@@ -1442,7 +1569,39 @@ fn claim<'c>(claims: &'c Value, name: &str) -> Option<&'c Value> {
     name.split('.').try_fold(claims, |at, part| at.get(part))
 }
 
-fn bearer(db: &Arc<Database>, jwks: &Jwks, token: &str) -> Option<Identity> {
+/// How long after its end a token is still taken, in seconds (clocks
+/// differ between machines).
+const TOKEN_LEEWAY: u64 = 60;
+
+/// A user with their groups of the database and those of `groups`, the
+/// ones their provider's token names, that exist here (`administers`: the
+/// administrator groups among them).
+fn principal_with(model: &saltydb_core::Model, user: &str, groups: &[String], administers: bool) -> Option<Principal> {
+    use saltydb_core::security::{group_named, is_builtin_group};
+    let mut principal = principal_of(model, user)?;
+    let mut given = Vec::new();
+    for g in groups {
+        // (A group given as a path, `/name`, as some providers give theirs:
+        // by its name. By an alias none is found: see `group_named`.)
+        let found = group_named(model, g).or_else(|| group_named(model, g.strip_prefix('/')?));
+        let Some(name) = found.filter(|n| administers || !is_builtin_group(n)) else { continue };
+        if !principal.in_group(name) {
+            principal.groups.push(name.to_string());
+            given.push(name.to_string());
+        }
+    }
+    if given.is_empty() {
+        return Some(principal);
+    }
+    // (Made anew, as what a member of a group may is worked out then. The
+    // configured administrator is one already.)
+    let admin = principal.admin || principal.in_group(ADMIN);
+    let mut principal = Principal::new(principal.user, principal.groups, admin);
+    principal.given = given;
+    Some(principal)
+}
+
+fn bearer(db: &Arc<Database>, jwks: &Jwks, token: &str) -> Option<(Identity, Means)> {
     let cfg = crate::config::security(db).oauth.clone()?;
     crate::jwt::install();
     let header = jsonwebtoken::decode_header(token).ok()?;
@@ -1479,6 +1638,7 @@ fn bearer(db: &Arc<Database>, jwks: &Jwks, token: &str) -> Option<Identity> {
     };
     let mut validation = jsonwebtoken::Validation::new(header.alg);
     validation.set_issuer(&[cfg.issuer.as_str()]);
+    validation.leeway = TOKEN_LEEWAY;
     // (A token that is not valid yet is not taken before its time.)
     validation.validate_nbf = true;
     // (The audience is looked at below: a token may name it another way.)
@@ -1537,32 +1697,15 @@ fn bearer(db: &Arc<Database>, jwks: &Jwks, token: &str) -> Option<Identity> {
         None => {}
     }
     // The reference server groups from }ClientGroups plus the token's groups that exist.
-    let mut principal = Principal::for_user(&model, &user)?;
-    if let Ok(gdim) = model.dimension(saltydb_core::security::GROUPS) {
-        if let Some(gh) = gdim.default_hierarchy() {
-            for g in token_groups {
-                // (A group given as a path, `/name`, as some providers
-                // give theirs: by its name.)
-                let found = gdim.lookup_in(gh, &g).or_else(|e| match g.strip_prefix('/') {
-                    Some(name) if !name.is_empty() => gdim.lookup_in(gh, name),
-                    _ => Err(e),
-                });
-                if let Ok(id) = found {
-                    let name = gdim.element_name(id).to_string();
-                    let administers = saltydb_core::security::is_builtin_group(&name);
-                    if administers && !cfg.administrator_groups_from_token {
-                        continue;
-                    }
-                    if !principal.in_group(&name) {
-                        principal.groups.push(name);
-                    }
-                }
-            }
-        }
-    }
-    // (The configured administrator is one already.)
-    principal.admin = principal.admin || principal.in_group(ADMIN);
-    Some(Identity::from_principal(&principal))
+    let administers = cfg.administrator_groups_from_token;
+    let principal = principal_with(&model, &user, &token_groups, administers)?;
+    let means = Means {
+        until: Some(claims.get("exp").and_then(Value::as_f64).map_or(0, |end| end as u64)),
+        groups: token_groups.into(),
+        administers,
+        ..Means::of_password(&principal.user, password_print(&model, &principal.user))
+    };
+    Some((Identity::from_principal(&principal), means))
 }
 
 #[cfg(test)]
@@ -1662,7 +1805,7 @@ mod tests {
     }
 
     fn user(name: &str) -> Identity {
-        Identity { user: name.into(), groups: Vec::new(), admin: false }
+        Identity { user: name.into(), groups: Vec::new(), admin: false, given: Vec::new() }
     }
 
     #[test]
@@ -1699,16 +1842,16 @@ mod tests {
         let mut s = sessions(Duration::from_secs(3600));
         s.lifetime = Some(Duration::from_millis(150));
         let token = s.create(user("kim"));
-        let (by_key, new) = s.for_credential("key", &user("kim"));
+        let (by_key, new) = s.for_credential("key", &user("kim"), 0, &Means::default());
         assert!(new);
         for _ in 0..2 {
             std::thread::sleep(Duration::from_millis(40));
             assert!(s.get(&token).is_some(), "in use, within its lifetime");
-            assert_eq!(s.for_credential("key", &user("kim")), (by_key.clone(), false));
+            assert_eq!(s.for_credential("key", &user("kim"), 0, &Means::default()), (by_key.clone(), false));
         }
         std::thread::sleep(Duration::from_millis(120));
         assert!(s.get(&token).is_none(), "past its lifetime, however busy");
-        let (again, new) = s.for_credential("key", &user("kim"));
+        let (again, new) = s.for_credential("key", &user("kim"), 0, &Means::default());
         assert!(new && again != by_key);
         let later = Instant::now() + Duration::from_secs(1);
         s.open.lock().sweep(s.timeout, s.lifetime, later, true);
@@ -1749,10 +1892,10 @@ mod tests {
         s.proved(&token);
         assert!(s.proved_within(&token, minute));
         // A credential sent with every request proves itself each time.
-        let (t, _) = s.for_credential("k", &user("bo"));
+        let (t, _) = s.for_credential("k", &user("bo"), 0, &Means::default());
         s.age_proofs(Duration::from_secs(120));
         assert!(!s.proved_within(&t, minute));
-        let (again, opened) = s.for_credential("k", &user("bo"));
+        let (again, opened) = s.for_credential("k", &user("bo"), 0, &Means::default());
         assert!(!opened && again == t);
         assert!(s.proved_within(&t, minute));
         assert!(!s.proved_within("not a token", minute));
@@ -1774,29 +1917,29 @@ mod tests {
     #[test]
     fn a_credential_sent_with_every_request_has_one_session() {
         let s = sessions(Duration::from_millis(80));
-        let (first, opened) = s.for_credential("a", &user("kim"));
+        let (first, opened) = s.for_credential("a", &user("kim"), 0, &Means::default());
         assert!(opened);
-        assert_eq!(s.for_credential("a", &user("kim")), (first.clone(), false));
+        assert_eq!(s.for_credential("a", &user("kim"), 0, &Means::default()), (first.clone(), false));
         // Another credential, or the same acting as someone else, is another.
-        assert!(s.for_credential("b", &user("kim")).1);
-        let (other, opened) = s.for_credential("a", &user("lee"));
+        assert!(s.for_credential("b", &user("kim"), 0, &Means::default()).1);
+        let (other, opened) = s.for_credential("a", &user("lee"), 0, &Means::default());
         assert!(opened && other != first);
         assert_eq!(s.list().len(), 3);
         // The session is the identity as it is now.
         let mut grown = user("lee");
         grown.groups.push("tide-watchers".into());
-        assert_eq!(s.for_credential("a", &grown), (other.clone(), false));
+        assert_eq!(s.for_credential("a", &grown, 0, &Means::default()), (other.clone(), false));
         assert_eq!(s.get(&other), Some(grown));
         // Idle past its time: a new one, and the sweep forgets the old.
         std::thread::sleep(Duration::from_millis(100));
-        let (again, opened) = s.for_credential("b", &user("kim"));
+        let (again, opened) = s.for_credential("b", &user("kim"), 0, &Means::default());
         assert!(opened && s.get(&again).is_some());
         assert_eq!(s.list().len(), 1);
         assert_eq!(s.open.lock().by_credential.len(), 1);
         // Closed by an administrator: the next request opens another.
         let number = s.number(&again).unwrap();
         assert!(s.close_number(number) && s.get(&again).is_none());
-        assert!(s.for_credential("b", &user("kim")).1);
+        assert!(s.for_credential("b", &user("kim"), 0, &Means::default()).1);
     }
 
     #[test]
@@ -1989,6 +2132,36 @@ mod tests {
         }
     }
 
+    /// The memberships' cube deleted and made again counts its versions from
+    /// the start: at the version a session's groups were read at before, it
+    /// is still another cube, and they are read again.
+    #[test]
+    fn memberships_made_again_are_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::DatabaseConfig::in_dir("again", dir.path().join("db"));
+        cfg.storage.sync_mode = saltydb_core::config::SyncMode::Never;
+        let db = Arc::new(Database::open(cfg.engine()).unwrap());
+        let made =
+            |name: &str| Op::CreateUser { name: name.into(), friendly_name: None, password_hash: None, enabled: true };
+        let put = |user: &str| {
+            db.execute(vec![Op::SetUserGroups { user: user.into(), groups: vec![ADMIN.into()] }]).unwrap();
+            db.model().cube(saltydb_core::security::CLIENT_GROUPS).unwrap().data_version()
+        };
+        db.execute(vec![made("ann"), made("bo")]).unwrap();
+        let mut version = put("ann");
+        let s = sessions(Duration::from_secs(3600));
+        let session = s.create(user("ann"));
+        assert!(s.current(&session, &db).unwrap().admin);
+        let name = saltydb_core::security::CLIENT_GROUPS.to_string();
+        let dimensions = vec![saltydb_core::security::CLIENTS.into(), saltydb_core::security::GROUPS.into()];
+        db.execute(vec![Op::DeleteCube { name: name.clone() }]).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        db.execute(vec![Op::CreateCube { name, dimensions }]).unwrap();
+        let before = std::mem::replace(&mut version, put("bo"));
+        assert_eq!(version, before, "the version alone does not tell them apart");
+        assert!(!s.current(&session, &db).unwrap().admin);
+    }
+
     /// A session's identity as `Sessions::current` worked it out before the
     /// token was read once, the sessions locked once and the sessions of
     /// credentials looked up by number: the session looked up first
@@ -2017,12 +2190,10 @@ mod tests {
                 }
             }
         }
-        let stamp = Stamp::of(&model, clients);
+        let stamp = Stamp::of(&model)?;
         {
             let open = s.open.lock();
-            if open.by_credential.values().any(|(n, _)| *n == sid)
-                || open.read_at.get(&sid).is_some_and(|read| read.same(&stamp))
-            {
+            if open.read_at.get(&sid).is_some_and(|read| *read == stamp) {
                 return Some(identity);
             }
         }
@@ -2070,7 +2241,10 @@ mod tests {
         let open = |name: &'static str, credential: Option<&str>, as_user: &str| {
             let identity = who(as_user);
             let (a, b) = match credential {
-                Some(key) => (now.for_credential(key, &identity).0, before.for_credential(key, &identity).0),
+                Some(key) => (
+                    now.for_credential(key, &identity, 0, &Means::default()).0,
+                    before.for_credential(key, &identity, 0, &Means::default()).0,
+                ),
                 None => (now.create(identity.clone()), before.create(identity)),
             };
             (name, a, b)
@@ -2089,10 +2263,6 @@ mod tests {
                 let (x, y) = (now.current(a, &db), current_as_before(&before, b, &db));
                 assert_eq!(x, y, "step {step} ({what}): session {name}");
             }
-            // (The credentials' sessions by number are those of the credentials.)
-            let o = now.open.lock();
-            let held: std::collections::HashSet<u64> = o.by_credential.values().map(|(n, _)| *n).collect();
-            assert_eq!(o.credential_sids, held, "step {step} ({what})");
         };
         compare(&tokens, "opened");
         compare(&tokens, "asked again");

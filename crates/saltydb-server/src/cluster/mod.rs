@@ -15,7 +15,7 @@
 //!   shard: cell writes). A node that is not the leader answers `NotLeader`
 //!   with the leader it knows; callers follow the hint (and wait out
 //!   elections).
-//! * `ReadCells`, `ExecuteMdx`: served by the leader of the shard (MDX
+//! * `ReadCells`, `ReadTotal`, `ExecuteMdx`: served by the leader of the shard (MDX
 //!   pushdown: the cellset is materialized next to the cells).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -214,9 +214,37 @@ enum Msg {
         /// waits until its own catalog has reached it (0: not given).
         catalog: u64,
     },
+    /// A cell at totals made for a query: what each total stands for at its
+    /// position (`rules::Total::parts`; see `rules::read_total`). Answered
+    /// `CellsAt`, the one cell; with `telling`, for a right, `CellsToldAt`.
+    ReadTotal {
+        db: String,
+        cube: String,
+        coords: Vec<ElementId>,
+        totals: Vec<Option<saltydb_core::rules::TotalParts>>,
+        telling: bool,
+        /// The catalog position of the node asking: the node answering
+        /// waits until its own catalog has reached it (0: not given).
+        catalog: u64,
+    },
     CellsAt {
         #[serde(with = "saltydb_core::columns::values")]
         cells: Vec<CellValue>,
+        positions: Vec<(u32, u64)>,
+    },
+    /// As `ReadCells`, for a right: answered `CellsToldAt`.
+    ReadCellsTelling {
+        db: String,
+        cube: String,
+        coords: Places,
+        catalog: u64,
+    },
+    /// `undefined`: the places (in order) of the cells that rest on one
+    /// that has no value (see `saltydb_core::rules::read_telling`).
+    CellsToldAt {
+        #[serde(with = "saltydb_core::columns::values")]
+        cells: Vec<CellValue>,
+        undefined: Vec<u32>,
         positions: Vec<(u32, u64)>,
     },
     /// Answered `LeavesAt`, as `ReadCells` is.
@@ -241,7 +269,7 @@ enum Msg {
         /// revision the asking node saw.
         sandbox: Option<(String, String, u64)>,
         /// The subsets of the asking session.
-        session_subsets: Vec<crate::session_subsets::Entry>,
+        session_subsets: crate::session_subsets::Entries,
         /// The catalog position of the node asking: the node answering
         /// waits until its own catalog has reached it (0: not given).
         catalog: u64,
@@ -2061,7 +2089,7 @@ impl Cluster {
         model: &Model,
         identity: &crate::auth::Identity,
         sandbox: Option<(String, String, u64)>,
-        session_subsets: Vec<crate::session_subsets::Entry>,
+        session_subsets: crate::session_subsets::Entries,
     ) -> Result<CellsetResult> {
         let catalog = self.catalog_seen(db);
         let msg = || Msg::ExecuteMdx {

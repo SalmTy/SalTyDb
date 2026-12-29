@@ -3477,6 +3477,61 @@ fn secured_queries() {
     run("user, element and cell security", Some(&user));
 }
 
+/// The rights on a million cells, of users in one, two and four groups of
+/// 50,000 rights each on much the same cells beside a group of twenty: the
+/// first who asks, and the best of five more.
+#[test]
+#[ignore = "performance measurement"]
+fn cells_secured_for_many_large_groups() {
+    use saltydb_core::security::Principal;
+    const LEAVES: usize = 1000;
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = DatabaseConfig::in_dir("S", dir.path());
+    c.storage.sync_mode = SyncMode::Never;
+    let db = Database::open(c).unwrap();
+    let names: Vec<String> = (0..LEAVES).map(|i| format!("e{i}")).collect();
+    let mut ops = Vec::new();
+    for d in ["Customer", "Product"] {
+        dim(&mut ops, d, "All", &names, 100, "G");
+    }
+    let dims = |more: &[&str]| ["Customer", "Product"].iter().chain(more).map(|d| d.to_string()).collect::<Vec<_>>();
+    ops.push(Op::CreateCube { name: "Sales".into(), dimensions: dims(&[]) });
+    ops.extend(["w0", "w1", "w2", "w3", "small"].map(|g| Op::CreateGroup { name: g.into() }));
+    ops.push(Op::CreateCube { name: "}CellSecurity_Sales".into(), dimensions: dims(&["}Groups"]) });
+    db.execute(ops).unwrap();
+    let model = db.model();
+    let (cube, sec) = (model.cube("Sales").unwrap(), model.cube("}CellSecurity_Sales").unwrap());
+    let ids: Vec<u32> =
+        names.iter().map(|n| model.resolve(cube, &[n.as_str().into(), "e0".into()]).unwrap()[0]).collect();
+    let mut cells = Vec::new();
+    for (g, name) in ["w0", "w1", "w2", "w3", "small"].iter().enumerate() {
+        let group = model.resolve(sec, &["e0".into(), "e0".into(), (*name).into()]).unwrap()[2];
+        for n in 0..if g == 4 { 20 } else { 50_000 } {
+            let at = (n * 17 + g * 1700) % (LEAVES * LEAVES);
+            let level = if (n + g) % 3 == 0 { "NONE" } else { "READ" };
+            let coords = vec![ids[at / LEAVES], ids[at % LEAVES], group];
+            cells.push(CellWrite { coords, value: CellValue::String(level.into()) });
+        }
+    }
+    db.execute(vec![Op::WriteCells { cube: "}CellSecurity_Sales".into(), cells }]).unwrap();
+    let model = db.model();
+    let cube = model.cube("Sales").unwrap();
+    for large in [1, 2, 4] {
+        let groups = || (0..large).map(|g| format!("w{g}")).chain(["small".to_string()]).collect::<Vec<_>>();
+        let ask = || {
+            let user = Principal::new("u".into(), groups(), false);
+            let t = std::time::Instant::now();
+            let security = user.cell_security(&model, cube).unwrap();
+            let hidden = ids.iter().flat_map(|a| ids.iter().map(move |b| [*a, *b]));
+            let hidden = hidden.filter(|at| security.level(at).is_some_and(|l| !l.can_read())).count();
+            (t.elapsed(), hidden)
+        };
+        let (first, hidden) = ask();
+        let best = (0..5).map(|_| ask()).inspect(|a| assert_eq!(a.1, hidden)).map(|a| a.0).min().unwrap();
+        println!("{large} large groups: first {first:?}, then {best:?} ({hidden} hidden)");
+    }
+}
+
 /// `NonEmpty` and `NonEmptyCrossJoin` against `NON EMPTY` on an axis, over
 /// a crossjoin of 2,000 customers by 2,000 products (4M tuples, 1M stored
 /// cells), and over customers by the 20 product groups (consolidated

@@ -172,6 +172,71 @@ impl<D: std::ops::Deref<Target = Database> + Sync> RunReads<D> {
         coords.iter().map(|c| self.cell(model, cube, c)).collect()
     }
 
+    /// As [`Self::many`], for a right: with each cell, whether it rests on
+    /// one that has no value (see `rules::read_telling`).
+    fn telling(&self, model: &Model, cube: &Cube, coords: Places) -> Result<Vec<(CellValue, bool)>> {
+        if !self.here(cube) {
+            if self.as_others_see_it(model, cube) {
+                return crate::rules::CellRouter::read_telling(&*self.db, model, cube, coords);
+            }
+            if !self.db.shards.is_local(cube.shard()) {
+                // (Stored cells: they rest on nothing.)
+                return coords.rows().map(|c| Ok((self.cell(model, cube, c)?, false))).collect();
+            }
+            self.catch_up(cube)?;
+        }
+        crate::rules::read_telling(model, cube, &coords.refs())
+    }
+
+    /// A cell at totals made for a query (see `rules::read_total`), as the
+    /// run sees it.
+    fn total(
+        &self,
+        model: &Model,
+        cube: &Cube,
+        coords: &[ElementId],
+        totals: &crate::rules::Totals,
+    ) -> Result<CellValue> {
+        if !self.here(cube) {
+            if self.as_others_see_it(model, cube) {
+                return self.db.total_at(model, cube, coords, totals);
+            }
+            if !self.db.shards.is_local(cube.shard()) {
+                // (The members' cells put together, each as `cell` does.)
+                return match model.cube_rules(cube) {
+                    None => {
+                        let dims = model.cube_dims(cube)?;
+                        crate::rules::total_without_rules(&dims, coords, totals, |k| self.cell(model, cube, k))
+                    }
+                    Some(_) => Err(self.elsewhere(cube)),
+                };
+            }
+            self.catch_up(cube)?;
+        }
+        crate::rules::read_total(model, cube, coords, totals)
+    }
+
+    /// [`Self::total`], for a right.
+    fn total_telling(
+        &self,
+        model: &Model,
+        cube: &Cube,
+        coords: &[ElementId],
+        totals: &crate::rules::Totals,
+    ) -> Result<(CellValue, bool)> {
+        if !self.here(cube) {
+            if self.as_others_see_it(model, cube) {
+                return crate::rules::CellRouter::read_total_telling(&*self.db, model, cube, coords, totals);
+            }
+            if !self.db.shards.is_local(cube.shard()) {
+                // (The sum of stored cells: it rests on nothing.)
+                return Ok((self.total(model, cube, coords, totals)?, false));
+            }
+            self.catch_up(cube)?;
+        }
+        crate::rules::read_total_telling(model, cube, coords, totals)
+    }
+
     /// Makes sure that every cell of `cube` can be read here: this node
     /// leads its shard, or its copy has all that the leader had when it was
     /// asked. An error where it has none, or does not come that far in time.
@@ -236,6 +301,30 @@ impl<D: std::ops::Deref<Target = Database> + Sync> crate::rules::CellRouter for 
         self.many(model, cube, &coords.refs())
     }
 
+    fn read_telling(&self, model: &Model, cube: &Cube, coords: Places) -> Result<Vec<(CellValue, bool)>> {
+        self.telling(model, cube, coords)
+    }
+
+    fn read_total(
+        &self,
+        model: &Model,
+        cube: &Cube,
+        coords: &[ElementId],
+        totals: &crate::rules::Totals,
+    ) -> Result<CellValue> {
+        self.total(model, cube, coords, totals)
+    }
+
+    fn read_total_telling(
+        &self,
+        model: &Model,
+        cube: &Cube,
+        coords: &[ElementId],
+        totals: &crate::rules::Totals,
+    ) -> Result<(CellValue, bool)> {
+        self.total_telling(model, cube, coords, totals)
+    }
+
     fn local(&self, cube: &Cube) -> bool {
         self.here(cube)
     }
@@ -261,11 +350,8 @@ impl<D: std::ops::Deref<Target = Database> + Sync> crate::mdx::CellSource for Ru
         cube: &Cube,
         coords: &[ElementId],
         totals: &crate::rules::Totals,
-    ) -> Result<Option<CellValue>> {
-        match self.here(cube) {
-            true => crate::rules::read_total(model, cube, coords, totals).map(Some),
-            false => Ok(None),
-        }
+    ) -> Result<CellValue> {
+        self.total(model, cube, coords, totals)
     }
 
     fn read_cells_ref(&self, model: &Model, cube: &Cube, coords: &[&[ElementId]]) -> Result<Vec<CellValue>> {

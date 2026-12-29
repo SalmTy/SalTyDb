@@ -34,6 +34,13 @@ FROM [cube] | [database].[cube]
   total of the cube is (its rules apply); a leaf that is not under a total of the other
   hierarchy gives an empty cell. A hierarchy the query does not name restricts nothing. The
   slicer axis lists every member of the `WHERE` tuple. Such queries are worked out cell by cell.
+  Leaves count by their weights: a rule is worked out once, of the weighted totals, as at a
+  consolidation with those weights (a ratio of two totals of `3a - b` is the ratio of the two). The
+  one leaf two members share is read as itself where it counts once; where it counts by another
+  weight it is a total of one leaf, but where one of the two members is that leaf: its cell is a
+  leaf's then (`N:` rules, its text), of its numbers times the weight. Such a cell is not written
+  to, and is shown by the rights of the leaf, or of the members that meet
+  ([security](security.md#cell-security)).
 * Comments: `-- ...`, `// ...`, `/* ... */`. Strings: `'...'` or `"..."` (double the quote to
   escape it). Bracketed names escape `]` as `]]`.
 * Old-style quoted formulas (`AS '[M].[M].[A] * 2'`) are accepted when single-quoted.
@@ -52,13 +59,39 @@ and other `}` dimensions) have a single hierarchy and are exempt, so the common
 * `[Dim].[Attr]` and `[Dim].[Hier].[Attr]` (when no member has that name) are the attribute
   value of the hierarchy's current member, e.g. `Filter(set, [Entities].[Region] = 'EMEA')`.
   In a value context the attribute wins over a hierarchy of the same name.
+* The current member of a hierarchy is the row's member of its dimension, whichever hierarchy
+  of the dimension the row is of: over members of `[Entities].[By Size]`, `[Entities].[Region]`,
+  `[Entities].[Entities].[Region]`, `[Entities].[By Size].[Region]`,
+  `[Entities].CurrentMember.Properties('Region')` and `.CurrentMember.Name` all read the row's
+  member, a leaf or a consolidation. This is so in queries, set expressions, dynamic subsets and
+  processes alike; navigation (`.Parent`, `.Children`) starts from that member and stays in the
+  hierarchy it is of. In a row with members of several hierarchies of the dimension (a tuple, or
+  one `Filter` within another) the hierarchy that is named decides; where the row has no member
+  of that one, the last of the others: in `([Entities].[Entities].[Total],
+  [Entities].[By Size].[Small])`, `[Entities].[Entities].[Region]` reads `Total` and
+  `[Entities].[By Size].[Region]` reads `Small`, though the cell is that of `Small` alone. With no
+  member of the dimension in the row it is the default member of the hierarchy named; in a query
+  of a cube with that dimension, the member the cell has. A member written out is always that member.
 * `.Properties('Attr')` returns text; `.Properties('Attr', TYPED)` returns numbers for numeric
   attributes. `Properties('MEMBER_UNIQUE_NAME')` leaves out the hierarchy when it is named like
   the dimension (`[Version].[Actual]`), as TM1 does.
 * `[cube].(member, ...)` reads a cell of any cube of the database. Dimensions the tuple
   leaves out take the current member of the same dimension in the query context, otherwise
-  their default member: `[}ElementAttributes_Entities].([}ElementAttributes_Entities].[Region])`,
-  `[Rates].([Version].[Version].[Actual], [Period].[Period].CurrentMember)`. For the query's
+  their default member (everybody's: a user from whom it is hidden is shown an empty cell): `[}ElementAttributes_Entities].([}ElementAttributes_Entities].[Region])`,
+  `[Rates].([Version].[Version].[Actual], [Period].[Period].CurrentMember)`. Where the row has
+  members of several hierarchies of a dimension the tuple leaves out, none is named and they
+  meet, in queries, set expressions and dynamic subsets alike: the cell is that of the leaves
+  under all of them, empty where there are none. (The default member, where it has every leaf,
+  counts as no member when another comes after it.) A member the tuple names takes the place of the
+  row's member of the same hierarchy and meets those of the others, in queries of that cube, of
+  another and in set expressions alike: over a row `[Entities].[Entities].[North]`,
+  `[Sales].([Entities].[By Size].[Small], ...)` is the cell of the leaves of `Small` under
+  `North`. The rules of the cube that is read apply to the total, whichever node of a cluster
+  holds the cube. (An attribute is its element's
+  own: `[}ElementAttributes_Entities].([Entities].[By Size].[Small], ...)` reads that of `Small`
+  over every row, in a query of the attribute cube too. Where no element is named and the row's
+  members share several leaves, a numeric attribute is the sum over them, and empty to a user from
+  whom one of them is hidden.) For the query's
   own cube the tuple may hold calculated members of the query (named, or as a current
   member): the cell is then the tuple's as it is without the cube's name, the member's
   formula worked out there. In another cube that has the member's dimension too, the formula
@@ -226,8 +259,10 @@ The set is summed instead, tuple by tuple, in the cases that are no total:
 tuples that are not every combination of their members, a set with a
 calculated member in it, an aggregate beside a calculated member that is no
 aggregate, `Aggregate(<set>, <expression>)`, a set over a hierarchy outside
-the cube, a user who may not read every cell (each cell is read as the user
-may read it), and a cube whose cells another node of a cluster holds.
+the cube. A user who may not read the cell of every member of the set is
+shown no value; cells hidden elsewhere in the cube, under a total in the set
+too, change nothing. (Members hidden from the user are in no set: the
+aggregate is the cell at the total of the others.)
 
 `NON EMPTY` keeps an aggregate by its cells, like any other member, and gives
 the same rows and columns on every run.
@@ -249,6 +284,28 @@ the same rows and columns on every run.
   sorts without regard to case with either setting, as in TM1, and names are found without it;
   `InStr` regards case. `+` joins two texts; a text with a number,
   or in any other arithmetic, gives an empty value.
+* A number and a text are never equal and neither is above the other: `=`, `<>`, `<`, `<=`, `>` and
+  `>=` between them are all false, and `CASE x WHEN y` takes a branch where `x = y`
+  (`CASE "10" WHEN 10` does not match).
+* A text is not a number, whatever is written in it. `Sum`, `Avg`, `Min`, `Max`, `Median`, `Stdev`,
+  `Var` and their variants, and `Aggregate(set, expression)`, leave texts out: over texts alone they
+  give an empty value. A minus sign before a text gives an empty value, as other arithmetic with one
+  does, and so do `Abs`, `Int`, `Fix`, `Round`, `Sqr` and `Sgn` of one. `Val` and `CDbl` read the
+  number written in a text. (`.Properties('Size')` of a numeric attribute is a text: write
+  `.Properties('Size', TYPED)` or `[Dim].[Hier].[Size]` to calculate with it.)
+* `TopCount`, `BottomCount`, `TopSum`, `TopPercent`, `BottomSum`, `BottomPercent`, `Rank` by a value and
+  the `Drilldown...Top` and `...Bottom` functions put values in the order `Order` does: numbers by
+  number, texts as texts without regard to case (`"9"` above `"10"`), texts before numbers where a set
+  has both, an empty value among texts as an empty text. A text adds nothing to the total of `TopSum`
+  and the like: over texts alone `TopSum` gives the whole set (a target above 0 is never reached) and
+  `TopPercent` nothing.
+* A count, a place, a distance or a total to reach is a number: a text there (`Head(set, "2")`,
+  `TopCount(set, [Dim].[Hier].[a].Properties('Size'), ...)`) is an error of the query (`400`), as in TM1,
+  in `TopCount`, `TopSum` and their like, `Head`, `Tail`, `Subset`, `Item`, `Lag`, `Lead`,
+  `LastPeriods`, `ParallelPeriod`, `Descendants`, `Ancestor`, `IsGeneration`, `TM1FilterByLevel`,
+  `TM1Member`, `Drilldown...Top` and `...Bottom`. In a calculated member it is the text of the cell, as
+  other errors are, also for `Left`, `Right`, `Mid` and `InStr`; `Round` to a text gives an empty value.
+  `NULL` is 0.
 * `Order(..., ASC)` and `DESC` order within the hierarchy, as in TM1: a member stands by the
   values of its ancestors, whether or not the set has them, ancestors first (`DESC`: the whole
   the other way round); of a tuple, every member but the last keeps its hierarchy's order. Ties
@@ -290,7 +347,14 @@ Order(set, [Entities].[Entities].CurrentMember.Properties('Order', TYPED), BASC)
 
 * Without `TYPED` the result is text: a string or alias attribute as it is, a numeric attribute
   with six decimals (`3.000000`), nothing (`''`) where the element has no value or the name is
-  unknown. With `TYPED` a numeric attribute is a number, or empty.
+  unknown. With `TYPED` a numeric attribute is a number, or empty. The second argument is the word
+  `TYPED` (in any case, without quotes) or left out: anything else is a syntax error, as in TM1.
+* An intrinsic property is read under its name also where the dimension has an attribute of the same
+  name, in `.Properties` and as `[Dim].[Hier].[MEMBER_NAME]` (which needs the attribute: without one it
+  names no member). The other way round, an attribute called `NAME`, `KEY`, `UNIQUE_NAME`,
+  `MEMBER_KEY` or, unless there is an attribute `Caption`, `MEMBER_CAPTION` is read in place of the
+  property. The attribute's own value is in the attribute cube:
+  `[}ElementAttributes_Dim].([}ElementAttributes_Dim].[MEMBER_NAME])`.
 * The intrinsic properties are text with or without `TYPED`:
 
 | Property | Value |
@@ -309,6 +373,7 @@ Order(set, [Entities].[Entities].CurrentMember.Properties('Order', TYPED), BASC)
 | `ELEMENT_LEVEL` | The level counted from the leaves (leaf = 0) |
 | `HIERARCHY_UNIQUE_NAME`, `DIMENSION_UNIQUE_NAME` | `[Dim]` (`[Dim].[Hier]` for an alternate hierarchy) |
 | `MEMBER_KEY`, `KEY` | `''` |
+| `NAME`, `UNIQUE_NAME` | As `MEMBER_NAME` and `MEMBER_UNIQUE_NAME` |
 
 **Cell properties.** A cell has `Ordinal`, `Status`, `Value`, `FormatString`, `FormattedValue`,
 `Updateable`, `RuleDerived`, `Annotated`, `Consolidated`, `NullIntersected`, `Language`,
@@ -338,13 +403,33 @@ sets the format of the cells it calculates.
   element and cell security let them read (see [security.md](security.md)).
   An element the user may not read is no member where a query names it or reaches it
   (`[Region].[South]`, `.Parent`, `.NextMember`, `StrToMember`): a set is without it, a tuple
-  read for its value gives the cell without it (as for the member before a level's first),
-  a slicer at it is an error, and a dimension the query leaves out stands at the first of its
-  members the user may read.
-  A cube an expression names (`[cube].(tuple)`, `LookupCube`) is read with the same rights
-  as the cube of a query: without `READ` on it the query fails (`400`, code 65,
-  `ObjectSecurityNoReadRights`), and a cell that cell security hides is empty there, by the
-  query's own cube's name as well.
+  read for its value is an empty cell, a slicer at it is an error, and a dimension the query
+  leaves out stands at the first of its members the user may read (the slicer axis names it).
+  In a formula or a condition `DefaultMember`, `CurrentMember` where the query has no member of
+  the dimension, and a dimension `[cube].(tuple)` leaves out, are everybody's default member, or
+  none where that is hidden from the user.
+  A dimension the user may not read fails the query where it is named (`400`, code 65), and
+  every query of a cube that has it, named or not.
+* **One value for everybody:** a cell of the cube shows every user the value it shows the
+  administrator, or none ([security](security.md#one-value-for-everybody)). The formula of a
+  calculated member that reads a hidden cell, or asks something of a hidden member (`IS`,
+  `IsAncestor`, `IsLeaf`, ...) or for the name, level or weight of a hidden parent
+  (`PARENT_UNIQUE_NAME`, `PARENT_LEVEL`, `MEMBER_WEIGHT`), gives nothing, also where a function
+  over a set reads it (`Sum(<set>, ...)`, `Count(Filter(<set>, ...))`). A formula can differ
+  between users for one reason alone: a *set* holds the members the user may see, however it is
+  made (named one by one, functions, named sets, subsets), and `Sum`, `Aggregate`, `Count`, `Avg`
+  and the like are worked out over those. (So `Levels.Count` and `CHILDREN_CARDINALITY` count what
+  the user may see, and a unique name names no hidden parent.) The conditions and orders that make
+  an axis or a set of the query (`Filter`, `TopCount`, ...) take a hidden cell as empty. A formula
+  that reads such a set of the query (`Count([Big])` over `WITH SET [Big] AS Filter(...)`) gives
+  nothing where a hidden cell was met in making it: it would count the user's own rows. A dynamic
+  subset is as such a set is: made once for a query, of the cells of the query's cube, and nothing
+  to a formula where a hidden cell was met in making it. `Count(<set>)` of a set that no hidden
+  cell made reads no cell and counts. A cube an expression names (`[cube].(tuple)`, `LookupCube`)
+  is read with the same rights as the cube of a query: without `READ` on it and on each of its
+  dimensions the query fails (`400`, code 65, `ObjectSecurityNoReadRights`), and a formula that
+  reads a cell that cell security hides there gives nothing, by the query's own cube's name as
+  well.
 * **Short-circuiting:** operators that need only a prefix pass that limit down. For example,
   `Head(Filter(set, condition), 5)` stops evaluating `condition` after five matching members
   (counted after security filtering). `Subset` and literal sets behave the same way.
@@ -358,9 +443,10 @@ sets the format of the cells it calculates.
   out then, each of the two once, with the rules as they are at that time. A query of another
   database's cube (`FROM [database].[cube]`) works them out with its cells.
 * **Cell security** costs a query nothing where the user's groups are given `READ` or more
-  wherever they are given anything: the query then reads as an administrator's. A cellset is
+  wherever they are given anything: no cell is then asked about. A cellset is
   marked by the rights read in one pass over the security cube (kept for the next requests
-  while the security cube does not change), not cell by cell.
+  while the security cube does not change, by group: see [security](security.md#object-security)),
+  not cell by cell.
 
 ## Functions
 
@@ -413,8 +499,14 @@ FROM [Sales]
 * The tuple is resolved in the other database: its dimensions, hierarchies, members, subsets.
 * A dimension the tuple leaves out takes the query's current member of the dimension of the
   same name, when the other database's dimension has a member of that name in a hierarchy of the
-  same name. Otherwise it takes its default member there. Above, each period's rate is read at
+  same name. Otherwise it takes its default member there (the cell is empty where that is hidden
+  from the user there). Above, each period's rate is read at
   the same period of `Finance`'s `Period` dimension.
+* Where the query's current member is an element hidden from the user in the other database, the
+  dimension has no member there: the cell is empty, unless the tuple names a member of the
+  dimension, and conditions within the tuple read nothing of it. (With
+  `Security.HideUnknownMembers` a name that is no element there is answered the same way, in
+  dimensions with element security there and in `}Clients`.)
 * `CurrentMember` and the other functions inside the tuple work on the other database's
   hierarchies, starting from those current members.
 * Naming the query's own database is the same as `[cube].(...)`.
@@ -422,15 +514,16 @@ FROM [Sales]
 * Not available inside a set expression run without a cube (`ExecuteMDXSetExpression`), nor in
   a query a cluster hands to another node.
 
-The caller's rights in the other database apply, as described next. A cell that cell security
-there hides reads as empty.
+The caller's rights in the other database apply, as described next. A formula that reads a
+cell that cell security there hides gives nothing, and an expression within the tuple that names
+another cube of that database is refused where the user may not read it, as in a query run there.
 
 ### Rights
 
 The query and the write-back run as the caller's user in the target database, with that
 database's groups and security cubes:
-* a user missing from the target's `}Clients` gets `400`, code `65`, as for a cube without
-  `READ`;
+* a user missing from the target's `}Clients`, or disabled there, gets `400`, code `65`, as for a
+  cube without `READ`;
 * cube, element and cell security of the target apply to the cellset, and `tm1.UpdateCells`
   needs `WRITE` there (code `144` otherwise);
 * a database without security (`Mode: None`) cannot query one with security; a target without

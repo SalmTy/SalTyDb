@@ -81,6 +81,7 @@ pub(super) fn sync_attribute_objects(model: &mut Model, dim: &str, now: u64) -> 
 /// Stages a model change on a detached model copy (cell effects are
 /// discarded): for previews such as a process's pending dimension changes.
 pub fn stage_detached(model: &mut Model, op: &Op) -> Result<()> {
+    entering::keep_unlocked(model, std::slice::from_ref(op))?;
     let mut effects = Vec::new();
     stage(model, op, &mut effects, 1, now_ms())
 }
@@ -565,6 +566,58 @@ fn stage_cubes(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_limi
     Ok(())
 }
 
+/// Takes a user out of the users with everything that is theirs (locks,
+/// private objects, sandboxes, holds, reservations): gives the user it was
+/// (`None`: there is none of that name). Its element of `}Clients` is the
+/// caller's to take away.
+fn forget_user(
+    model: &mut Model,
+    name: &str,
+    effects: &mut Vec<Effect>,
+    cache_limit: usize,
+    now: u64,
+) -> Result<Option<crate::security::UserInfo>> {
+    let key = NameKey::new(name);
+    if !model.users.contains_key(&key) {
+        return Ok(None);
+    }
+    let user = Arc::make_mut(&mut model.users).shift_remove(&key);
+    if model.holds.keys().any(|(u, _)| *u == key) {
+        Arc::make_mut(&mut model.holds).retain(|(u, _), _| *u != key);
+    }
+    if model.sandboxes.keys().any(|(u, _)| *u == key) {
+        Arc::make_mut(&mut model.sandboxes).retain(|(u, _), _| *u != key);
+    }
+    // Nor do others' sandboxes stay shared with them: a user made
+    // later under the name is another, and read and wrote them.
+    let shared = |s: &crate::sandbox::Sandbox| s.shared_with.iter().any(|u| NameKey::new(u) == key);
+    if model.sandboxes.values().any(|s| shared(s)) {
+        for s in Arc::make_mut(&mut model.sandboxes).values_mut() {
+            if shared(s) {
+                Arc::make_mut(s).shared_with.retain(|u| NameKey::new(u) != key);
+            }
+        }
+    }
+    if model.private_views.keys().any(|(u, _)| *u == key) {
+        Arc::make_mut(&mut model.private_views).retain(|(u, _), _| *u != key);
+    }
+    if model.private_subsets.keys().any(|(u, _, _)| *u == key) {
+        Arc::make_mut(&mut model.private_subsets).retain(|(u, _, _), _| *u != key);
+    }
+    if model.reservations.iter().any(|r| NameKey::new(&r.user) == key) {
+        Arc::make_mut(&mut model.reservations).retain(|r| NameKey::new(&r.user) != key);
+    }
+    // Nor do their locks stay (the `LOCK` property cleared): a user
+    // made later under the name unlocked them.
+    let held: Vec<LockTarget> =
+        model.locks.values().filter(|(_, o)| NameKey::new(o) == key).map(|(t, _)| t.clone()).collect();
+    for target in held {
+        record_lock(model, &target, None, effects, cache_limit, now)?;
+        Arc::make_mut(&mut model.locks).shift_remove(&target.key());
+    }
+    Ok(user)
+}
+
 /// Stages an operation on users, their tokens and groups.
 fn stage_security(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_limit: usize, now: u64) -> Result<()> {
     match op {
@@ -674,54 +727,23 @@ fn stage_security(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_l
             }
         }
         Op::DeleteUser { name } => {
-            let key = NameKey::new(name);
-            let u = Arc::make_mut(&mut model.users)
-                .shift_remove(&key)
+            let u = forget_user(model, name, effects, cache_limit, now)?
                 .ok_or_else(|| Error::not_found("User", name.clone()))?;
-            if model.holds.keys().any(|(u, _)| *u == key) {
-                Arc::make_mut(&mut model.holds).retain(|(u, _), _| *u != key);
+            // (Its element may be gone before it: see `with_users_deleted`.)
+            let clients = model.dimension(crate::security::CLIENTS)?;
+            if clients.default_hierarchy().and_then(|h| clients.try_lookup_in(h, &u.name)).is_some() {
+                stage(
+                    model,
+                    &Op::DeleteElement {
+                        dimension: crate::security::CLIENTS.into(),
+                        hierarchy: String::new(),
+                        name: u.name,
+                    },
+                    effects,
+                    cache_limit,
+                    now,
+                )?;
             }
-            if model.sandboxes.keys().any(|(u, _)| *u == key) {
-                Arc::make_mut(&mut model.sandboxes).retain(|(u, _), _| *u != key);
-            }
-            // Nor do others' sandboxes stay shared with them: a user made
-            // later under the name is another, and read and wrote them.
-            let shared = |s: &crate::sandbox::Sandbox| s.shared_with.iter().any(|u| NameKey::new(u) == key);
-            if model.sandboxes.values().any(|s| shared(s)) {
-                for s in Arc::make_mut(&mut model.sandboxes).values_mut() {
-                    if shared(s) {
-                        Arc::make_mut(s).shared_with.retain(|u| NameKey::new(u) != key);
-                    }
-                }
-            }
-            if model.private_views.keys().any(|(u, _)| *u == key) {
-                Arc::make_mut(&mut model.private_views).retain(|(u, _), _| *u != key);
-            }
-            if model.private_subsets.keys().any(|(u, _, _)| *u == key) {
-                Arc::make_mut(&mut model.private_subsets).retain(|(u, _, _), _| *u != key);
-            }
-            if model.reservations.iter().any(|r| NameKey::new(&r.user) == key) {
-                Arc::make_mut(&mut model.reservations).retain(|r| NameKey::new(&r.user) != key);
-            }
-            // Nor do their locks stay (the `LOCK` property cleared): a user
-            // made later under the name unlocked them.
-            let held: Vec<LockTarget> =
-                model.locks.values().filter(|(_, o)| NameKey::new(o) == key).map(|(t, _)| t.clone()).collect();
-            for target in held {
-                record_lock(model, &target, None, effects, cache_limit, now)?;
-                Arc::make_mut(&mut model.locks).shift_remove(&target.key());
-            }
-            stage(
-                model,
-                &Op::DeleteElement {
-                    dimension: crate::security::CLIENTS.into(),
-                    hierarchy: String::new(),
-                    name: u.name,
-                },
-                effects,
-                cache_limit,
-                now,
-            )?;
         }
         Op::SetUserGroups { user, groups } => {
             use crate::security::*;
@@ -1047,21 +1069,19 @@ fn stage_user_objects(model: &mut Model, op: &Op) -> Result<()> {
             if map.contains_key(&NameKey::new(name)) {
                 return Err(Error::exists("Subset", name.clone()));
             }
-            map.insert(
-                NameKey::new(name),
-                crate::dimension::Subset {
-                    name: name.clone(),
-                    expression: expression.clone(),
-                    elements: elements.clone(),
-                },
-            );
+            let subset = crate::dimension::Subset {
+                name: name.clone(),
+                expression: expression.clone(),
+                elements: elements.clone(),
+            };
+            Arc::make_mut(map).insert(NameKey::new(name), Arc::new(subset));
         }
         Op::DeletePrivateSubset { user, dimension, hierarchy, name } => {
             let d = model.dimension(dimension)?.clone();
             let h = d.hierarchy_or_err(&hier_name(&d, hierarchy))?;
             let key = (NameKey::new(user), NameKey::new(d.name()), NameKey::new(h.name()));
             let ps = Arc::make_mut(&mut model.private_subsets);
-            let map = ps.get_mut(&key).ok_or_else(|| Error::not_found("Subset", name.clone()))?;
+            let map = Arc::make_mut(ps.get_mut(&key).ok_or_else(|| Error::not_found("Subset", name.clone()))?);
             map.shift_remove(&NameKey::new(name)).ok_or_else(|| Error::not_found("Subset", name.clone()))?;
             if map.is_empty() {
                 ps.shift_remove(&key);
@@ -1074,25 +1094,33 @@ fn stage_user_objects(model: &mut Model, op: &Op) -> Result<()> {
                 d.lookup_in(h, e)?;
             }
             let key = (NameKey::new(user), NameKey::new(d.name()), NameKey::new(h.name()));
-            let sub = Arc::make_mut(&mut model.private_subsets)
-                .get_mut(&key)
-                .and_then(|m| m.get_mut(&NameKey::new(name)))
-                .ok_or_else(|| Error::not_found("Subset", name.clone()))?;
+            let sub = own_subset_mut(model, &key, name)?;
             crate::dimension::add_to_static_subset(sub, elements, None)?;
         }
         Op::RemovePrivateSubsetElements { user, dimension, hierarchy, name, elements } => {
             let d = model.dimension(dimension)?.clone();
             let h = d.hierarchy_or_err(&hier_name(&d, hierarchy))?;
             let key = (NameKey::new(user), NameKey::new(d.name()), NameKey::new(h.name()));
-            let sub = Arc::make_mut(&mut model.private_subsets)
-                .get_mut(&key)
-                .and_then(|m| m.get_mut(&NameKey::new(name)))
-                .ok_or_else(|| Error::not_found("Subset", name.clone()))?;
+            let sub = own_subset_mut(model, &key, name)?;
             sub.elements = crate::dimension::kept_in_static_subset(&d, h, sub, elements.as_deref())?;
         }
         _ => unreachable!("stage_user_objects is given only its own operations"),
     }
     Ok(())
+}
+
+/// A private subset to change: a copy of its own where another version of
+/// the model still has it (everybody else's stay the ones they were).
+fn own_subset_mut<'m>(
+    model: &'m mut Model,
+    of: &(NameKey, NameKey, NameKey),
+    name: &str,
+) -> Result<&'m mut crate::dimension::Subset> {
+    Arc::make_mut(&mut model.private_subsets)
+        .get_mut(of)
+        .and_then(|own| Arc::make_mut(own).get_mut(&NameKey::new(name)))
+        .map(Arc::make_mut)
+        .ok_or_else(|| Error::not_found("Subset", name.to_string()))
 }
 
 /// Stages an operation on locks, two-phase transactions, data reservations and consolidation holds.
@@ -1326,7 +1354,7 @@ fn stage_objects(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_li
                 // (they are then inactive; the rule check action reports why).
                 Some(text) => {
                     let rules = match model.rules.get(&key) {
-                        Some(old) => old.revised(text),
+                        Some(old) => old.revised(text, &c),
                         None => crate::rules::CubeRules::new(text.to_string()),
                     };
                     model.rules.insert(key, rules);
@@ -1407,7 +1435,7 @@ fn stage_objects(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_li
                 let (written, writes) = validate_writes(model, cube, cells, op.adds())?;
                 effects.push(cell_effect(written, writes, op.adds()));
                 if names_equal(cube, crate::security::CLIENT_PROPERTIES) {
-                    sync_disabled_users(model, cells);
+                    sync_disabled_users(model, cells, op.adds(), now);
                 }
             }
         }
@@ -1602,20 +1630,39 @@ fn write_property(
     Ok(())
 }
 
-/// `IsDisabled` written in `}ClientProperties` disables or enables the user.
-pub(super) fn sync_disabled_users(model: &mut Model, cells: &[CellWrite]) {
-    use crate::security::{CLIENTS, CLIENT_PROPERTIES};
-    let (Ok(clients), Ok(props)) = (model.dimension(CLIENTS), model.dimension(CLIENT_PROPERTIES)) else { return };
-    let Some(disabled) = props.lookup_default("IsDisabled") else { return };
-    let changes: Vec<(String, bool)> = cells
-        .iter()
-        .filter(|c| c.coords.len() == 2 && c.coords[1] == disabled && clients.element(c.coords[0]).is_some())
-        .map(|c| (clients.element_name(c.coords[0]).to_string(), c.value.as_number().unwrap_or(0.0) == 0.0))
-        .collect();
-    for (user, enabled) in changes {
+/// `IsDisabled` written in `}ClientProperties` disables or enables the
+/// user; added to (`adds`), by what the cell then holds. A user enabled is
+/// in use from now, as one enabled by `Op::UpdateUser` is.
+pub(super) fn sync_disabled_users(model: &mut Model, cells: &[CellWrite], adds: bool, now: u64) {
+    use crate::security::{enabled_by, CLIENTS, CLIENT_PROPERTIES};
+    if adds {
+        // (One after another: a cell may be added to more than once.)
+        for c in cells {
+            let mut c = c.clone();
+            {
+                let (Ok(clients), Ok(cube)) = (model.dimension(CLIENTS), model.cube(CLIENT_PROPERTIES)) else { return };
+                // (The cell follows the user, whom a change before this one
+                // may have changed, its write not yet applied: of an
+                // enabled user it is 0, of a disabled one not.)
+                let user = clients.element(c.coords[0]).and_then(|_| model.user(clients.element_name(c.coords[0])));
+                let was = match (user.map(|u| u.enabled), model.read_cell(cube, &c.coords)) {
+                    (Some(false), Ok(CellValue::Number(n))) if n != 0.0 => n,
+                    (Some(false), _) => 1.0,
+                    _ => 0.0,
+                };
+                c.value = CellValue::Number(was + c.value.as_number().unwrap_or(0.0));
+            }
+            sync_disabled_users(model, &[c], false, now);
+        }
+        return;
+    }
+    for (user, enabled) in enabled_by(model, CLIENT_PROPERTIES, cells) {
         if model.users.get(&NameKey::new(&user)).is_some_and(|u| u.enabled != enabled) {
             if let Some(u) = Arc::make_mut(&mut model.users).get_mut(&NameKey::new(&user)) {
                 u.enabled = enabled;
+                if enabled {
+                    u.last_active_ms = u.last_active_ms.max(now);
+                }
             }
         }
     }
@@ -1754,6 +1801,8 @@ pub(super) fn write_attribute_cells(model: &mut Model, dim: &str, cells: &[CellW
 
 /// Checks leaf writes against a model and coerces values to the cell type.
 /// Structure changes to a locked dimension fail (the reference server code 67).
+/// (Asked of what a log holds too: sorting and the like are refused where
+/// they come in, see `entering::keep_unlocked`.)
 pub(super) fn check_dimension_lock(model: &Model, op: &Op) -> Result<()> {
     let dim = match op {
         Op::CreateHierarchy { dimension, .. }
@@ -1769,13 +1818,15 @@ pub(super) fn check_dimension_lock(model: &Model, op: &Op) -> Result<()> {
         | Op::DeleteAttribute { dimension, .. } => dimension,
         _ => return Ok(()),
     };
-    if model.lock_owner(&LockTarget::Dimension(dim.clone())).is_some() {
-        return Err(Error::denied_as(
-            Denial::NoWrite,
-            format!("Dimension '{dim}' is locked: its structure cannot be changed."),
-        ));
+    match model.lock_owner(&LockTarget::Dimension(dim.to_string())) {
+        Some(_) => Err(dimension_locked(dim)),
+        None => Ok(()),
     }
-    Ok(())
+}
+
+/// The refusal to change the structure of a dimension that is locked.
+pub(super) fn dimension_locked(dim: &str) -> Error {
+    Error::denied_as(Denial::NoWrite, format!("Dimension '{dim}' is locked: its structure cannot be changed."))
 }
 
 /// Cell writes to a locked cube (code 146) or to cells of a locked element
@@ -1786,14 +1837,20 @@ pub(super) fn check_cell_locks(model: &Model, cube: &Cube, dims: &[Arc<Dimension
     }
     let locked = locked_elements(model, cube, dims);
     if locked.iter().any(|&(i, e)| cells.iter().any(|c| c.coords.get(i) == Some(&e))) {
-        return Err(Error::denied_as(Denial::Cell, "An element of the cell is locked: the cell cannot be written."));
+        return Err(element_locked());
     }
     Ok(())
 }
 
+/// How often the locks of a model were gone through for the cells of a
+/// write (counted for the tests: once a request, not once a cell).
+#[doc(hidden)]
+pub static LOCKS_WALKED: AtomicU64 = AtomicU64::new(0);
+
 /// The elements of `cube` (`dims` its dimensions) that locks hold, by
 /// place.
 pub(crate) fn locked_elements(model: &Model, cube: &Cube, dims: &[Arc<Dimension>]) -> Vec<(usize, ElementId)> {
+    LOCKS_WALKED.fetch_add(1, Ordering::Relaxed);
     model
         .locks
         .values()
@@ -1805,6 +1862,42 @@ pub(crate) fn locked_elements(model: &Model, cube: &Cube, dims: &[Arc<Dimension>
             _ => None,
         })
         .collect()
+}
+
+/// What locks hold of a cube, worked out once for the cells a request
+/// writes (for each cell, every lock of the model was gone through).
+pub struct CellLocks {
+    cube: bool,
+    elements: Vec<(usize, ElementId)>,
+}
+
+impl CellLocks {
+    pub fn of(model: &Model, cube: &Cube) -> Result<CellLocks> {
+        if !model.has_locks() {
+            return Ok(CellLocks { cube: false, elements: Vec::new() });
+        }
+        Ok(CellLocks {
+            cube: model.lock_owner(&LockTarget::Cube(cube.name().to_string())).is_some(),
+            elements: locked_elements(model, cube, &model.cube_dims(cube)?),
+        })
+    }
+
+    /// Refuses a value written to a cell a lock holds, for every user, as
+    /// the write itself is refused: a total is written as its leaves, which
+    /// the lock on it does not hold.
+    pub fn check(&self, coords: &[ElementId]) -> Result<()> {
+        if self.cube {
+            return Err(Error::denied(Denial::CubeLocked));
+        }
+        if self.elements.iter().any(|&(i, e)| coords.get(i) == Some(&e)) {
+            return Err(element_locked());
+        }
+        Ok(())
+    }
+}
+
+fn element_locked() -> Error {
+    Error::denied_as(Denial::Cell, "An element of the cell is locked: the cell cannot be written.")
 }
 
 /// Whether a cell is locked against writes (its cube or one of its elements).

@@ -153,7 +153,9 @@ pub(super) fn private_views_snapshot(model: &Model) -> Vec<(String, String, Vec<
         .collect()
 }
 
-pub(super) fn private_subsets_snapshot(model: &Model) -> Vec<(String, String, String, Vec<crate::dimension::Subset>)> {
+pub(super) fn private_subsets_snapshot(
+    model: &Model,
+) -> Vec<(String, String, String, Vec<Arc<crate::dimension::Subset>>)> {
     model
         .private_subsets
         .iter()
@@ -201,7 +203,8 @@ pub(super) fn restore(data: CheckpointData, cache_limit: usize, shards: &Shards)
     if !data.private_subsets.is_empty() {
         let ps = Arc::make_mut(&mut model.private_subsets);
         for (user, dim, hier, subsets) in data.private_subsets {
-            let map = ps.entry((NameKey::new(&user), NameKey::new(&dim), NameKey::new(&hier))).or_default();
+            let own = ps.entry((NameKey::new(&user), NameKey::new(&dim), NameKey::new(&hier))).or_default();
+            let map = Arc::make_mut(own);
             for s in subsets {
                 map.insert(NameKey::new(&s.name), s);
             }

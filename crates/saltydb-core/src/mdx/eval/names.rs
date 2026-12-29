@@ -3,6 +3,10 @@
 
 use super::*;
 
+/// Whether the user may know of an element (`None` in its place: of every
+/// one).
+pub(super) type Seen<'s> = &'s dyn Fn(ElementId) -> bool;
+
 impl<'a> Evaluator<'a> {
     // ----- names -----
 
@@ -15,9 +19,11 @@ impl<'a> Evaluator<'a> {
 
     /// `[Dim].[Hier].[...]` for an element's first occurrence (see
     /// [`Self::member_path`]).
-    pub fn unique_name_of(dim: &Dimension, h: &Hierarchy, e: ElementId) -> String {
+    /// (`seen`: whether the reader may know of an element: no other is
+    /// named.)
+    pub fn unique_name_of(dim: &Dimension, h: &Hierarchy, e: ElementId, seen: &dyn Fn(ElementId) -> bool) -> String {
         let (mut out, mut path) = (String::new(), Vec::new());
-        Self::push_unique_name_of(&mut out, &mut path, dim, h, e, None);
+        Self::push_unique_name_of(&mut out, &mut path, dim, h, e, None, Some(seen));
         out
     }
 
@@ -31,8 +37,9 @@ impl<'a> Evaluator<'a> {
         h: &Hierarchy,
         e: ElementId,
         ups: Option<&[ElementId]>,
+        seen: Option<Seen>,
     ) {
-        Self::member_path(path, h, e, ups);
+        Self::member_path(path, h, e, ups, seen);
         out.reserve(16 + dim.name().len() + h.name().len() + 16 * path.len());
         out.push('[');
         push_esc(out, dim.name());
@@ -57,7 +64,16 @@ impl<'a> Evaluator<'a> {
     /// root was written before.)
     /// (`ups`: the occurrence's ancestors, its parent first, when it is
     /// not the element's first occurrence.)
-    pub(super) fn member_path(path: &mut Vec<ElementId>, h: &Hierarchy, e: ElementId, ups: Option<&[ElementId]>) {
+    /// (`seen`: an ancestor the user may not know of is not named, nor
+    /// what is above it: the occurrences are told apart by the others.)
+    pub(super) fn member_path(
+        path: &mut Vec<ElementId>,
+        h: &Hierarchy,
+        e: ElementId,
+        ups: Option<&[ElementId]>,
+        seen: Option<Seen>,
+    ) {
+        let seen = |e: &ElementId| seen.is_none_or(|s| s(*e));
         path.clear();
         path.push(e);
         let tables = h.member_tables();
@@ -68,10 +84,10 @@ impl<'a> Evaluator<'a> {
         // first parents up.
         let mut own = vec![e];
         match ups {
-            Some(ups) => own.extend_from_slice(ups),
+            Some(ups) => own.extend(ups.iter().copied().take_while(seen)),
             None => {
                 let mut cur = tables.parent(e);
-                while let Some(p) = cur {
+                while let Some(p) = cur.filter(seen) {
                     own.push(p);
                     if own.len() > 10_000 {
                         break;
@@ -85,13 +101,13 @@ impl<'a> Evaluator<'a> {
         let mut stack: Vec<Vec<ElementId>> = vec![vec![e]];
         while let Some(p) = stack.pop() {
             let top = *p.last().expect("a path");
-            let parents = h.parents(top);
+            let parents: Vec<ElementId> = h.parents(top).iter().copied().filter(seen).collect();
             if parents.is_empty() || p.len() > 10_000 {
                 all.push(p);
             } else {
                 for q in parents {
                     let mut next = p.clone();
-                    next.push(*q);
+                    next.push(q);
                     stack.push(next);
                 }
             }
@@ -130,6 +146,7 @@ impl<'a> Evaluator<'a> {
         match m.id {
             MId::Element(e) => {
                 let (mut out, mut path) = (String::new(), Vec::new());
+                let seen = |e: ElementId| self.visible(Mem::el(m.h, e));
                 Self::push_unique_name_of(
                     &mut out,
                     &mut path,
@@ -137,6 +154,7 @@ impl<'a> Evaluator<'a> {
                     self.h(m.h),
                     e,
                     self.occurrence_ups(m).as_deref(),
+                    self.secured.then_some(&seen as Seen),
                 );
                 out
             }
@@ -147,9 +165,11 @@ impl<'a> Evaluator<'a> {
     }
 
     /// A subset of a hierarchy: the user's private one first, then the public one.
-    pub(super) fn find_subset(&self, h: u16, name: &str) -> Option<crate::dimension::Subset> {
+    pub(super) fn find_subset(&self, h: u16, name: &str) -> Option<Arc<crate::dimension::Subset>> {
         let hi = &self.hiers[h as usize];
-        self.filter.private_subset(hi.dim.name(), &hi.hier, name).or_else(|| self.h(h).subset(name).cloned())
+        self.filter
+            .private_subset(hi.dim.name(), &hi.hier, name)
+            .or_else(|| self.h(h).subset(name).cloned().map(Arc::new))
     }
 
     /// The subset the subset function names, by its scope argument:
@@ -162,13 +182,13 @@ impl<'a> Evaluator<'a> {
         name: &str,
         scope: Option<&Expr>,
         ctx: &[Mem],
-    ) -> Result<crate::dimension::Subset> {
+    ) -> Result<Arc<crate::dimension::Subset>> {
         let public = match scope {
             Some(a) => Self::text(&self.eval_scalar(a, ctx)?).eq_ignore_ascii_case("public"),
             None => false,
         };
         match public {
-            true => self.h(h).subset(name).cloned(),
+            true => self.h(h).subset(name).cloned().map(Arc::new),
             false => self.find_subset(h, name),
         }
         .ok_or_else(|| Error::not_found("Subset", name.to_string()))
@@ -181,26 +201,87 @@ impl<'a> Evaluator<'a> {
         subset: &crate::dimension::Subset,
         limit: Option<usize>,
     ) -> Result<Vec<Tuple>> {
-        let s: Vec<Tuple> = match &subset.expression {
-            Some(src) => {
-                // (A subset whose expression leads back to itself is told,
-                // as a query's set is: see `making_sets`.)
-                let making = (h, NameKey::new(&subset.name));
-                if self.making_subsets.contains(&making) {
-                    return Err(err(format!("subset '{}' is recursive", subset.name)));
-                }
-                self.making_subsets.push(making);
-                let e = crate::mdx::parser::parse_expression(src);
-                let r = e.and_then(|e| {
-                    let base = self.default_context()?;
-                    self.eval_set(&e, &base, None)
-                });
-                self.making_subsets.pop();
-                r?
-            }
-            None => subset.elements.iter().filter_map(|e| self.find_member(h, e)).map(|m| vec![m]).collect(),
-        };
+        if let Some(src) = &subset.expression {
+            let set = self.dynamic_set(h, &subset.name, src)?;
+            return Ok(set[..limit.map_or(set.len(), |l| l.min(set.len()))].to_vec());
+        }
+        let s = subset.elements.iter().filter_map(|e| self.find_member(h, e)).map(|m| vec![m]).collect();
         Ok(self.secure(s, limit))
+    }
+
+    /// The set of a dynamic subset, worked out the first time the query
+    /// asks for it, as a set of the query's own is (see `query_set`): it is
+    /// the same wherever it is read. (By its expression: a private and a
+    /// public subset may have one name.)
+    fn dynamic_set(&mut self, h: u16, name: &str, src: &str) -> Result<Arc<Vec<Tuple>>> {
+        let key = (src.to_string(), self.lenient_members);
+        if let Some(set) = self.subset_sets.get(&key).cloned() {
+            self.met_set(&set)?;
+            return Ok(set);
+        }
+        // (A subset whose expression leads back to itself is told, as a
+        // query's set is: see `making_sets`.)
+        let making = (h, NameKey::new(name));
+        if self.making_subsets.contains(&making) {
+            return Err(err(format!("subset '{name}' is recursive")));
+        }
+        self.making_subsets.push(making);
+        let made = self.for_the_query(|me| {
+            me.with_parsed(src, |me, e| {
+                let base = me.default_context()?;
+                me.eval_set(e, &base, None)
+            })?
+        });
+        self.making_subsets.pop();
+        let set = made?;
+        // (An axis it leaves empty for want of a member asks why: see
+        // `eval_axes`.)
+        if !(set.is_empty() && self.missing_member.get()) {
+            self.subset_sets.insert(key, set.clone());
+        }
+        self.met_set(&set)?;
+        Ok(set)
+    }
+
+    /// Makes a set that is kept for the whole query, whatever asks for it
+    /// first: of the cells as they are where a formula is only looked
+    /// through for the cells it reads, and of the query's cube where the
+    /// formula is worked out in another; a set, not what a value or a
+    /// formula makes of it (see `default_named`, `met_set`).
+    fn for_the_query(&mut self, make: impl FnOnce(&mut Self) -> Result<Vec<Tuple>>) -> Result<Arc<Vec<Tuple>>> {
+        let in_value = std::mem::replace(&mut self.in_value, false);
+        let in_formula = std::mem::replace(&mut self.in_formula, false);
+        let (collecting, noted) = (self.collecting.take(), std::mem::take(&mut self.noted));
+        let elsewhere = self.elsewhere.take();
+        let made = self.set_kept(make);
+        (self.collecting, self.noted, self.elsewhere) = (collecting, noted, elsewhere);
+        (self.in_value, self.in_formula) = (in_value, in_formula);
+        made
+    }
+
+    /// Works `f` out of the expression a text gives (an error: of the text).
+    /// The expression is held where figures over sets were kept by it: they
+    /// are known by its address, which another text's would have next.
+    pub(super) fn with_parsed<R>(&mut self, text: &str, f: impl FnOnce(&mut Self, &Expr) -> R) -> Result<R> {
+        if let Some(e) = self.parsed.get(text).and_then(|of| of.first()).cloned() {
+            return Ok(f(self, &e));
+        }
+        let e = Arc::new(crate::mdx::parser::parse_expression(text)?);
+        let before = self.keys_made;
+        let r = f(self, &e);
+        if self.keys_made != before {
+            // (Worked out within itself, a text has more than one.)
+            self.parsed.entry(text.to_string()).or_default().push(e);
+        }
+        Ok(r)
+    }
+
+    /// Whether a name that is no element of a hierarchy is answered as a
+    /// hidden element's name is (see `MdxOptions::conceal_unknown_members`).
+    pub(super) fn conceals(&self, h: u16) -> bool {
+        self.opts.conceal_unknown_members
+            && self.secured
+            && self.filter.restricts_dimension(self.hiers[h as usize].dim.name())
     }
 
     pub(super) fn find_member(&self, h: u16, name: &str) -> Option<Mem> {
@@ -237,8 +318,14 @@ impl<'a> Evaluator<'a> {
 
     /// Depth-first walk of a hierarchy (the reference server `.Members`): roots in index order,
     /// children in edge order; multi-parent elements appear under each parent.
+    /// (To a user under each parent they may read, once where they read
+    /// none: once more would be a parent hidden from them.)
     pub(super) fn dfs_members(&self, h: u16) -> Vec<Mem> {
         let hier = self.h(h);
+        let secured = self.secured && self.filter.restricts_dimension(self.hiers[h as usize].dim.name());
+        if secured && !hier.member_tables().is_single() {
+            return self.seen_members(h);
+        }
         let mut out = Vec::with_capacity(hier.len());
         let mut stack: Vec<Mem> = hier.roots().map(|e| Mem::el(h, e)).collect();
         stack.reverse();
@@ -247,6 +334,31 @@ impl<'a> Evaluator<'a> {
             let mut kids = self.children(m);
             kids.reverse();
             stack.extend(kids);
+        }
+        out
+    }
+
+    /// `dfs_members` as a user with elements hidden from them has them.
+    fn seen_members(&self, h: u16) -> Vec<Mem> {
+        let hier = self.h(h);
+        let seen: rustc_hash::FxHashSet<ElementId> = hier.members().filter(|e| self.visible(Mem::el(h, *e))).collect();
+        let mut out = Vec::with_capacity(seen.len());
+        // (A member, and whether it is met under one that is seen.)
+        let mut stack: Vec<(Mem, bool)> = hier.roots().map(|e| (Mem::el(h, e), false)).collect();
+        stack.reverse();
+        let mut met = rustc_hash::FxHashSet::default();
+        while let Some((m, under)) = stack.pop() {
+            let MId::Element(e) = m.id else { continue };
+            let there = seen.contains(&e);
+            // Under a hidden parent: not where it is under a seen one too,
+            // nor twice; a hidden one is gone through once.
+            if !(there && under) && (there && hier.parents(e).iter().any(|p| seen.contains(p)) || !met.insert(e)) {
+                continue;
+            }
+            if there {
+                out.push(m);
+            }
+            stack.extend(self.children(m).into_iter().rev().map(|c| (c, there)));
         }
         out
     }
@@ -279,9 +391,20 @@ impl<'a> Evaluator<'a> {
         Ok(found)
     }
 
+    /// Whether the user may name a dimension in the query: one they may
+    /// read, or one of the query's own cube (a query of a cube over a
+    /// dimension hidden from its user is refused whole: here it is an
+    /// administrator's).
+    pub(super) fn may_name(&self, dim: &Dimension) -> bool {
+        self.dims.iter().any(|d| names_equal(d.name(), dim.name())) || self.filter.dimension_readable(dim.name())
+    }
+
     pub(super) fn find_hierarchy(&mut self, parts: &[IdPart], member_follows: bool) -> Result<Option<(u16, usize)>> {
         let Ok(dim) = self.model.dimension(&parts[0].name) else { return Ok(None) };
         let dim = dim.clone();
+        if !self.may_name(&dim) {
+            return Err(Error::denied(crate::Denial::NoRead));
+        }
         if let Some(p1) = parts.get(1) {
             if let Some(h) = dim.hierarchy(&p1.name) {
                 let hn = h.name().to_string();
@@ -322,8 +445,9 @@ impl<'a> Evaluator<'a> {
     /// itself needs: before that), with the members the user may not see
     /// left out.
     pub(super) fn query_set(&mut self, key: &NameKey) -> Result<Option<Arc<Vec<Tuple>>>> {
-        if let Some(set) = self.sets.get(key) {
-            return Ok(Some(set.clone()));
+        if let Some(set) = self.sets.get(key).cloned() {
+            self.met_set(&set)?;
+            return Ok(Some(set));
         }
         let Some(expr) = self.set_exprs.get(key).cloned() else { return Ok(None) };
         if self.making_sets.contains(key) {
@@ -339,11 +463,12 @@ impl<'a> Evaluator<'a> {
             None => self.default_context()?,
         };
         self.making_sets.push(key.clone());
-        let made = crate::with_stack(|| self.eval_set(&expr, &ctx, None));
+        let made = crate::with_stack(|| self.for_the_query(|me| me.eval_set(&expr, &ctx, None)));
         self.making_sets.pop();
-        let set = Arc::new(made?);
+        let set = made?;
         NAMED_SETS_MADE.with(|n| n.set(n.get() + 1));
         self.sets.insert(key.clone(), set.clone());
+        self.met_set(&set)?;
         Ok(Some(set))
     }
 
@@ -426,10 +551,8 @@ impl<'a> Evaluator<'a> {
                     None if self.lenient_members => Ok(V::Member(None)),
                     // (Answered as a hidden element's name is: see
                     // `MdxOptions::conceal_unknown_members`.)
-                    None if self.opts.conceal_unknown_members
-                        && self.secured
-                        && self.filter.restricts_dimension(self.hiers[h as usize].dim.name()) =>
-                    {
+                    None if self.conceals(h) => {
+                        self.met_hidden.set(true);
                         self.hidden_ids.insert(parts.to_vec());
                         Ok(V::Member(None))
                     }

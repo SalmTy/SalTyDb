@@ -37,10 +37,10 @@ impl CubeRules {
     /// took 0.65 to 0.85 s, as the first time. (The text is the new one,
     /// compiled again when it is asked for: what is read from it, such as
     /// the rules a client is given, is what was written.)
-    pub fn revised(self: &Arc<CubeRules>, text: &str) -> Arc<CubeRules> {
+    pub fn revised(self: &Arc<CubeRules>, text: &str, cube: &Cube) -> Arc<CubeRules> {
         if self.text == text {
             self.clone()
-        } else if parser::same_calculation(&self.text, text) {
+        } else if parser::same_calculation(&self.text, text, cube.dimensions()) {
             Self::with_id(text.to_string(), self.id)
         } else {
             Self::new(text.to_string())
@@ -118,8 +118,9 @@ impl CubeRules {
     /// (From the text alone: rules are compiled by what reads attributes.)
     pub(crate) fn gives_attribute(&self, d: &Dimension, attribute: &str) -> bool {
         let named = self.named.get_or_init(|| {
-            parser::parse(&self.text)
-                .unwrap_or_default()
+            let dims = [d.name().to_string(), format!("{}{}", crate::cube::ATTRIBUTES_PREFIX, d.name())];
+            parser::parse_measured(&self.text, &dims)
+                .map_or_else(|_| Vec::new(), |(statements, _)| statements)
                 .into_iter()
                 .filter(|s| s.qualifier == Qualifier::Str)
                 .map(|s| s.area.into_iter().flat_map(|r| r.elems).collect())
@@ -758,6 +759,9 @@ pub(super) enum FuncKind {
     /// A function of a dimension's elements, shared with processes.
     Element(crate::dimension::ElementFn),
     IsLeaf,
+    /// `!Dim:Hierarchy`: the name of the cell's element where it is one of
+    /// the hierarchy, no text elsewhere.
+    ElementIn,
     /// A function of its arguments alone (`scalar`), shared with processes.
     Scalar,
     /// One the compiler turns into something else, or the evaluation does
@@ -767,6 +771,8 @@ pub(super) enum FuncKind {
 
 impl Func {
     pub(super) const IF: Func = Func { name: "IF", kind: FuncKind::If, numeric: None };
+    /// (A name no rule can call it by.)
+    const ELEMENT_IN: Func = Func { name: "element in", kind: FuncKind::ElementIn, numeric: None };
 
     /// The function of a name (in upper case, as the parser gives it).
     pub(super) fn named(name: &str) -> Option<Func> {
@@ -822,6 +828,7 @@ impl Func {
                 | FuncKind::Element(_)
                 | FuncKind::DNext
                 | FuncKind::DnLev
+                | FuncKind::ElementIn
         )
     }
 
@@ -1090,7 +1097,19 @@ impl Compiler<'_> {
                 }
                 CExpr::Cell(subst, CellRef::default())
             }
-            RExpr::DimElem(d) => CExpr::DimElem(self.dim_pos(d, line)?),
+            RExpr::DimElem(d) => match d.split_once(':') {
+                Some((d, h)) => {
+                    let p = self.dim_pos(d.trim(), line)?;
+                    // (No hierarchy named: the element, of whichever.)
+                    if h.trim().is_empty() {
+                        CExpr::DimElem(p)
+                    } else {
+                        let of = CExpr::Str(format!("{}:{}", self.dims[p].name(), h.trim()));
+                        CExpr::Call(Func::ELEMENT_IN, vec![of, CExpr::DimElem(p)])
+                    }
+                }
+                None => CExpr::DimElem(self.dim_pos(d, line)?),
+            },
             RExpr::Neg(x) => CExpr::Neg(Box::new(self.expr(x, line)?)),
             RExpr::Not(x) => CExpr::Not(Box::new(self.expr(x, line)?)),
             RExpr::Bin(op, a, b) => {
@@ -1280,6 +1299,7 @@ fn certainly(e: &CExpr) -> Option<crate::scalar::Returns> {
         }
         CExpr::Call(f, _) => match f.as_str() {
             "ATTRS" => Some(Str),
+            _ if f.kind == FuncKind::ElementIn => Some(Str),
             "ATTRN" => Some(Num),
             name => crate::scalar::signature(name).map(|(_, gives)| gives),
         },
@@ -2007,7 +2027,7 @@ pub(super) fn union(a: Support, b: Support) -> Support {
 
 /// Compiles rule text against a model.
 pub fn compile(text: &str, model: &Model, cube: &Cube) -> std::result::Result<Compiled, RuleError> {
-    let (statements, tallest) = parser::parse_measured(text)?;
+    let (statements, tallest) = parser::parse_measured(text, cube.dimensions())?;
     // An expression is read into its compiled form, and looked over for
     // what it depends on, a call per level: one with a long row of
     // operators on a stack of its own, big enough for the row (the usual
@@ -2138,7 +2158,7 @@ pub(super) fn compile_statements(
         incremental: Default::default(),
         named_at: Default::default(),
         covered: Default::default(),
-        undefvals: parser::declares_undefvals(text),
+        undefvals: parser::declares_undefvals(text, cube.dimensions()),
         tallest: 0,
     })
 }
@@ -2321,6 +2341,11 @@ pub(super) fn linear(e: &CExpr, dims: &[Arc<Dimension>]) -> Option<Vec<Term>> {
     };
     let mut out = out;
     for t in out.iter_mut() {
+        // (Nothing times a cell is nothing, whatever the cell: see `times`.
+        // The total over it took in what an error cell gave.)
+        if t.coef == 0.0 {
+            *t = Term { coef: 0.0, factor: None, cell: None, db: None };
+        }
         if let Some((_, positions)) = t.factor.as_mut() {
             positions.sort_unstable();
             positions.dedup();

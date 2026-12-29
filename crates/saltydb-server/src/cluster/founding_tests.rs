@@ -997,7 +997,7 @@ fn a_database_not_served_yet_is_not_read_through_another() {
             strict_names: false,
             identity: None,
             sandbox: None,
-            session_subsets: Vec::new(),
+            session_subsets: Default::default(),
             catalog: 0,
         };
         handle(c, msg, 1)

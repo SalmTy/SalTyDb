@@ -87,6 +87,12 @@ pub trait Hooks: Send + Sync + std::fmt::Debug {
         process: &str,
         user: &str,
     ) -> Option<(saltydb_core::cancel::Token, Box<dyn std::any::Any + Send>)>;
+    /// Whether the run may not set its own user's password: it is for a
+    /// session an application token opened, and has no current password to
+    /// show for it.
+    fn keeps_own_password(&self) -> bool {
+        false
+    }
 }
 
 /// The result of an execution.
@@ -977,7 +983,9 @@ impl<'db> Run<'db, '_> {
     }
 
     /// Whether the run's user has a capability (`}Capabilities`); a run
-    /// for no known user (the server's own) has them all.
+    /// for no known user (the server's own) has them all. (A rule that gives
+    /// it reads what the run reads: its own changes, and the cubes of other
+    /// nodes there. See `run`.)
     fn capability(&self, feature: &str) -> bool {
         let model = self.model();
         saltydb_core::security::Principal::for_user(&model, &self.env.user)

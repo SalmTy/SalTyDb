@@ -16,6 +16,11 @@ use crate::value::CellValue;
 use crate::{Error, Result};
 use rustc_hash::FxHashMap;
 
+mod cubes;
+
+/// A user's private subsets of one hierarchy, by name.
+pub(crate) type OwnSubsets = IndexMap<NameKey, Arc<crate::dimension::Subset>, FxBuildHasher>;
+
 #[derive(Debug, Clone, Default)]
 pub struct Model {
     /// Incremented on every model change; part of cache validity stamps.
@@ -23,7 +28,7 @@ pub struct Model {
     /// The cluster's nodes and shard placement, once set through the catalog.
     pub cluster: Option<crate::config::ClusterMembership>,
     pub(crate) dimensions: IndexMap<NameKey, Arc<Dimension>, FxBuildHasher>,
-    pub(crate) cubes: IndexMap<NameKey, Arc<Cube>, FxBuildHasher>,
+    pub(crate) cubes: cubes::Cubes,
     /// Rules per cube.
     pub(crate) rules: IndexMap<NameKey, Arc<crate::rules::CubeRules>, FxBuildHasher>,
     /// User accounts (see `security`).
@@ -31,17 +36,14 @@ pub struct Model {
     /// Private views per (user, cube), in creation order.
     pub(crate) private_views:
         Arc<IndexMap<(NameKey, NameKey), IndexMap<NameKey, Arc<crate::view::View>, FxBuildHasher>, FxBuildHasher>>,
-    /// Private subsets per (user, dimension, hierarchy), in creation order.
-    pub(crate) private_subsets: Arc<
-        IndexMap<
-            (NameKey, NameKey, NameKey),
-            IndexMap<NameKey, crate::dimension::Subset, FxBuildHasher>,
-            FxBuildHasher,
-        >,
-    >,
+    /// Private subsets per (user, dimension, hierarchy), in creation
+    /// order. A user's own map and each subset are shared between versions
+    /// of the model: one user's edit copies the subset it is of and the
+    /// map that names it (every user's subsets were copied, name by name).
+    pub(crate) private_subsets: Arc<IndexMap<(NameKey, NameKey, NameKey), Arc<OwnSubsets>, FxBuildHasher>>,
     /// The subsets of the session this model is shown to (dimension,
     /// hierarchy, subset); empty in the database's own model.
-    pub(crate) session_subsets: Arc<Vec<(NameKey, NameKey, crate::dimension::Subset)>>,
+    pub(crate) session_subsets: Arc<Vec<(NameKey, NameKey, Arc<crate::dimension::Subset>)>>,
     /// Cell annotations.
     pub(crate) annotations: Arc<crate::annotation::Annotations>,
     /// Sandboxes per (owner, name).
@@ -119,6 +121,13 @@ impl Model {
         if self.admin_user != config.security.admin_user {
             self.admin_user.clone_from(&config.security.admin_user);
         }
+    }
+
+    /// Whether element rights are kept at all: the model holds an element
+    /// security cube, of whatever dimension. (Without one every element is
+    /// everybody's.)
+    pub fn secures_elements(&self) -> bool {
+        self.cubes.secure_elements()
     }
 
     /// Whether `user` is the configured administrator (`Security.AdminUser`),
@@ -303,6 +312,12 @@ impl Model {
         self.compiled_rules(cube).is_some()
     }
 
+    /// Whether the cube has rules that do not compile (it is read as one
+    /// without rules).
+    pub fn rules_broken(&self, cube: &Cube) -> bool {
+        self.cube_rules(cube).is_some_and(|r| r.compiled(self, cube).is_err())
+    }
+
     /// Compiled rules of an attribute cube, if it has rules that compile.
     pub(crate) fn compiled_attribute_rules(
         &self,
@@ -323,6 +338,16 @@ impl Model {
 
     pub fn user(&self, name: &str) -> Option<&crate::security::UserInfo> {
         crate::name::with_key(name, |k| self.users.get(k))
+    }
+
+    /// Where a user is among `users`.
+    pub fn user_place(&self, name: &str) -> Option<usize> {
+        crate::name::with_key(name, |k| self.users.get_index_of(k))
+    }
+
+    /// The user at a place among `users`.
+    pub fn user_at(&self, place: usize) -> Option<&crate::security::UserInfo> {
+        self.users.get_index(place).map(|(_, u)| u)
     }
 
     /// The user an application token (by its hash) belongs to, and the token.
@@ -353,7 +378,8 @@ impl Model {
 
     /// This model as one session sees it: with the session's own subsets,
     /// which are found before private and public subsets of the same name.
-    pub fn with_session_subsets(&self, subsets: &[(String, String, crate::dimension::Subset)]) -> Model {
+    /// (The subsets are the session's own, not copies.)
+    pub fn with_session_subsets(&self, subsets: &[(String, String, Arc<crate::dimension::Subset>)]) -> Model {
         let mut m = self.clone();
         m.session_subsets =
             Arc::new(subsets.iter().map(|(d, h, s)| (NameKey::new(d), NameKey::new(h), s.clone())).collect());
@@ -361,18 +387,23 @@ impl Model {
     }
 
     /// The session's subsets of a hierarchy, in creation order.
-    pub fn session_subsets(&self, dimension: &str, hierarchy: &str) -> Vec<&crate::dimension::Subset> {
+    pub fn session_subsets(&self, dimension: &str, hierarchy: &str) -> Vec<&Arc<crate::dimension::Subset>> {
         let (d, h) = (NameKey::new(dimension), NameKey::new(hierarchy));
         self.session_subsets.iter().filter(|(sd, sh, _)| *sd == d && *sh == h).map(|(_, _, s)| s).collect()
     }
 
-    pub fn session_subset(&self, dimension: &str, hierarchy: &str, name: &str) -> Option<&crate::dimension::Subset> {
+    pub fn session_subset(
+        &self,
+        dimension: &str,
+        hierarchy: &str,
+        name: &str,
+    ) -> Option<&Arc<crate::dimension::Subset>> {
         let key = NameKey::new(name);
         self.session_subsets(dimension, hierarchy).into_iter().find(|s| NameKey::new(&s.name) == key)
     }
 
     /// A user's private subsets of a hierarchy, in creation order.
-    pub fn private_subsets(&self, user: &str, dimension: &str, hierarchy: &str) -> Vec<&crate::dimension::Subset> {
+    pub fn private_subsets(&self, user: &str, dimension: &str, hierarchy: &str) -> Vec<&Arc<crate::dimension::Subset>> {
         self.private_subsets
             .get(&(NameKey::new(user), NameKey::new(dimension), NameKey::new(hierarchy)))
             .map(|v| v.values().collect())
@@ -385,7 +416,7 @@ impl Model {
         dimension: &str,
         hierarchy: &str,
         name: &str,
-    ) -> Option<&crate::dimension::Subset> {
+    ) -> Option<&Arc<crate::dimension::Subset>> {
         // The session's own subset of that name comes first.
         if !self.session_subsets.is_empty() {
             if let Some(s) = self.session_subset(dimension, hierarchy, name) {

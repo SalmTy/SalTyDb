@@ -14,16 +14,17 @@ impl<'a> Evaluator<'a> {
         top: bool,
         ctx: &[Mem],
     ) -> Result<Vec<Tuple>> {
-        let mut keyed = Vec::new();
-        for c in self.children(m) {
-            let t = vec![c];
-            let cc = self.apply_tuple(ctx, &t);
-            let v = match expr {
+        // (Those the user may see: one hidden took a place among the `n`.)
+        let tuples = self.secure(self.children(m).into_iter().map(|c| vec![c]).collect(), None);
+        let mut keys = Keys::with_capacity(tuples.len());
+        for t in &tuples {
+            let cc = self.apply_tuple(ctx, t);
+            keys.push(match expr {
                 Some(Expr::Null) | None => self.cell(&cc)?,
                 Some(e) => self.eval_scalar(e, &cc)?,
-            };
-            keyed.push((Self::num(&v), t));
+            });
         }
+        let mut keyed: Vec<(f64, Tuple)> = keys.into_keys().into_iter().zip(tuples).collect();
         if top {
             keyed.sort_by(|a, b| b.0.total_cmp(&a.0));
         } else {
@@ -84,19 +85,30 @@ impl<'a> Evaluator<'a> {
     }
 
     /// First root of a hierarchy: The reference server's default member.
+    /// (For a user some elements are hidden from: the first the user sees.
+    /// A cell at a hidden default member would show what its element's
+    /// security keeps back.)
     pub(super) fn first_root(&self, h: u16) -> Option<Mem> {
-        // The }HierarchyProperties default member, when it names an element.
-        let hier = self.h(h);
-        // (For a user some elements are hidden from: the first of each
-        // that the user sees. A cell at a hidden default member would show
-        // what its element's security keeps back.)
-        let shown = |e: &ElementId| !self.secured || self.visible(Mem::el(h, *e));
-        if let Some(e) =
-            hier.default_member_name().and_then(|n| self.hiers[h as usize].dim.find_in(hier, n)).filter(shown)
-        {
-            return Some(Mem::el(h, e));
+        if !self.secured {
+            return self.first_root_of(h);
         }
-        self.h(h).roots().find(shown).or_else(|| self.h(h).members().find(shown)).map(|e| Mem::el(h, e))
+        let hi = &self.hiers[h as usize];
+        let first = self.default_named_there(h).filter(|e| self.visible(Mem::el(h, *e)));
+        first.or_else(|| self.filter.first_visible(&hi.dim, self.h(h))).map(|e| Mem::el(h, e))
+    }
+
+    /// Everybody's default member of a hierarchy, whoever asks.
+    pub(super) fn first_root_of(&self, h: u16) -> Option<Mem> {
+        let hier = self.h(h);
+        let first = self.default_named_there(h).or_else(|| hier.roots().next().or_else(|| hier.members().next()));
+        first.map(|e| Mem::el(h, e))
+    }
+
+    /// The default member of `}HierarchyProperties`, when it names an
+    /// element.
+    fn default_named_there(&self, h: u16) -> Option<ElementId> {
+        let hier = self.h(h);
+        hier.default_member_name().and_then(|n| self.hiers[h as usize].dim.find_in(hier, n))
     }
 
     /// Whether a member is an element hidden from the user. Sets are
@@ -105,12 +117,140 @@ impl<'a> Evaluator<'a> {
     /// about here: the cells at it are not the user's to read.
     pub(super) fn hidden(&mut self, m: Mem) -> bool {
         let MId::Element(e) = m.id else { return false };
-        if let Some(h) = self.hidden_seen.get(&(m.h, e)) {
-            return *h;
+        let hidden = match self.hidden_seen.get(&(m.h, e)) {
+            Some(h) => *h,
+            None => {
+                let hidden = !self.visible(m);
+                self.hidden_seen.insert((m.h, e), hidden);
+                hidden
+            }
+        };
+        if hidden {
+            self.met_hidden.set(true);
         }
-        let hidden = !self.visible(m);
-        self.hidden_seen.insert((m.h, e), hidden);
         hidden
+    }
+
+    /// An expression's value, and whether an element hidden from the user
+    /// was met in working it out. What names no member for everybody (the
+    /// member before the first) is one thing; what does for this user
+    /// alone is another: the cell is one the user may not read, and not
+    /// the row's own in its place.
+    pub(super) fn eval_hiding(&mut self, e: &Expr, ctx: &[Mem], limit: Option<usize>) -> Result<(V, bool)> {
+        let before = self.met_hidden.replace(false);
+        let v = self.eval(e, ctx, limit);
+        let hidden = self.met_hidden.replace(before);
+        if hidden {
+            self.met_hidden.set(true);
+        }
+        Ok((v?, hidden))
+    }
+
+    /// No member, or a set of none.
+    pub(super) fn is_nowhere(v: &V) -> bool {
+        matches!(v, V::Member(None)) || matches!(v, V::Set(s) if s.is_empty())
+    }
+
+    /// A part of a formula: a member hidden from the user is a hidden cell
+    /// there.
+    pub(super) fn eval_part(&mut self, e: &Expr, ctx: &[Mem], limit: Option<usize>) -> Result<V> {
+        match self.eval_hiding(e, ctx, limit)? {
+            (V::Member(None), true) => self.hidden_cell(),
+            (v, _) => Ok(v),
+        }
+    }
+
+    /// An expression read for its value: also a set of the one member that
+    /// is hidden from the user is a hidden cell.
+    pub(super) fn eval_read(&mut self, e: &Expr, ctx: &[Mem]) -> Result<V> {
+        match self.eval_hiding(e, ctx, None)? {
+            (v, true) if Self::is_nowhere(&v) => self.hidden_cell(),
+            (v, _) => Ok(v),
+        }
+    }
+
+    /// A member a function asks something about (`IsLeaf`, `IsAncestor`):
+    /// of one hidden from the user a formula is told nothing. (It was told
+    /// no, and took the branch for that.) A condition of an axis is told
+    /// no.
+    pub(super) fn member_asked(&mut self, e: &Expr, ctx: &[Mem]) -> Result<Option<Mem>> {
+        let (v, hidden) = self.eval_hiding(e, ctx, None)?;
+        if hidden && Self::is_nowhere(&v) {
+            self.hidden_cell()?;
+            return Ok(None);
+        }
+        self.to_member(v)
+    }
+
+    /// Whether two members, levels or hierarchies are the same. One hidden
+    /// from the user is not known to be: a formula is told nothing, and a
+    /// condition of an axis no. (It was no member, and the same as any
+    /// other that is none.)
+    pub(super) fn is_same(&mut self, a: &Expr, b: &Expr, ctx: &[Mem]) -> Result<V> {
+        let mut sides = [V::Empty, V::Empty];
+        for (side, e) in sides.iter_mut().zip([a, b]) {
+            *side = match self.eval_hiding(e, ctx, None)? {
+                (v, true) if Self::is_nowhere(&v) => {
+                    self.hidden_cell()?;
+                    return Ok(V::Bool(false));
+                }
+                (v, _) => v,
+            };
+        }
+        let [a, b] = sides;
+        Ok(V::Bool(match (&a, &b) {
+            (V::Level(h, d), V::Level(k, e)) => (h, d) == (k, e),
+            (V::Hier(h), V::Hier(k)) => h == k,
+            _ => self.to_member(a)? == self.to_member(b)?,
+        }))
+    }
+
+    /// A set made to be kept: whether hidden elements were left out of it,
+    /// or hidden cells taken as empty, is remembered with it (see `met_set`).
+    pub(super) fn set_kept(&mut self, make: impl FnOnce(&mut Self) -> Result<Vec<Tuple>>) -> Result<Arc<Vec<Tuple>>> {
+        let (met, before) = (self.met_hidden.replace(false), self.taken_empty.get());
+        let set = make(self);
+        let hidden = self.met_hidden.replace(met);
+        let set = Arc::new(set?);
+        if hidden {
+            self.cut_sets.insert(Arc::as_ptr(&set) as usize);
+            self.met_hidden.set(true);
+        }
+        if self.taken_empty.get() > before {
+            self.guessed_sets.insert(Arc::as_ptr(&set) as usize);
+        }
+        Ok(set)
+    }
+
+    /// Notes that a kept set is read. One that was made with a hidden cell
+    /// as empty is as good as that cell to a formula: which members it has
+    /// is so for this user alone.
+    pub(super) fn met_set(&mut self, set: &Arc<Vec<Tuple>>) -> Result<()> {
+        let at = Arc::as_ptr(set) as usize;
+        if self.cut_sets.contains(&at) {
+            self.met_hidden.set(true);
+        }
+        if self.guessed_sets.contains(&at) {
+            self.hidden_cell()?;
+        }
+        Ok(())
+    }
+
+    /// The default member of a hierarchy where an expression asks for it.
+    /// An axis or a set has the first the user may see, as the query has
+    /// where it leaves the dimension out. A value has everybody's: a
+    /// share of the default member's cell is not to be another share for
+    /// a user from whom that member is hidden, but none.
+    pub(super) fn default_named(&self, h: u16) -> Option<Mem> {
+        if !(self.secured && self.in_value) {
+            return self.first_root(h);
+        }
+        let everyones = self.first_root_of(h)?;
+        if self.visible(everyones) {
+            return Some(everyones);
+        }
+        self.met_hidden.set(true);
+        None
     }
 
     /// A value an expression gave, for a user some elements are hidden
@@ -123,22 +263,42 @@ impl<'a> Evaluator<'a> {
         }
     }
 
-    /// Current member of a hierarchy in a context.
+    /// Current member of a hierarchy in a context: the member of its
+    /// dimension the row (the cell, the tuple gone through) has, whichever
+    /// hierarchy of the dimension that is of, and the default member of the
+    /// hierarchy where the row has none. The same in a query of a cube and
+    /// in a set worked out by itself (a set expression, a subset): there an
+    /// attribute was read of the default member at every row of another
+    /// hierarchy than the one named.
     pub(super) fn current_member(&self, h: u16, ctx: &[Mem]) -> Option<Mem> {
-        let hi = &self.hiers[h as usize];
-        match (hi.pos, hi.slot) {
-            // (Of members of several hierarchies in the cell: the one of
-            // this hierarchy.)
-            (Some(p), _) => ctx.get(p).map(|m| match m.id {
+        let behind = ctx.get(self.dims.len()..).unwrap_or_default();
+        match self.hiers[h as usize].pos {
+            // (The default member of a row that has another beside it: see
+            // `apply_tuple`.)
+            Some(_) if behind.iter().any(|m| m.h == h) => behind.iter().find(|m| m.h == h).copied(),
+            // (A meeting of no members has none: see `nowhere`.)
+            Some(p) => ctx.get(p).and_then(|m| match m.id {
                 MId::Calc(c) => match &self.calcs[c as usize].meet {
-                    Some(meet) => meet.parts.iter().find(|x| x.h == h).or(meet.parts.last()).copied().unwrap_or(*m),
-                    None => *m,
+                    Some(meet) => {
+                        // (Hidden from the user, which is not none.)
+                        if meet.parts.is_empty() {
+                            self.met_hidden.set(true);
+                        }
+                        self.member_for(h, &meet.parts)
+                    }
+                    None => Some(*m),
                 },
-                MId::Element(_) => *m,
+                MId::Element(_) => Some(*m),
             }),
-            (None, Some(s)) if s < ctx.len() => Some(ctx[s]),
-            _ => self.first_root(h),
+            None => self.member_for(h, behind).or_else(|| self.default_named(h)),
         }
+    }
+
+    /// Of a row's members, in the order they came, the one a hierarchy's
+    /// name stands for: its own, else the last of its dimension.
+    fn member_for(&self, h: u16, members: &[Mem]) -> Option<Mem> {
+        let own = members.iter().find(|m| m.h == h);
+        own.or_else(|| members.iter().rev().find(|m| self.same_dimension(m.h, h))).copied()
     }
 
     pub(super) fn parent(&self, m: Mem) -> Option<Mem> {
@@ -147,6 +307,11 @@ impl<'a> Evaluator<'a> {
             MId::Element(e) => self.h(m.h).member_tables().parent(e).map(|p| Mem::el(m.h, p)),
             MId::Calc(c) => self.calcs[c as usize].parent,
         }
+    }
+
+    /// A member's parent as the user may know of it.
+    pub(super) fn seen_parent(&self, m: Mem) -> Option<Mem> {
+        self.parent(m).filter(|p| !self.secured || self.visible(*p))
     }
 
     pub(super) fn siblings(&self, m: Mem) -> Vec<Mem> {
@@ -357,7 +522,6 @@ impl<'a> Evaluator<'a> {
         ctx: &[Mem],
         desc: bool,
     ) -> Result<Vec<u32>> {
-        use std::cmp::Ordering;
         // A member the query made has no place in the hierarchy: the set
         // stays as it is.
         if tuples.iter().any(|t| t.iter().any(|m| matches!(m.id, MId::Calc(_)))) {
@@ -386,7 +550,8 @@ impl<'a> Evaluator<'a> {
                 let i = *of.entry((prefix.clone(), m.id)).or_insert(next);
                 if i == next {
                     steps.push(Step { value: V::Empty, place: self.natural_place(m) });
-                    if !own {
+                    // (An ancestor hidden from the user has no value.)
+                    if !own && !(self.secured && self.hidden(m)) {
                         let mut tuple = prefix.clone();
                         tuple.push(Mem { via: NO_VIA, ..m });
                         asked.push((i, tuple));
@@ -412,6 +577,12 @@ impl<'a> Evaluator<'a> {
             let c = self.apply_tuple(ctx, &tuple);
             steps[i].value = self.eval_scalar(key, &c)?;
         }
+        if keys::both_kinds(steps.iter().map(|s| &s.value)) {
+            let values = steps.iter_mut().map(|s| std::mem::replace(&mut s.value, V::Empty)).collect();
+            for (s, value) in steps.iter_mut().zip(keys::one_kind(values)) {
+                s.value = value;
+            }
+        }
         let prefixes: Vec<Vec<Vec<usize>>> = tuples
             .iter()
             .map(|t| t.iter().take(t.len().saturating_sub(1)).map(|m| self.natural_path(*m)).collect())
@@ -426,7 +597,7 @@ impl<'a> Evaluator<'a> {
                         continue;
                     }
                     let (s, t) = (&steps[*i], &steps[*j]);
-                    let o = compare(&s.value, &t.value, false).unwrap_or(Ordering::Equal).then(s.place.cmp(&t.place));
+                    let o = keys::sort_order(&s.value, &t.value).then(s.place.cmp(&t.place));
                     return if desc { o.reverse() } else { o };
                 }
                 // (An ancestor before what is under it.)

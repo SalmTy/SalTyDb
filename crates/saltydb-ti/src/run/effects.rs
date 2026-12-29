@@ -1209,7 +1209,10 @@ impl<'db> Run<'db, '_> {
                     .into_iter(),
             ),
         };
+        // (What a clear of the cube leaves too: a user is not enabled by it.)
+        let kept = saltydb_core::security::kept_when_cleared(&model, cube.name());
         let writes: Vec<CellWrite> = cells
+            .filter(|(coords, _)| kept.as_ref().is_none_or(|kept| !kept(coords)))
             .map(|(coords, v)| CellWrite {
                 coords,
                 value: match v {

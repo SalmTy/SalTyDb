@@ -11,8 +11,12 @@
 //! * `subset:Dim:Subset`: the members of a public subset
 //!
 //! A list naming a dimension or a subset is the elements the user who asks
-//! may read: worked out with the request's element security (a dynamic
-//! subset's query too), as any other list of elements is. A user who may
+//! may read (none of a dimension hidden from them: it takes no value then,
+//! whether or not the dimension has an element of the name): worked out with the request's element security (a dynamic
+//! subset's query too), as any other list of elements is. Where that query
+//! fails for them alone, for what it reads that is hidden from them, the
+//! list is empty in the same way; one that fails for everybody is none.
+//! A user who may
 //! not read the cube's control cube is shown no picklist of its cells (of
 //! the attribute neither), as on the reference server; a value written is
 //! held to the cell's list all the same (see [`refuses`]).
@@ -157,13 +161,30 @@ impl<'a> Sources<'a> {
         None
     }
 
+    /// Whether a definition lists elements of a dimension the user may not
+    /// read: it offers them none, and takes no value of theirs. (Held to
+    /// the whole list, a value written was a question whether the dimension
+    /// has the element.)
+    fn of_a_hidden_dimension(&self, def: &str) -> bool {
+        let lower = def.to_ascii_lowercase();
+        let named = match (lower.strip_prefix("dimension:"), lower.strip_prefix("subset:")) {
+            (Some(_), _) => &def[10..],
+            (_, Some(_)) => def[7..].split(':').next().unwrap_or_default(),
+            _ => return false,
+        };
+        self.model.dimension(named).is_ok_and(|d| !self.filter.dimension_readable(d.name()))
+    }
+
     fn list(&self, def: &str) -> Option<List> {
         let def = def.trim();
         if let Some(known) = self.lists.lock().get(def) {
             return known.clone();
         }
         // (Outside the lock: a dynamic subset's members are a query.)
-        let made = parse(self.model, def, self.filter).map(Arc::new);
+        let made = match self.of_a_hidden_dimension(def) {
+            true => Some(Arc::new(Vec::new())),
+            false => parse(self.model, def, self.filter).map(Arc::new),
+        };
         self.lists.lock().insert(def.into(), made.clone());
         made
     }
@@ -190,6 +211,22 @@ pub fn refuses(model: &Model, cube: &Cube, coords: &[ElementId], value: &CellVal
     })
 }
 
+/// The user of a filter with nothing hidden from them, and without private
+/// subsets, which are nobody else's: whether a query fails for everybody.
+struct Unrestricted<'a>(&'a dyn MemberFilter);
+
+impl MemberFilter for Unrestricted<'_> {
+    fn visible(&self, _: &str, _: &str, _: ElementId) -> bool {
+        true
+    }
+    fn restricts_elements(&self) -> bool {
+        false
+    }
+    fn user(&self) -> &str {
+        self.0.user()
+    }
+}
+
 /// The list of a definition (trimmed).
 fn parse(model: &Model, def: &str, filter: &dyn MemberFilter) -> Option<Vec<String>> {
     if def.is_empty() {
@@ -204,7 +241,7 @@ fn parse(model: &Model, def: &str, filter: &dyn MemberFilter) -> Option<Vec<Stri
     if lower.starts_with("dimension:") {
         let d = model.dimension(&def[10..]).ok()?;
         let h = d.default_hierarchy()?;
-        let hidden = filter.restricts_elements();
+        let hidden = filter.restricts_dimension(d.name());
         return Some(
             h.members()
                 .filter(|&e| !hidden || filter.visible(d.name(), h.name(), e))
@@ -217,17 +254,26 @@ fn parse(model: &Model, def: &str, filter: &dyn MemberFilter) -> Option<Vec<Stri
         let d = model.dimension(dim).ok()?;
         let h = d.default_hierarchy()?;
         let s = h.subset(sub)?;
+        let hidden = filter.restricts_dimension(d.name());
         return Some(match &s.expression {
-            None if !filter.restricts_elements() => s.elements.clone(),
+            // (The names of elements deleted since stay in a subset.)
             None => s
                 .elements
                 .iter()
-                .filter(|name| d.try_lookup_in(h, name).is_some_and(|e| filter.visible(d.name(), h.name(), e)))
+                .filter(|name| {
+                    d.try_lookup_in(h, name).is_some_and(|e| !hidden || filter.visible(d.name(), h.name(), e))
+                })
                 .cloned()
                 .collect(),
             Some(expr) => {
-                let axis = crate::mdx::execute_set(model, expr, crate::mdx::MdxOptions::default(), filter).ok()?;
-                axis.tuples.iter().filter_map(|t| t.first().map(|m| m.name.to_string())).collect()
+                let members = |filter| crate::mdx::execute_set(model, expr, crate::mdx::MdxOptions::default(), filter);
+                match members(filter) {
+                    Ok(axis) => axis.tuples.iter().filter_map(|t| t.first().map(|m| m.name.to_string())).collect(),
+                    // (No list, any value was taken: that of a cell whose
+                    // list reads a cube hidden from the user.)
+                    Err(_) if members(&Unrestricted(filter)).is_ok() => Vec::new(),
+                    Err(_) => return None,
+                }
             }
         });
     }

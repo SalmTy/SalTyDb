@@ -8,7 +8,7 @@ impl<'a> Evaluator<'a> {
         for item in with {
             match item {
                 WithItem::Set { name, expr } => {
-                    self.set_exprs.insert(NameKey::new(name), expr.clone());
+                    self.set_exprs.insert(NameKey::new(name), Arc::new(expr.clone()));
                 }
                 WithItem::Member { path, expr, solve_order, format_string } => {
                     let (h, used) = self
@@ -54,6 +54,23 @@ impl<'a> Evaluator<'a> {
         Ok(())
     }
 
+    /// Works something out with an evaluator `make` gives: once more from
+    /// the start, elements hidden from the beginning, where a dimension
+    /// some of whose elements may be hidden came up on the way alone.
+    pub(crate) fn worked_out<T>(
+        make: impl Fn() -> Result<Self>,
+        mut work: impl FnMut(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let mut ev = make()?;
+        let v = work(&mut ev);
+        if !ev.secured_late {
+            return v;
+        }
+        let mut ev = make()?;
+        ev.secured = true;
+        work(&mut ev)
+    }
+
     /// Evaluates a standalone set expression (ExecuteMDXSetExpression).
     pub fn evaluate_set(
         model: &'a Model,
@@ -64,12 +81,17 @@ impl<'a> Evaluator<'a> {
     ) -> Result<AxisResult> {
         let expr = crate::mdx::parser::parse_expression(src)?;
         // Set expressions are not bound to a cube.
-        let mut ev = Evaluator::blank(model, opts, filter);
-        ev.lenient_members = true;
-        ev.source = source;
-        let set = ev.eval_set(&expr, &[], None)?;
-        ev.check_places(&[], std::slice::from_ref(&set))?;
-        Ok(ev.axis_result(&set))
+        let blank = || {
+            let mut ev = Evaluator::blank(model, opts, filter);
+            ev.lenient_members = true;
+            ev.source = source;
+            Ok(ev)
+        };
+        Evaluator::worked_out(blank, |ev| {
+            let set = ev.eval_set(&expr, &[], None)?;
+            ev.check_places(&[], std::slice::from_ref(&set))?;
+            Ok(ev.axis_result(&set))
+        })
     }
 
     /// Executes a parsed query against this evaluator's cube.
@@ -1085,12 +1107,12 @@ impl<'a> Evaluator<'a> {
             self.prefetch_for(&set, ctx, |me, c| {
                 match filter_ref {
                     None => {
-                        me.cell(c)?;
+                        me.cell_unmasked(c)?;
                     }
                     Some(fs) => {
                         for f in fs {
                             let c2 = me.apply_tuple(c, f);
-                            me.cell(&c2)?;
+                            me.cell_unmasked(&c2)?;
                         }
                     }
                 }
@@ -1110,7 +1132,8 @@ impl<'a> Evaluator<'a> {
     }
 
     /// Whether the cell at `c` holds something, or with `filter`, the cell
-    /// at some tuple of `filter` there.
+    /// at some tuple of `filter` there. A cell hidden from the user counts by
+    /// the value it holds, as under NON EMPTY.
     fn non_empty_at(&mut self, c: &[Mem], filter: Option<&[Tuple]>) -> Result<bool> {
         let Some(fs) = filter else { return Ok(!Self::is_empty(&self.cell_unmasked(c)?)) };
         for f in fs {
@@ -1155,10 +1178,13 @@ impl<'a> Evaluator<'a> {
         let step = (grid.len() / PREFETCH_SAMPLE).max(1);
         self.collecting = Some(Wanted::default());
         self.noted.clear();
+        let taken_empty = self.taken_empty.get();
         for t in grid.iter().step_by(step).take(PREFETCH_SAMPLE) {
             let c = self.apply_tuple(ctx, t);
             let _ = self.cell(&c);
         }
+        self.hid = false;
+        self.taken_empty.set(taken_empty);
         let wanted = self.collecting.take().unwrap_or_default();
         self.noted.clear();
         let costly = !wanted.named.is_empty()
@@ -1174,8 +1200,9 @@ impl<'a> Evaluator<'a> {
     }
 
     /// The key a value over `set` (the same everywhere) is kept under at
-    /// `ctx`: the set, the expression, the function, and the context with
-    /// the set's hierarchies replaced as its tuples replace them. `None`
+    /// `ctx`: the set, the expression, the function, the place it is worked
+    /// out in, and the context with the set's hierarchies replaced as its
+    /// tuples replace them. `None`
     /// when the set is empty or its tuples are not of the same hierarchies.
     pub(super) fn kept_key(
         &mut self,
@@ -1201,7 +1228,9 @@ impl<'a> Evaluator<'a> {
             return None;
         }
         let at = self.apply_tuple(ctx, first);
-        Some((Arc::as_ptr(set) as usize, expr.map_or(0, |e| std::ptr::from_ref(e) as usize), tag, at))
+        self.keys_made += 1;
+        let expr = expr.map_or(0, |e| std::ptr::from_ref(e) as usize);
+        Some((Arc::as_ptr(set) as usize, expr, tag, self.place(), at))
     }
 
     /// A set function's result over a set that is the same everywhere (see
@@ -1221,6 +1250,12 @@ impl<'a> Evaluator<'a> {
         let Some(key) = self.kept_key(&shared, expr, tag, ctx) else {
             return Ok(Kept::Compute(None, shared));
         };
+        // (A filter asked for its first alone may not come to the cell: it
+        // is worked out as far as it has to be.)
+        if limit.is_some() && tag == FILTER && self.hidden_at.contains(&key) {
+            return Ok(Kept::Compute(None, shared));
+        }
+        self.known_hidden(&key)?;
         if self.collecting.is_some() {
             if !self.noted.insert(key) {
                 return Ok(Kept::Done(Vec::new()));
@@ -1256,9 +1291,10 @@ impl<'a> Evaluator<'a> {
     }
 
     /// Keeps a result `kept_set` asked for: the places in the set of the
-    /// result's tuples, in their order.
-    pub(super) fn keep_set(&mut self, key: Option<(KeptKey, Arc<Vec<Tuple>>)>, out: &[u32]) {
+    /// result's tuples, in their order. (`before`: see `mark`.)
+    pub(super) fn keep_set(&mut self, key: Option<(KeptKey, Arc<Vec<Tuple>>)>, out: &[u32], before: u64) {
         if let (Some((key, set)), None) = (key, &self.collecting) {
+            self.mark(&key, before);
             if self.kept_tuples + out.len() > super::KEPT_TUPLES {
                 return;
             }
@@ -1283,31 +1319,46 @@ impl<'a> Evaluator<'a> {
         if self.collecting.is_some() && self.noted.contains(&key) {
             return Ok(Some(0.0));
         }
+        // (What is not in the set has no rank, whatever is hidden in it.)
+        if self.hidden_at.contains(&key) {
+            if !set.contains(t) {
+                return Ok(Some(0.0));
+            }
+            self.hidden_cell()?;
+        }
         let table = match self.rank_tables.get(&key) {
             Some((_, table)) => table.clone(),
             None => {
+                let before = self.taken_empty.get();
+                let mut values = match by {
+                    Some(e) => {
+                        let values = self.rank_keys(&set, e, ctx);
+                        match self.keep_hidden(Some(&key), values) {
+                            Err(_) if self.hid && !set.contains(t) => {
+                                self.hid = false;
+                                return Ok(Some(0.0));
+                            }
+                            values => values?,
+                        }
+                    }
+                    None => Vec::new(),
+                };
                 let mut places: HashMap<Tuple, (usize, f64)> =
                     HashMap::with_capacity_and_hasher(set.len(), Default::default());
-                let mut values = Vec::new();
                 for (i, x) in set.iter().enumerate() {
-                    let v = match by {
-                        Some(e) => {
-                            let c = self.apply_tuple(ctx, x);
-                            Self::num(&self.eval_scalar(e, &c)?)
-                        }
-                        None => 0.0,
-                    };
-                    places.entry(x.clone()).or_insert((i, v));
-                    if by.is_some() && !v.is_nan() {
-                        values.push(v);
-                    }
+                    places.entry(x.clone()).or_insert((i, values.get(i).copied().unwrap_or(0.0)));
                 }
+                values.retain(|v| !v.is_nan());
                 values.sort_by(|a, b| b.total_cmp(a));
                 let table = Arc::new(RankTable { places, values });
                 if self.collecting.is_some() {
                     // (Values read as empty while cells are noted: not kept.)
                     self.noted.insert(key);
                 } else {
+                    self.mark(&key, before);
+                    if !table.places.contains_key(t) {
+                        self.taken_empty.set(before);
+                    }
                     self.rank_tables.insert(key, (set.clone(), table.clone()));
                 }
                 table
@@ -1320,6 +1371,17 @@ impl<'a> Evaluator<'a> {
                 Some(_) => (table.values.partition_point(|v| v > own) + 1) as f64,
             },
         }))
+    }
+
+    /// What the tuples of a set are ranked by, the values of `e` at each:
+    /// numbers in the values' order (see `Keys::into_keys`).
+    pub(super) fn rank_keys(&mut self, set: &[Tuple], e: &Expr, ctx: &[Mem]) -> Result<Vec<f64>> {
+        let mut keys = Keys::with_capacity(set.len());
+        for t in set {
+            let c = self.apply_tuple(ctx, t);
+            keys.push(self.eval_scalar(e, &c)?);
+        }
+        Ok(keys.into_keys())
     }
 
     /// Reads, as one slice, the cells that evaluating `f` for every tuple of
@@ -1339,10 +1401,15 @@ impl<'a> Evaluator<'a> {
         }
         self.collecting = Some(Wanted::default());
         self.noted.clear();
+        let taken_empty = self.taken_empty.get();
         for t in set {
             let c = self.apply_tuple(ctx, t);
             let _ = f(self, &c);
         }
+        // (A cell hidden from the user is met again when they are worked
+        // out, if it is read then.)
+        self.hid = false;
+        self.taken_empty.set(taken_empty);
         self.noted.clear();
         let Wanted { mut own, named: mut wanted } = self.collecting.take().unwrap_or_default();
         own.sort_unstable();

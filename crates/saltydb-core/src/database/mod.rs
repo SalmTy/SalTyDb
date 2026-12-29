@@ -152,6 +152,19 @@ pub trait Remote: Send + Sync {
     }
     /// Reads cells of a cube from the leader of its shard.
     fn read_cells(&self, database: &str, shard: u32, cube: &str, coords: Places) -> Result<Vec<CellValue>>;
+    /// Reads cells of a cube for a right, from the leader of its shard:
+    /// each value, and whether it rests on a cell that has none (see
+    /// [`crate::rules::read_telling`]).
+    fn read_cells_telling(
+        &self,
+        database: &str,
+        shard: u32,
+        cube: &str,
+        coords: Places,
+    ) -> Result<Vec<(CellValue, bool)>> {
+        let _ = (database, shard, coords);
+        Err(Error::invalid(format!("cells of '{cube}' are read for a right on the node that leads the cube's shard")))
+    }
     /// Reads cells of a cube as a sandbox (owner, name, and the revision
     /// the asking node saw) shows them, from the leader of its shard.
     fn read_cells_in_sandbox(
@@ -166,6 +179,33 @@ pub trait Remote: Send + Sync {
         Err(Error::invalid(format!(
             "cells of '{cube}' are read through a sandbox on the node that leads the cube's shard"
         )))
+    }
+    /// Reads a cell of a cube at totals made for a query (see
+    /// `rules::read_total`) from the leader of its shard: the cube's rules
+    /// are applied where its cells are.
+    fn read_total(
+        &self,
+        database: &str,
+        shard: u32,
+        cube: &str,
+        coords: &[ElementId],
+        totals: &crate::rules::Totals,
+    ) -> Result<CellValue> {
+        let _ = (database, shard, coords, totals);
+        Err(Error::invalid(format!("a total of '{cube}' is read on the node that leads the cube's shard")))
+    }
+    /// As `read_total`, for a right: whether the cell rests on one that has
+    /// no value too (see [`crate::rules::read_total_telling`]).
+    fn read_total_telling(
+        &self,
+        database: &str,
+        shard: u32,
+        cube: &str,
+        coords: &[ElementId],
+        totals: &crate::rules::Totals,
+    ) -> Result<(CellValue, bool)> {
+        let _ = (database, shard, coords, totals);
+        Err(Error::invalid(format!("a total of '{cube}' is read on the node that leads the cube's shard")))
     }
     /// Whether this node serves reads of a shard (it leads the shard group).
     fn serves_reads(&self, database: &str, shard: u32) -> bool;
@@ -285,6 +325,13 @@ impl Database {
     }
 }
 
+impl Database {
+    /// Whether the database is part of a cluster.
+    pub fn is_clustered(&self) -> bool {
+        self.remote.read().is_some()
+    }
+}
+
 impl crate::mdx::CellSource for Database {
     fn read_cell(&self, model: &Model, cube: &Cube, coords: &[ElementId]) -> Result<CellValue> {
         self.routed(|| self.read_one(model, cube, coords))
@@ -300,11 +347,8 @@ impl crate::mdx::CellSource for Database {
         cube: &Cube,
         coords: &[ElementId],
         totals: &crate::rules::Totals,
-    ) -> Result<Option<CellValue>> {
-        if self.serves_reads(cube) {
-            return self.routed(|| crate::rules::read_total(model, cube, coords, totals)).map(Some);
-        }
-        Ok(None)
+    ) -> Result<CellValue> {
+        self.routed(|| self.total_at(model, cube, coords, totals))
     }
 
     fn read_cells_ref(&self, model: &Model, cube: &Cube, coords: &[&[ElementId]]) -> Result<Vec<CellValue>> {
@@ -316,24 +360,6 @@ impl crate::mdx::CellSource for Database {
 
     fn is_remote(&self, _model: &Model, cube: &Cube) -> bool {
         !self.shards.keeps_cells(cube) && self.remote.read().is_some()
-    }
-}
-
-impl crate::rules::CellRouter for Database {
-    fn read(&self, model: &Model, cube: &Cube, coords: &[ElementId]) -> Result<CellValue> {
-        self.read_one(model, cube, coords)
-    }
-
-    fn read_many(&self, model: &Model, cube: &Cube, coords: Places) -> Result<Vec<CellValue>> {
-        self.read_cells(model, cube, coords)
-    }
-
-    fn shared(&self) -> Option<Arc<dyn crate::rules::CellRouter + Send + Sync>> {
-        Database::shared(self).map(|db| db as Arc<dyn crate::rules::CellRouter + Send + Sync>)
-    }
-
-    fn local(&self, cube: &Cube) -> bool {
-        self.serves_reads(cube)
     }
 }
 
@@ -384,11 +410,13 @@ mod moves;
 pub use moves::staging_of;
 mod owners;
 mod remote_noted;
+mod router;
 mod run_reads;
 pub use owners::{Holder, Owned, ShardOwners};
 mod shards;
 mod snapshots;
 pub use shards::*;
+mod waits;
 
 pub struct Database {
     /// The database itself, shared (set when it is opened): what work
@@ -848,6 +876,7 @@ impl Database {
         if left_out > 0 {
             tracing::warn!(records = left_out, "cell writes that were never acknowledged are left out: the catalog record they follow did not reach the disk");
         }
+        crate::security::warn_of_misshapen(db.name(), &db.model());
         if left_out > 0 || past_the_end > 0 {
             // Out of the log before anything is written: the catalog's next
             // records take the numbers those were tagged with, and a later
@@ -1107,6 +1136,11 @@ impl Database {
         // (Here, before it is proposed: see `sandbox::check_shares`.)
         crate::sandbox::check_shares(&model, &ops)?;
         ops.iter().try_for_each(|op| crate::security::keep_administrators(&model, op))?;
+        let ops = entering::with_guards_deleted(&model, ops);
+        entering::keep_shapes(&model, &ops)?;
+        entering::keep_unlocked(&model, &ops)?;
+        let cache_limit = self.config.engine.consolidation_cache_entries;
+        let ops = entering::with_users_deleted(&model, ops, cache_limit, now_ms())?;
         let mut ops = self.place_new_cubes(&model, ops);
         let sorts = sort_ops(&model, &ops);
         ops.extend(sorts);
@@ -1230,11 +1264,22 @@ impl Database {
     /// Reads cells of a cube this node does not serve the reads of from the
     /// node that does, one value per place.
     fn read_remote(&self, cube: &Cube, coords: Places) -> Result<Vec<CellValue>> {
+        self.ask_remote(cube, coords, |remote, coords| {
+            remote.read_cells(self.name(), cube.shard(), cube.name(), coords)
+        })
+    }
+
+    fn ask_remote<V>(
+        &self,
+        cube: &Cube,
+        coords: Places,
+        read: impl FnOnce(&dyn Remote, Places) -> Result<Vec<V>>,
+    ) -> Result<Vec<V>> {
         let remote = self.remote.read().clone().expect("a node that does not serve a cube's reads has others");
         self.refuse_if_unfinished(cube.shard())?;
         self.remote_reads.fetch_add(1, Ordering::Relaxed);
         let n = coords.len();
-        let values = remote.read_cells(self.name(), cube.shard(), cube.name(), coords)?;
+        let values = read(&*remote, coords)?;
         if values.len() != n {
             return Err(Error::Remote("remote read returned the wrong number of values".into()));
         }
@@ -1251,6 +1296,29 @@ impl Database {
             false => self.read_remote(cube, Places::one(coords))?,
         };
         read.pop().ok_or_else(|| Error::Remote("remote read returned no value".into()))
+    }
+
+    /// A cell of a cube at totals made for a query (see
+    /// `rules::read_total`), read where its other cells are.
+    fn total_at(
+        &self,
+        model: &Model,
+        cube: &Cube,
+        coords: &[ElementId],
+        totals: &crate::rules::Totals,
+    ) -> Result<CellValue> {
+        if self.serves_reads(cube) {
+            return crate::rules::read_total(model, cube, coords, totals);
+        }
+        self.remote_total(cube, |remote| remote.read_total(self.name(), cube.shard(), cube.name(), coords, totals))
+    }
+
+    /// Reads a total from the node that serves the cube's reads.
+    fn remote_total<V>(&self, cube: &Cube, read: impl FnOnce(&dyn Remote) -> Result<V>) -> Result<V> {
+        let remote = self.remote.read().clone().expect("a node that does not serve a cube's reads has others");
+        self.refuse_if_unfinished(cube.shard())?;
+        self.remote_reads.fetch_add(1, Ordering::Relaxed);
+        read(&*remote)
     }
 
     /// Reads cells of a cube this node does not serve as a sandbox shows
@@ -1428,177 +1496,6 @@ impl Database {
     /// wrote and in what the shard's leader answered.
     pub fn seen_lsn(&self, shard: u32) -> u64 {
         self.shards.seen.lock().get(&shard).map_or(0, |(lsn, _)| *lsn)
-    }
-
-    // ----- catalog replication -----
-
-    fn notify_catalog(&self) {
-        let _g = self.catalog_signal.0.lock();
-        self.catalog_signal.1.notify_all();
-    }
-
-    /// Waits until the catalog has a record after `after` (or the timeout
-    /// passes). Returns the last catalog LSN.
-    pub fn wait_for_catalog_after(&self, after: u64, timeout: Duration) -> u64 {
-        let deadline = std::time::Instant::now() + timeout;
-        let mut g = self.catalog_signal.0.lock();
-        while self.wal.last_lsn() <= after {
-            if self.catalog_signal.1.wait_until(&mut g, deadline).timed_out() {
-                break;
-            }
-        }
-        self.wal.last_lsn()
-    }
-
-    /// Waits until this node's catalog includes `lsn`, a position another
-    /// node of the cluster had reached when it asked something of this one
-    /// (0: none given).
-    pub fn await_catalog(&self, lsn: u64) -> Result<()> {
-        self.await_catalog_for(lsn, CATALOG_WAIT)
-    }
-
-    /// As [`Self::await_catalog`], this long at most.
-    pub fn await_catalog_for(&self, lsn: u64, most: Duration) -> Result<()> {
-        // (Not the last record logged: its model may not be published yet.)
-        if lsn == 0 || self.visible_catalog() >= lsn {
-            return Ok(());
-        }
-        // (Nothing of what was asked is done yet: it can be asked again.)
-        self.wait_catalog(lsn, most).map_err(|e| match e {
-            Error::Cluster { message, .. } => Error::Cluster { sent: false, message },
-            e => e,
-        })
-    }
-
-    /// Waits, to apply a catalog record that takes cells written through a
-    /// shard's log (a cube move), for this node to have applied that log up
-    /// to `lsn`: for as long as it takes, as `wait_catalog_to_apply` does
-    /// the other way round. Not for a snapshot of that shard that reaches
-    /// `lsn` and waits to be installed until the catalog has passed
-    /// `catalog_lsn` (the record waiting): each would wait for the other.
-    /// The snapshot replaces the cells the record takes, and its cubes are
-    /// those of a catalog that has the record.
-    fn wait_shard_to_apply(&self, shard: u32, lsn: u64, catalog_lsn: u64) -> Result<()> {
-        let _held_up = self.shards.held_up(Some(shard), lsn);
-        let _waiting = crate::cancel::waiting_for(|| format!("this node's copy of shard {shard} to reach LSN {lsn}"));
-        let snapshot_holds_it =
-            || self.shards.installing.lock().get(&shard).is_some_and(|(s, c)| *s >= lsn && *c >= catalog_lsn);
-        self.wait_logged(
-            |seconds| {
-                tracing::warn!(
-                    database = self.name(),
-                    shard,
-                    lsn,
-                    seconds,
-                    "a cube move in the catalog waits for this node's copy of the cube's new shard to catch up"
-                )
-            },
-            |waited| {
-                if self.visible_lsn(shard) >= lsn || snapshot_holds_it() {
-                    return Ok(true);
-                }
-                if self.shutdown.load(Ordering::Acquire) {
-                    return Err(Error::Remote(format!(
-                        "shard {shard} did not reach LSN {lsn} before the database shut down"
-                    )));
-                }
-                std::thread::sleep(Duration::from_millis(if waited < Duration::from_millis(50) { 1 } else { 10 }));
-                Ok(false)
-            },
-        )
-    }
-
-    /// What the applying of entries here waits for: a shard's log
-    /// (`None`: the catalog's), and the position it is to be applied up to on
-    /// this node. (The catalog waits for a shard where it moves a cube, and a
-    /// shard's entry for the catalog it was made on.)
-    pub fn applying_waits_for(&self) -> Vec<(Option<u32>, u64)> {
-        self.shards.held_up.lock().clone()
-    }
-
-    /// Waits until `done` (given how long it has waited, and waiting a
-    /// while itself where it is not) says it is done or fails, for as long
-    /// as that takes, with `warn` told the seconds waited every two minutes.
-    fn wait_logged(&self, warn: impl Fn(u64), mut done: impl FnMut(Duration) -> Result<bool>) -> Result<()> {
-        let started = std::time::Instant::now();
-        let mut told = Duration::ZERO;
-        loop {
-            let waited = started.elapsed();
-            if done(waited)? {
-                return Ok(());
-            }
-            if waited >= told + Duration::from_secs(120) {
-                told = waited;
-                warn(waited.as_secs());
-            }
-        }
-    }
-
-    /// Waits, to apply a shard's entry, for this node's catalog to reach
-    /// the LSN the entry was validated against: for as long as it takes, a
-    /// log line every two minutes, until the database shuts down. (A deadline
-    /// made the wait a storage error, on which the consensus library stops
-    /// the shard's group on this node for good: a node cut off from the
-    /// catalog's leader for two minutes lost its replicas until a restart;
-    /// robustness D1.)
-    fn wait_catalog_to_apply(&self, lsn: u64) -> Result<()> {
-        // (How long it waits before it looks whether the database shuts
-        // down; short in tests, which wait out several.)
-        const LOOKS_EVERY: Duration = Duration::from_millis(if cfg!(test) { 40 } else { 10_000 });
-        let _held_up = (self.wal.last_lsn() < lsn).then(|| self.shards.held_up(None, lsn));
-        self.wait_logged(
-            |seconds| {
-                tracing::warn!(
-                    database = self.name(),
-                    lsn,
-                    seconds,
-                    "a shard's entry waits for this node's catalog to catch up"
-                )
-            },
-            |_| match self.wait_catalog(lsn, LOOKS_EVERY) {
-                Ok(()) => Ok(true),
-                Err(_) if !self.shutdown.load(Ordering::Acquire) => Ok(false),
-                Err(e) => Err(e),
-            },
-        )
-    }
-
-    /// Waits until this node's catalog includes `lsn`, a model change it
-    /// forwarded and that is made (read-your-writes).
-    pub(super) fn wait_made(&self, lsn: u64, most: Duration) -> Result<()> {
-        self.wait_catalog(lsn, most).map_err(|e| match e {
-            Error::Cluster { message, .. } => Error::Cluster {
-                sent: true,
-                message: format!("the change is made and not seen through this node yet ({message})"),
-            },
-            e => e,
-        })
-    }
-
-    /// Waits until this node's catalog includes `lsn`.
-    pub(crate) fn wait_catalog(&self, lsn: u64, timeout: Duration) -> Result<()> {
-        let _waiting = crate::cancel::waiting_for(|| format!("this node's catalog to reach LSN {lsn}"));
-        let deadline = std::time::Instant::now() + timeout;
-        while self.wal.last_lsn() < lsn {
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
-            if left.is_zero() {
-                return Err(Error::Cluster {
-                    sent: true,
-                    message: format!("this node's catalog did not reach LSN {lsn} in time"),
-                });
-            }
-            // (For the record before it to be passed, not for the last one
-            // as it is read here: with the record applied between the check
-            // above and that read, the wait was for the record after it,
-            // which a caller that is itself the one changing the catalog
-            // waited the whole time for. A cube move stood still for 30
-            // seconds after it had made its staging cube.)
-            self.wait_for_catalog_after(lsn - 1, left);
-        }
-        // The LSN is logged before the entry's model is published (both under
-        // the gate): wait for the publication too.
-        drop(crate::cancel::read(&self.gate, || "the database's model changes to end".into()));
-        Ok(())
     }
 
     /// Publishes a model, with the database's settings the engine reads
@@ -2395,6 +2292,7 @@ fn spawn_maintenance(db: Weak<Database>) {
 
 mod stage;
 pub use stage::*;
+mod entering;
 
 mod control;
 use control::*;

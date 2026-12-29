@@ -385,6 +385,95 @@ fn a_run_reads_a_cube_of_another_node_with_its_own_changes() {
     running.into_iter().for_each(stopped);
 }
 
+/// A right a run asks for, given by a rule that reads a cube of another node,
+/// is that of the cube's cells there with the run's own changes among them,
+/// and none where it rests on a cell without a value; a total made for a query
+/// is worked out there with the cube's rules, and with a change of the run's
+/// put together from its members, or refused where rules give them. (By this
+/// node's copy, which has no cells, every right was open and every total 0;
+/// by the other node alone the run did not see what it had written itself.)
+#[test]
+fn a_run_reads_rights_and_totals_of_another_node_with_its_own_changes() {
+    use saltydb_core::mdx::CellSource;
+    use saltydb_core::rules::{CellRouter, Total};
+    let (_nodes, running, [mine, far, round]) = three();
+    let a = &running[0];
+    let db = a.get("P").unwrap().clone();
+    let security = "}ElementSecurity_D";
+    let rights = format!(
+        "['x'] = S: IF(DB('{far}', 'x', 'x') > 5, 'NONE', 'READ');
+         ['y'] = S: IF(DB('{far}', 'y', 'x') > 5, 'NONE', 'READ');
+         ['z'] = S: IF(DB('{round}', 'x', 'x') > 5, 'READ', 'READ');"
+    );
+    again(|| {
+        db.execute(vec![
+            Op::CreateGroup { name: "Crew".into() },
+            Op::CreateCube { name: security.into(), dimensions: vec!["D".into(), "}Groups".into()] },
+            Op::SetRules { cube: security.into(), rules: Some(rights.clone()) },
+            Op::SetRules { cube: round.clone(), rules: Some("['D':'x'] = N: ['D':'x'] + 1;".into()) },
+        ])
+    });
+    // What a run is told of a right, and whether that is the text asked about.
+    let told = |before: &str, of: &str, text: &str| {
+        let code = format!(
+            "{before} sRight = ElementSecurityGet('D', '{of}', 'Crew');
+             CellPutN(IF(sRight @= '{text}', 1, 2), '{mine}', 'y', 'x');"
+        );
+        let o = run(a, &prolog(code)).unwrap();
+        assert_eq!(o.status, Status::CompletedSuccessfully, "{}", lines(&o));
+        assert_eq!(cell(a, &mine, "y"), 1.0, "{before} {of}: not {text}");
+    };
+    told("", "x", "NONE");
+    told("", "y", "READ");
+    told("", "z", "NONE");
+    told(&format!("CellPutN(9, '{far}', 'y', 'x');"), "y", "NONE");
+    told(&format!("CellPutN(2, '{far}', 'x', 'x');"), "x", "READ");
+    // (The run's own change is on the other node now: x is 2, y 9.)
+    let coords = |model: &saltydb_core::Model, of: &str| {
+        model.resolve(model.cube(&far).unwrap(), &[of.into(), "x".into()]).unwrap()
+    };
+    let total = |tx: &saltydb_core::Transaction<'_>| {
+        let model = tx.model();
+        let cube = model.cube(&far).unwrap();
+        let (x, y) = (coords(&model, "x"), coords(&model, "y"));
+        let totals = [Some(Total::of(vec![x[0], y[0]])), None];
+        let reads = tx.run_reads().expect("a run on a cluster");
+        let plain = CellSource::read_total(&reads, &model, cube, &x, &totals).map(|v| v.as_number().unwrap());
+        let telling = CellRouter::read_total_telling(&reads, &model, cube, &x, &totals);
+        if let Ok(n) = &plain {
+            assert_eq!(telling.unwrap(), (CellValue::Number(*n), false));
+        }
+        plain
+    };
+    let put = |tx: &mut saltydb_core::Transaction<'_>| {
+        let cells = vec![saltydb_core::CellWrite { coords: coords(&tx.model(), "x"), value: 5.0.into() }];
+        tx.execute(vec![Op::WriteCells { cube: far.clone(), cells }]).unwrap();
+    };
+    let mut tx = db.begin();
+    assert_eq!(total(&tx).unwrap(), 11.0);
+    put(&mut tx);
+    assert_eq!(total(&tx).unwrap(), 14.0);
+    drop(tx);
+    let rule = "['M':'x'] = C: 3;".to_string();
+    again(|| db.execute(vec![Op::SetRules { cube: far.clone(), rules: Some(rule.clone()) }]));
+    let mut tx = db.begin();
+    assert_eq!(total(&tx).unwrap(), 3.0);
+    put(&mut tx);
+    let e = total(&tx).unwrap_err().to_string();
+    assert!(e.contains("run it through a node that holds shard"), "{e}");
+    drop(tx);
+    // Rests on the circle: told so.
+    let (tx, model) = (db.begin(), db.model());
+    let (reads, cube) = (tx.run_reads().unwrap(), model.cube(&round).unwrap());
+    let at = model.resolve(cube, &["x".into(), "x".into()]).unwrap();
+    let y = model.resolve(cube, &["y".into(), "x".into()]).unwrap();
+    let totals = [Some(Total::of(vec![at[0], y[0]])), None];
+    assert!(CellRouter::read_total_telling(&reads, &model, cube, &at, &totals).unwrap().1);
+    drop((reads, tx, model));
+    drop(db);
+    running.into_iter().for_each(stopped);
+}
+
 /// A commit in the middle of a run that is refused for an ordinary reason (a
 /// dimension made through another node meanwhile) ends the whole run, also where
 /// a process it called asked for it, and a slice copy: nothing its caller had

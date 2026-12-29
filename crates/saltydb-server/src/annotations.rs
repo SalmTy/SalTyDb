@@ -96,7 +96,7 @@ fn members(model: &Model, a: &Annotation, opts: &QueryOptions) -> R<Vec<Value>> 
             .main_hierarchy()
             .map(|h| h.name().to_string())
             .ok_or_else(|| bad_request(format!("dimension '{}' has no hierarchy", d.name())))?;
-        out.push(render_entity(model, &Node::Member(Box::new(plain_member(d, &h, *e)), None), opts)?);
+        out.push(render_entity(model, &Node::Member(Box::new(plain_member(model, d, &h, *e)), None), opts)?);
     }
     Ok(out)
 }
@@ -282,7 +282,7 @@ fn made(model: &Model, body: Map<String, Value>) -> R<Annotation> {
         "Dimensional context for element annotation can only contain one element for one dimension!";
     let cube_name = cube_of(&body).ok_or_else(|| failed(one_per_dimension))?;
     let cube = match model.cube(&cube_name) {
-        Ok(c) if p.cube_level(model, c.name()).can_read() => c.clone(),
+        Ok(c) if p.reads_cells(model, c) => c.clone(),
         _ => return Err(failed(format!("User does not have access to cube {cube_name}!"))),
     };
     let dims = model.cube_dimensions(&cube)?;

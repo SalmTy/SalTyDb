@@ -57,6 +57,19 @@ impl CellRouter for Router {
         values
     }
 
+    fn read_total(
+        &self,
+        model: &Model,
+        cube: &Cube,
+        coords: &[ElementId],
+        totals: &rules::Totals,
+    ) -> Result<CellValue> {
+        if !self.local(cube) {
+            self.asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        rules::read_total(model, cube, coords, totals)
+    }
+
     fn local(&self, cube: &Cube) -> bool {
         !self.elsewhere.iter().any(|n| n.eq_ignore_ascii_case(cube.name()))
     }
@@ -320,6 +333,15 @@ impl CellRouter for Shared {
     }
     fn read_many(&self, model: &Model, cube: &Cube, coords: saltydb_core::places::Places) -> Result<Vec<CellValue>> {
         self.0.read_many(model, cube, coords)
+    }
+    fn read_total(
+        &self,
+        model: &Model,
+        cube: &Cube,
+        coords: &[ElementId],
+        totals: &rules::Totals,
+    ) -> Result<CellValue> {
+        self.0.read_total(model, cube, coords, totals)
     }
     fn local(&self, cube: &Cube) -> bool {
         self.0.local(cube)

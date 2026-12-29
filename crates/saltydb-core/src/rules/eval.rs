@@ -52,9 +52,10 @@ pub(super) struct Ctx<'a> {
 }
 
 impl Ctx<'_> {
-    /// Whether the cell stands at a total at a position.
+    /// Whether the cell stands at a total at a position. (A leaf that
+    /// counts by a weight is no total: it is the element it is.)
     pub(super) fn total(&self, p: usize) -> bool {
-        self.totals.is_some_and(|t| t[p].is_some())
+        self.totals.is_some_and(|t| t[p].as_ref().is_some_and(|t| !t.leaf))
     }
 }
 
@@ -116,6 +117,39 @@ pub(super) struct ActiveGuard(pub(super) (usize, Box<[ElementId]>));
 impl Drop for ActiveGuard {
     fn drop(&mut self) {
         ACTIVE.with(|a| a.borrow_mut().remove(&self.0));
+    }
+}
+
+thread_local! {
+    /// The cells at totals made for a query that are being worked out, the
+    /// last one last: those of a cube (by instance) at an address.
+    static ACTIVE_TOTALS: std::cell::RefCell<Vec<(u64, Box<[ElementId]>, Vec<Option<Total>>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// As `ActiveGuard`, of a cell at totals.
+struct ActiveTotal;
+
+impl ActiveTotal {
+    /// `None`: the cell is being worked out, and leads back to itself.
+    fn enter(cube: &Cube, coords: &[ElementId], totals: &Totals) -> Option<ActiveTotal> {
+        ACTIVE_TOTALS.with(|a| {
+            let mut active = a.borrow_mut();
+            let again = |(c, k, t): &(u64, Box<[ElementId]>, Vec<Option<Total>>)| {
+                *c == cube.instance() && **k == *coords && t[..] == *totals
+            };
+            if active.iter().any(again) {
+                return None;
+            }
+            active.push((cube.instance(), coords.into(), totals.to_vec()));
+            Some(ActiveTotal)
+        })
+    }
+}
+
+impl Drop for ActiveTotal {
+    fn drop(&mut self) {
+        ACTIVE_TOTALS.with(|a| a.borrow_mut().pop());
     }
 }
 
@@ -182,10 +216,11 @@ pub fn read(
             let key = MemoKey::of(coords);
             s.cells.iter().find_map(|g| g.get(&address).and_then(|c| c.get(&key).copied()))
         });
-        if let Some((v, ruled)) = hit {
+        if let Some((v, ruled, _)) = hit.filter(|h| may_take(h.2)) {
             return Ok((CellValue::Number(v), ruled));
         }
     }
+    let from = rests_from();
     let before = READS.with(|r| {
         r.set(r.get() + 1);
         r.get()
@@ -202,7 +237,7 @@ pub fn read(
         // once they are here. A query keeps its cells from one read to the
         // next, and kept a ratio of two totals as the 0 over 0 of that pass.)
         if READS.with(Cell::get) > before && DEPTH.with(Cell::get) > 0 && !collecting() {
-            scratch_mut(|s| s.keep_cell(address, coords, *v, *ruled));
+            scratch_mut(|s| s.keep_cell(address, coords, *v, *ruled, rests_since(from)));
         }
     }
     Ok(out)
@@ -215,7 +250,7 @@ pub(super) fn remember(cube: &Cube, coords: &[ElementId], v: f64) {
     if DEPTH.with(Cell::get) == 0 || collecting() {
         return;
     }
-    scratch_mut(|s| s.keep_cell(cube.instance() as usize, coords, v, true));
+    scratch_mut(|s| s.keep_cell(cube.instance() as usize, coords, v, true, Rests::Unknown));
 }
 
 pub(super) fn read_inner(
@@ -289,9 +324,97 @@ pub(super) fn read_inner(
     Ok((value, false))
 }
 
-/// The members a total made for a query stands for, at each position of a
-/// cell (`None`: the cell's own element there). See [`read_total`].
-pub type Totals = [Option<Arc<[ElementId]>>];
+/// What a total made for a query stands for at one position of a cell: its
+/// members, and how much each counts. See [`read_total`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Total {
+    /// The elements of several hierarchies that meet here, whose common
+    /// leaves the members are (none: the members of a set).
+    of: Arc<[ElementId]>,
+    members: Arc<[ElementId]>,
+    /// (None: each counts once.)
+    weights: Arc<[f64]>,
+    /// One leaf that counts by a weight, and is not a consolidation of it:
+    /// a cell there is a leaf's (`N:` statements, areas that name the
+    /// leaf, its text), the numbers it reads there each times the weight.
+    leaf: bool,
+}
+
+/// A total as one node tells it another.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct TotalParts {
+    pub of: Vec<ElementId>,
+    pub members: Vec<ElementId>,
+    pub weights: Vec<f64>,
+    pub leaf: bool,
+}
+
+impl Total {
+    /// Members that count once each.
+    pub fn of(members: impl Into<Arc<[ElementId]>>) -> Total {
+        Total { of: Arc::from([]), members: members.into(), weights: Arc::from([]), leaf: false }
+    }
+
+    /// The leaves under every one of the elements `of`, of as many
+    /// hierarchies, each with the product of its weights under them: the
+    /// one leaf there is itself where it is one of them.
+    pub fn met(of: &[ElementId], leaves: &[(ElementId, f64)]) -> Total {
+        let weights: Arc<[f64]> = match leaves.iter().all(|(_, w)| *w == 1.0) {
+            true => Arc::from([]),
+            false => leaves.iter().map(|(_, w)| *w).collect(),
+        };
+        let leaf = matches!(leaves, [(leaf, _)] if of.contains(leaf));
+        Total { of: of.into(), members: leaves.iter().map(|(e, _)| *e).collect(), weights, leaf }
+    }
+
+    /// What `parts` told, on another node: `None` where it is no total.
+    pub fn from_parts(t: TotalParts) -> Option<Total> {
+        let fits = !t.members.is_empty()
+            && (t.weights.is_empty() || t.weights.len() == t.members.len())
+            && (!t.leaf || t.members.len() == 1);
+        fits.then(|| Total { of: t.of.into(), members: t.members.into(), weights: t.weights.into(), leaf: t.leaf })
+    }
+
+    pub fn parts(&self) -> TotalParts {
+        TotalParts {
+            of: self.of.to_vec(),
+            members: self.members.to_vec(),
+            weights: self.weights.to_vec(),
+            leaf: self.leaf,
+        }
+    }
+
+    /// Whether the members count together as a leaf's own cell does.
+    pub fn is_leaf(&self) -> bool {
+        self.leaf
+    }
+
+    /// The one element a cell stands at here as if no total were made: a
+    /// member alone that counts once.
+    pub fn alone(&self) -> Option<ElementId> {
+        match (&self.members[..], &self.weights[..]) {
+            ([one], [] | [1.0]) => Some(*one),
+            _ => None,
+        }
+    }
+
+    pub fn members(&self) -> &[ElementId] {
+        &self.members
+    }
+
+    /// The members, each with its weight.
+    pub fn iter(&self) -> impl Iterator<Item = (ElementId, f64)> + '_ {
+        (0..self.members.len()).map(|i| self.at(i))
+    }
+
+    fn at(&self, i: usize) -> (ElementId, f64) {
+        (self.members[i], self.weights.get(i).copied().unwrap_or(1.0))
+    }
+}
+
+/// The total at each position of a cell (`None`: the cell's own element
+/// there). See [`read_total`].
+pub type Totals = [Option<Total>];
 
 /// The value of a cell at totals made for a query (the `Aggregate` of a set
 /// of members): each stands at its position as a consolidation of its
@@ -312,6 +435,14 @@ pub type Totals = [Option<Arc<[ElementId]>>];
 ///   leaf under two of them counts twice, as under a consolidation that
 ///   holds it twice).
 ///
+/// Members may count by weights (the leaves under members of two
+/// hierarchies that meet, by the products of their weights under them): a
+/// statement is worked out once, of the weighted totals, as at a
+/// consolidation of the dimension that weights its children so. The one
+/// leaf of a cell that names the leaf itself stays a leaf's cell, of its
+/// weighted numbers. A reference of a statement to an element of one of the
+/// hierarchies takes the place of that one's and meets the others.
+///
 /// Nothing is kept from one read to the next: the query keeps its cells.
 pub fn read_total(model: &Model, cube: &Cube, coords: &[ElementId], totals: &Totals) -> Result<CellValue> {
     if totals.iter().all(Option::is_none) {
@@ -327,40 +458,25 @@ pub(super) fn read_total_inner(model: &Model, cube: &Cube, coords: &[ElementId],
     if coords.len() != dims.len() || totals.len() != dims.len() {
         return Err(Error::WrongArity { expected: dims.len(), got: coords.len().min(totals.len()) });
     }
-    let string = totals.last().is_some_and(Option::is_none) && Cube::is_text(&dims, coords);
+    // (Every total a leaf by a weight: the kind of cell it is without.)
+    let of_leaves = totals.iter().flatten().all(|t| t.leaf);
+    let named = totals.last().is_some_and(|t| t.as_ref().is_none_or(|t| t.leaf));
+    let string = named && Cube::is_text(&dims, coords);
     let compiled = if cube.attribute_dimension().is_none() { model.compiled_rules(cube) } else { None };
     let Some(compiled) = compiled else {
-        if string {
-            return Ok(CellValue::String(String::new()));
-        }
-        // No rules: the sum of the members' cells.
-        let mut sum = crate::value::Sum::default();
-        let mut k = coords.to_vec();
-        let at: Vec<(usize, &[ElementId])> =
-            totals.iter().enumerate().filter_map(|(p, t)| t.as_deref().map(|t| (p, t))).collect();
-        if at.iter().any(|(_, t)| t.is_empty()) {
-            return Ok(CellValue::Number(0.0));
-        }
-        for_each_combination(
-            at.len(),
-            |d| at[d].1.len(),
-            |idx| {
-                for ((p, t), i) in at.iter().zip(idx) {
-                    k[*p] = t[*i];
-                }
-                if let CellValue::Number(n) = model.read_cell(cube, &k)? {
-                    sum.add(n);
-                }
-                Ok::<(), Error>(())
-            },
-        )?;
-        return Ok(CellValue::Number(sum.value()));
+        return total_without_rules(&dims, coords, totals, |k| model.read_cell(cube, k));
     };
     let compiled = compiled.as_ref().as_ref().expect("filtered to compiled rules");
-    let kind = if string { CellKind::String } else { CellKind::ConsolidatedNumeric };
+    let kind = match string {
+        true => CellKind::String,
+        false if of_leaves => kind_of(cube, &dims, coords),
+        false => CellKind::ConsolidatedNumeric,
+    };
+    // (A circle: no value, as of an element's own cell in `read_inner`.)
+    let Some(_active) = ActiveTotal::enter(cube, coords, totals) else { return Ok(CellValue::Number(f64::NAN)) };
     let ctx = Ctx { model, cube, compiled, dims: &dims, coords, leaf: false, totals: Some(totals) };
     let statements = compiled.statements.iter().filter(|s| {
-        s.area.iter().all(|(p, ids)| totals[*p].is_none() && ids.binary_search(&coords[*p]).is_ok())
+        s.area.iter().all(|(p, ids)| !ctx.total(*p) && ids.binary_search(&coords[*p]).is_ok())
             && qualifier_applies(&s.qualifier, kind)
     });
     if let Some((s, v)) = first_given(&ctx, statements)? {
@@ -370,7 +486,8 @@ pub(super) fn read_total_inner(model: &Model, cube: &Cube, coords: &[ElementId],
         });
     }
     if string {
-        return Ok(CellValue::String(String::new()));
+        let stored = || cube.read(&dims, coords, crate::model::structure_stamp(&dims));
+        return Ok(if of_leaves { stored() } else { CellValue::String(String::new()) });
     }
     let weights: Vec<FxHashMap<ElementId, f64>> = dims
         .iter()
@@ -378,11 +495,11 @@ pub(super) fn read_total_inner(model: &Model, cube: &Cube, coords: &[ElementId],
         .zip(totals)
         .map(|((d, &c), t)| match t {
             None => d.leaf_weights(c).iter().collect(),
-            Some(members) => {
+            Some(total) => {
                 let mut w: FxHashMap<ElementId, f64> = FxHashMap::default();
-                for &m in members.iter() {
+                for (m, by) in total.iter() {
                     for (leaf, x) in d.leaf_weights(m).iter() {
-                        *w.entry(leaf).or_insert(0.0) += x;
+                        *w.entry(leaf).or_insert(0.0) += x * by;
                     }
                 }
                 w
@@ -394,7 +511,54 @@ pub(super) fn read_total_inner(model: &Model, cube: &Cube, coords: &[ElementId],
     }
     // (Members summed together may count a leaf twice: looked at here.)
     let unit = weights.iter().all(|w| w.values().all(|x| *x == 1.0));
-    Ok(CellValue::Number(weighted_leaves(model, cube, compiled, &dims, &weights, unit, coords)?.value()))
+    let sum = figure(
+        |_| {
+            let under: Region = weights.iter().map(|w| Some(Arc::new(w.keys().copied().collect()))).collect();
+            rests_beneath(model, cube, compiled, &dims, Under::Leaves(&under), false)
+        },
+        || weighted_leaves(model, cube, compiled, &dims, &weights, unit, coords),
+    )?;
+    Ok(CellValue::Number(sum.value()))
+}
+
+/// A cell at totals made for a query (see [`read_total`]) in a cube without
+/// rules: the sum of the members' cells, as `read` has them.
+pub(crate) fn total_without_rules(
+    dims: &[Arc<Dimension>],
+    coords: &[ElementId],
+    totals: &Totals,
+    mut read: impl FnMut(&[ElementId]) -> Result<CellValue>,
+) -> Result<CellValue> {
+    let named = totals.last().is_some_and(|t| t.as_ref().is_none_or(|t| t.leaf));
+    if named && Cube::is_text(dims, coords) {
+        return match totals.iter().flatten().all(|t| t.leaf) {
+            true => read(coords),
+            false => Ok(CellValue::String(String::new())),
+        };
+    }
+    let mut sum = crate::value::Sum::default();
+    let mut k = coords.to_vec();
+    let at: Vec<(usize, &Total)> = totals.iter().enumerate().filter_map(|(p, t)| t.as_ref().map(|t| (p, t))).collect();
+    if at.iter().any(|(_, t)| t.members.is_empty()) {
+        return Ok(CellValue::Number(0.0));
+    }
+    for_each_combination(
+        at.len(),
+        |d| at[d].1.members.len(),
+        |idx| {
+            let mut weight = 1.0;
+            for ((p, t), i) in at.iter().zip(idx) {
+                let (m, w) = t.at(*i);
+                k[*p] = m;
+                weight *= w;
+            }
+            if let CellValue::Number(n) = read(&k)? {
+                sum.add(n * weight);
+            }
+            Ok::<(), Error>(())
+        },
+    )?;
+    Ok(CellValue::Number(sum.value()))
 }
 
 /// A cell of the statement's own cube read from it: at the statement's
@@ -551,7 +715,7 @@ thread_local! {
     /// Cells read through `DB` at a snapshot version, per (cube, version):
     /// a snapshot's data never changes, and rules read the same cells of
     /// lookup cubes over and over.
-    pub(super) static SNAPSHOT_READS: std::cell::RefCell<FxHashMap<(usize, u64), FxHashMap<MemoKey, CellValue>>> =
+    pub(super) static SNAPSHOT_READS: std::cell::RefCell<FxHashMap<(usize, u64), FxHashMap<MemoKey, (CellValue, Rests)>>> =
         std::cell::RefCell::new(FxHashMap::default());
 }
 
@@ -603,9 +767,11 @@ pub(super) fn snapshot_read(model: &Model, cube: &Cube, coords: &[ElementId]) ->
     // a dropped one was, with the same versions, is another cube.)
     let key = (instance as usize, version);
     let cell = MemoKey::of(coords);
-    if let Some(v) = SNAPSHOT_READS.with(|m| m.borrow().get(&key).and_then(|c| c.get(&cell).cloned())) {
+    let kept = SNAPSHOT_READS.with(|m| m.borrow().get(&key).and_then(|c| c.get(&cell).cloned()));
+    if let Some((v, _)) = kept.filter(|k| may_take(k.1)) {
         return Ok(v);
     }
+    let from = rests_from();
     let v = model.read_cell(cube, coords)?;
     if matches!(&v, CellValue::String(s) if s.len() > SNAPSHOT_READS_TEXT) {
         return Ok(v);
@@ -615,14 +781,19 @@ pub(super) fn snapshot_read(model: &Model, cube: &Cube, coords: &[ElementId]) ->
         if m.values().map(FxHashMap::len).sum::<usize>() >= SNAPSHOT_READS_LIMIT || m.len() >= 64 {
             m.clear();
         }
-        m.entry(key).or_default().insert(cell, v.clone());
+        m.entry(key).or_default().insert(cell, (v.clone(), rests_since(from)));
     });
     Ok(v)
 }
 
 pub(super) fn cell_rv(v: CellValue) -> RV {
     match v {
-        CellValue::Number(n) => RV::Num(n),
+        CellValue::Number(n) => {
+            if !n.is_finite() {
+                note_undefined();
+            }
+            RV::Num(n)
+        }
         CellValue::String(s) => RV::Str(s),
     }
 }
@@ -667,15 +838,17 @@ pub(super) fn eval_node(ctx: &Ctx<'_>, e: &CExpr) -> Result<RV> {
         CExpr::PerElement(id, pos, inner) => {
             let key = (*id, ctx.coords[*pos]);
             if SCRATCH_USED.with(Cell::get) {
-                if let Some(v) = SCRATCH.with(|s| s.borrow().elements.get(&key).cloned()) {
+                let kept = SCRATCH.with(|s| s.borrow().elements.get(&key).cloned());
+                if let Some((v, _)) = kept.filter(|k| may_take(k.1)) {
                     return Ok(v);
                 }
             }
+            let from = rests_from();
             let v = eval(ctx, inner)?;
             if DEPTH.with(Cell::get) > 0 && !collecting() {
                 scratch_mut(|s| {
                     if s.elements.len() < ELEMENT_VALUES {
-                        s.elements.insert(key, v.clone());
+                        s.elements.insert(key, (v.clone(), rests_since(from)));
                     }
                 });
             }
@@ -686,14 +859,15 @@ pub(super) fn eval_node(ctx: &Ctx<'_>, e: &CExpr) -> Result<RV> {
         // so further dimensions consolidate the same way recursively.
         CExpr::ConsolidateChildren(ps) => {
             // At a total made for a query: its members are its children.
-            if let Some((p, members)) =
-                ctx.totals.and_then(|t| ps.iter().find_map(|&p| t[p].as_ref().map(|m| (p, m.clone()))))
+            if let Some((p, total)) = ctx
+                .totals
+                .and_then(|t| ps.iter().find_map(|&p| t[p].as_ref().filter(|_| ctx.total(p)).map(|m| (p, m.clone()))))
             {
                 let mut k = ctx.coords.to_vec();
                 let mut sum = crate::value::Sum::default();
-                for &m in members.iter() {
+                for (m, w) in total.iter() {
                     k[p] = m;
-                    sum.add(cell_rv(read_from(ctx, &k, std::iter::once(p))?).num());
+                    sum.add(w * cell_rv(read_from(ctx, &k, std::iter::once(p))?).num());
                 }
                 return Ok(RV::Num(sum.value()));
             }
@@ -797,7 +971,7 @@ pub(super) fn eval_node(ctx: &Ctx<'_>, e: &CExpr) -> Result<RV> {
             let tdims = ctx.model.cube_dims(target)?;
             let mut k = Vec::with_capacity(args.len());
             // The totals the cell read stands at (see `read_total`).
-            let mut far: Vec<Option<Arc<[ElementId]>>> = Vec::new();
+            let mut far: Vec<Option<Total>> = Vec::new();
             for (a, d) in args.iter().zip(tdims.iter()) {
                 // `!Dim` over the same dimension: the element id as is.
                 if let CExpr::DimElem(p) = a {
@@ -822,15 +996,17 @@ pub(super) fn eval_node(ctx: &Ctx<'_>, e: &CExpr) -> Result<RV> {
                 };
                 let known = per_element
                     .filter(|_| SCRATCH_USED.with(Cell::get))
-                    .and_then(|key| SCRATCH.with(|s| s.borrow().targets.get(&key).copied()));
+                    .and_then(|key| SCRATCH.with(|s| s.borrow().targets.get(&key).copied()))
+                    .filter(|k| may_take(k.1));
                 let found = match known {
-                    Some(found) => found,
+                    Some((found, _)) => found,
                     None => {
+                        let from = rests_from();
                         let found = lookup(d, &sub!(ctx, a).as_text());
                         if let Some(key) = per_element.filter(|_| !collecting()) {
                             scratch_mut(|s| {
                                 if s.targets.len() < ELEMENT_VALUES {
-                                    s.targets.insert(key, found);
+                                    s.targets.insert(key, (found, rests_since(from)));
                                 }
                             });
                         }
@@ -861,7 +1037,18 @@ pub(super) fn eval_node(ctx: &Ctx<'_>, e: &CExpr) -> Result<RV> {
             }
             if !far.is_empty() {
                 far.resize(k.len(), None);
-                return Ok(cell_rv(read_total(ctx.model, target, &k, &far)?));
+                // (Another node's cube is read there, as its other cells
+                // are: this node's copy of it holds nothing.)
+                return Ok(cell_rv(routed(|r| match r {
+                    Some(r) => {
+                        if !r.local(target) {
+                            note_cross_read(ctx.cube, target);
+                        }
+                        routed_total(r, ctx.model, target, &k, &far)
+                    }
+                    None if reads_blind() => Err(unrouted(target)),
+                    None => read_total(ctx.model, target, &k, &far),
+                })?));
             }
             cell_rv(routed(|r| match r {
                 Some(r) => {
@@ -873,13 +1060,7 @@ pub(super) fn eval_node(ctx: &Ctx<'_>, e: &CExpr) -> Result<RV> {
                 // (Work handed to this thread by one with a router that
                 // was not asked whether the cubes are here: this node's
                 // copy of the cube may not be the cube.)
-                None if reads_blind() => {
-                    debug_assert!(false, "DB() of {} on a thread without its work's router", target.name());
-                    Err(Error::invalid(format!(
-                        "internal: cube '{}' read by a rule on a thread that does not know which node holds it",
-                        target.name()
-                    )))
-                }
+                None if reads_blind() => Err(unrouted(target)),
                 None => snapshot_read(ctx.model, target, &k),
             })?)
         }
@@ -887,64 +1068,73 @@ pub(super) fn eval_node(ctx: &Ctx<'_>, e: &CExpr) -> Result<RV> {
     })
 }
 
+/// What a rule's read of another cube on a thread without its work's
+/// router is answered with.
+fn unrouted(target: &Cube) -> Error {
+    debug_assert!(false, "DB() of {} on a thread without its work's router", target.name());
+    Error::invalid(format!(
+        "internal: cube '{}' read by a rule on a thread that does not know which node holds it",
+        target.name()
+    ))
+}
+
 /// Whether a reference's element is met with the cell's own total.
 fn meets(ctx: &Ctx<'_>, p: usize, id: ElementId) -> bool {
-    !ctx.total(p) && ctx.dims[p].meets(ctx.coords[p], id)
+    match ctx.totals.and_then(|t| t[p].as_ref()).filter(|t| !t.leaf) {
+        Some(total) => total.of.iter().any(|own| ctx.dims[p].meets(*own, id)),
+        None => ctx.dims[p].meets(ctx.coords[p], id),
+    }
+}
+
+/// The elements of other hierarchies a reference's element is met with, and
+/// itself; and the leaves under all of them, with the products of their
+/// weights.
+fn meet_at(ctx: &Ctx<'_>, p: usize, id: ElementId) -> (Vec<ElementId>, Vec<(ElementId, f64)>) {
+    let d = &ctx.dims[p];
+    let own = ctx.totals.and_then(|t| t[p].as_ref()).filter(|t| !t.leaf);
+    let mut of: Vec<ElementId> = match own {
+        Some(total) => total.of.iter().copied().filter(|own| d.meets(*own, id)).collect(),
+        None => vec![ctx.coords[p]],
+    };
+    let mut leaves = d.met(of[0], id);
+    for more in &of[1..] {
+        let under = d.leaf_weights(*more);
+        leaves = leaves.into_iter().filter_map(|(l, w)| under.weight_of(l).map(|x| (l, w * x))).collect();
+    }
+    leaves.retain(|(_, w)| *w != 0.0);
+    of.push(id);
+    (of, leaves)
 }
 
 /// The cell a reference names where its elements meet the cell's totals of
-/// other hierarchies: the total of the leaves under both, worked out as one
-/// made for a query is; leaf by leaf where they have weights.
+/// other hierarchies: the total of the leaves under both, each by its
+/// weights, worked out as one made for a query is.
 fn meeting(ctx: &Ctx<'_>, subst: &[(usize, ElementId)], k: &mut [ElementId]) -> Result<RV> {
-    let mut totals: Vec<Option<Arc<[ElementId]>>> = match ctx.totals {
+    let mut totals: Vec<Option<Total>> = match ctx.totals {
         Some(t) => t.to_vec(),
         None => vec![None; k.len()],
     };
-    let mut weighted: Vec<(usize, Vec<(ElementId, f64)>)> = Vec::new();
     for (p, id) in subst {
         totals[*p] = None;
         if !meets(ctx, *p, *id) {
             continue;
         }
-        let leaves = ctx.dims[*p].met(ctx.coords[*p], *id);
+        let (of, leaves) = meet_at(ctx, *p, *id);
         match leaves.as_slice() {
             [] if Cube::is_text(ctx.dims, k) => return Ok(RV::Str(String::new())),
             [] => return Ok(RV::Num(0.0)),
             [(leaf, w)] if *w == 1.0 => k[*p] = *leaf,
-            all if all.iter().all(|(_, w)| *w == 1.0) => {
+            all => {
                 k[*p] = all[0].0;
-                totals[*p] = Some(all.iter().map(|(l, _)| *l).collect());
+                totals[*p] = Some(Total::met(&of, all));
             }
-            _ => weighted.push((*p, leaves)),
         }
     }
-    let one = |k: &[ElementId]| -> Result<CellValue> {
-        if totals.iter().any(Option::is_some) {
-            read_total(ctx.model, ctx.cube, k, &totals)
-        } else {
-            Ok(read(ctx.model, ctx.cube, ctx.compiled, ctx.dims, k)?.0)
-        }
-    };
-    if weighted.is_empty() {
-        return Ok(cell_rv(one(k)?));
-    }
-    let mut sum = crate::value::Sum::default();
-    for_each_combination(
-        weighted.len(),
-        |d| weighted[d].1.len(),
-        |at| {
-            let mut w = 1.0;
-            for ((p, leaves), i) in weighted.iter().zip(at) {
-                k[*p] = leaves[*i].0;
-                w *= leaves[*i].1;
-            }
-            if let CellValue::Number(n) = one(k)? {
-                sum.add(n * w);
-            }
-            Ok::<(), Error>(())
-        },
-    )?;
-    Ok(RV::Num(sum.value()))
+    Ok(cell_rv(if totals.iter().any(Option::is_some) {
+        read_total(ctx.model, ctx.cube, k, &totals)?
+    } else {
+        read(ctx.model, ctx.cube, ctx.compiled, ctx.dims, k)?.0
+    }))
 }
 
 /// The values of the cells that can hold something in a region opened
@@ -1067,6 +1257,33 @@ pub(super) fn consolidated(ctx: &Ctx<'_>, kind: ConsKind, args: &[CExpr]) -> Res
     for a in args {
         vals.push(sub!(ctx, a));
     }
+    // (Without a value where it is NaN: a cell under it has none, or what
+    // it names is not there.)
+    let v = figure(
+        |(_, read): &(f64, Option<(&Cube, Region)>)| {
+            let Some((target, region)) = read else { return Ok(false) };
+            let compiled = ctx.model.compiled_rules(target);
+            let Some(rules) = compiled.as_deref().and_then(|c| c.as_ref().ok()) else { return Ok(false) };
+            let dims = ctx.model.cube_dimensions(target)?;
+            rests_beneath(ctx.model, target, rules, &dims, Under::Leaves(region), true)
+        },
+        || {
+            let mut read = None;
+            Ok((consolidated_figure(ctx, kind, args, &vals, &mut read)?, read))
+        },
+    )?;
+    Ok(cell_rv(CellValue::Number(v.0)))
+}
+
+/// The figure of `consolidated`, its arguments worked out. `read` is given
+/// the cube and leaves it reads (none where it reads no cell).
+fn consolidated_figure<'m>(
+    ctx: &Ctx<'m>,
+    kind: ConsKind,
+    args: &[CExpr],
+    vals: &[RV],
+    read: &mut Option<(&'m Cube, Region)>,
+) -> Result<f64> {
     let head = if kind == ConsKind::CountUnique { 3 } else { 2 };
     if vals.len() < head {
         return Err(Error::invalid("a Consolidated function needs a flag and a cube name"));
@@ -1079,7 +1296,7 @@ pub(super) fn consolidated(ctx: &Ctx<'_>, kind: ConsKind, args: &[CExpr]) -> Res
     let name = if own { ctx.cube.name().to_string() } else { name };
     // A cube or element that is not there makes an error cell (unlike DB,
     // which reads it as empty), as on the reference server.
-    let Ok(target) = ctx.model.cube(&name) else { return Ok(RV::Num(f64::NAN)) };
+    let Ok(target) = ctx.model.cube(&name) else { return Ok(f64::NAN) };
     let dims = ctx.model.cube_dimensions(target)?;
     let elements = &vals[head..];
     if elements.len() != dims.len() {
@@ -1106,7 +1323,22 @@ pub(super) fn consolidated(ctx: &Ctx<'_>, kind: ConsKind, args: &[CExpr]) -> Res
     // reference server (a total netting meters at 1, -1 and 0 counted
     // 6,348 there and 5,284 here).
     let mut leaves_counted = 0usize;
+    let mut at_met = false;
     for (i, (d, v)) in dims.iter().zip(elements).enumerate() {
+        // `!Dim` where members of two hierarchies meet: their leaves.
+        if let CExpr::DimElem(p) = &args[head + i] {
+            let own = ctx.dims.get(*p).is_some_and(|own| Arc::ptr_eq(own, d));
+            let met = ctx.totals.and_then(|t| t[*p].as_ref()).filter(|t| own && !t.leaf && !t.of.is_empty());
+            if let Some(total) = met {
+                at_met = true;
+                named.push(total.members.first().copied().unwrap_or(0));
+                if unique_at == Some(i) {
+                    leaves_counted = total.members.len();
+                }
+                weights.push(total.iter().collect());
+                continue;
+            }
+        }
         // `!Dim` over the same dimension: the element itself, of whichever
         // hierarchy. (A name is looked for in the other hierarchies only
         // where the cube is named, as on the reference server.)
@@ -1117,7 +1349,7 @@ pub(super) fn consolidated(ctx: &Ctx<'_>, kind: ConsKind, args: &[CExpr]) -> Res
             _ if own => lookup_leaf(d, &v.as_text()),
             _ => lookup(d, &v.as_text()),
         };
-        let Some(e) = found else { return Ok(RV::Num(f64::NAN)) };
+        let Some(e) = found else { return Ok(f64::NAN) };
         named.push(e);
         // (A leaf under the element with weight 0 is not counted, as
         // on the reference server: the average of a total weighting
@@ -1131,18 +1363,19 @@ pub(super) fn consolidated(ctx: &Ctx<'_>, kind: ConsKind, args: &[CExpr]) -> Res
     }
     // (Nothing to consolidate where every element is a leaf: empty, as on
     // the reference server.)
-    if named.iter().zip(dims.iter()).all(|(e, d)| d.element_type(*e) != ElementType::Consolidated) {
-        return Ok(RV::Num(0.0));
+    if !at_met && named.iter().zip(dims.iter()).all(|(e, d)| d.element_type(*e) != ElementType::Consolidated) {
+        return Ok(0.0);
     }
     // The elements counted whatever their cells hold: no cell is read for
     // them. (Each was, and its candidates listed: the meters under each
     // of 1,507 totals took 2 s to count.)
     if kind == ConsKind::CountUnique && !skip_empty {
-        return Ok(RV::Num(leaves_counted as f64));
+        return Ok(leaves_counted as f64);
     }
     let total = weights.iter().fold(1.0f64, |a, w| a * w.len() as f64);
     let region: Region =
         weights.iter().map(|w| Some(Arc::new(w.keys().copied().collect::<FxHashSet<ElementId>>()))).collect();
+    *read = Some((target, region.clone()));
     let compiled = ctx.model.compiled_rules(target);
     let rules = compiled.as_deref().and_then(|c| c.as_ref().ok());
     // Kept while the target's cells, what its rules read and the
@@ -1153,7 +1386,8 @@ pub(super) fn consolidated(ctx: &Ctx<'_>, kind: ConsKind, args: &[CExpr]) -> Res
         Some(c) => rules_stamp(ctx.model, target, c),
         None => Some(mix_version(crate::model::structure_stamp(&dims), target.read_version())),
     };
-    let kept_key = version.map(|v| ConsolidatedKey {
+    // (A total made for a query is no element to keep it by.)
+    let kept_key = version.filter(|_| !at_met).map(|v| ConsolidatedKey {
         cube: target.instance() as usize,
         version: v,
         kind: kind as u8,
@@ -1163,7 +1397,7 @@ pub(super) fn consolidated(ctx: &Ctx<'_>, kind: ConsKind, args: &[CExpr]) -> Res
     });
     if let Some(k) = &kept_key {
         if let Some(Some(v)) = CONSOLIDATED_KEPT.read(&k.elements, |m| m.get(k).copied()) {
-            return Ok(RV::Num(v));
+            return Ok(v);
         }
     }
     let parts = region_parts(&region);
@@ -1280,7 +1514,7 @@ pub(super) fn consolidated(ctx: &Ctx<'_>, kind: ConsKind, args: &[CExpr]) -> Res
             kept.insert(k, value);
         });
     }
-    Ok(RV::Num(value))
+    Ok(value)
 }
 
 /// Cells a `Consolidated...` function reads at a time.
@@ -1412,7 +1646,7 @@ pub(super) fn call(ctx: &Ctx<'_>, f: Func, args: &[CExpr]) -> Result<RV> {
             Some((d, e)) => {
                 let attr = text(2)?;
                 match ctx.model.attribute(&d, &attr, e)?.map(std::borrow::Cow::into_owned) {
-                    Some(AttrValue::Number(n)) => RV::Num(n),
+                    Some(AttrValue::Number(n)) => cell_rv(CellValue::Number(n)),
                     Some(AttrValue::Text(t)) => RV::Str(t),
                     None if d.attribute(&attr).is_some_and(|a| a.kind != AttributeKind::Numeric) => {
                         RV::Str(String::new())
@@ -1426,7 +1660,7 @@ pub(super) fn call(ctx: &Ctx<'_>, f: Func, args: &[CExpr]) -> Result<RV> {
             Some((d, e)) => {
                 let attr = text(2)?;
                 match (ctx.model.attribute(&d, &attr, e)?.as_deref(), number) {
-                    (Some(AttrValue::Number(n)), true) => RV::Num(*n),
+                    (Some(AttrValue::Number(n)), true) => cell_rv(CellValue::Number(*n)),
                     (Some(AttrValue::Text(t)), true) => RV::Num(t.trim().parse().unwrap_or(0.0)),
                     // (A number is no text, as on the reference server.)
                     (Some(AttrValue::Number(_)), false) => RV::Str(String::new()),
@@ -1529,7 +1763,18 @@ pub(super) fn call(ctx: &Ctx<'_>, f: Func, args: &[CExpr]) -> Result<RV> {
                 },
             })
         }
-        FuncKind::IsLeaf if ctx.totals.is_some() => RV::Num(0.0),
+        // (By the element, not its name: a consolidation of another
+        // hierarchy can have the same one.)
+        FuncKind::ElementIn => {
+            let (Some(CExpr::Str(of)), Some(CExpr::DimElem(p))) = (args.first(), args.get(1)) else { unreachable!() };
+            let d = &ctx.dims[*p];
+            let there = of
+                .split_once(':')
+                .and_then(|(_, h)| d.hierarchy(h))
+                .is_some_and(|h| h.index_of(ctx.coords[*p]).is_some());
+            RV::Str(if there && !ctx.total(*p) { d.element_name(ctx.coords[*p]).to_string() } else { String::new() })
+        }
+        FuncKind::IsLeaf if (0..ctx.coords.len()).any(|p| ctx.total(p)) => RV::Num(0.0),
         FuncKind::IsLeaf => {
             // (Of a cell of text too.)
             let leaf = ctx.dims.iter().zip(ctx.coords).all(|(d, &e)| d.element_type(e).is_leaf());

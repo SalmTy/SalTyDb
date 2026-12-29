@@ -319,15 +319,26 @@ impl Node {
         }
     }
 
-    pub(super) fn props(&self) -> Map<String, Value> {
-        self.props_for(None)
+    pub(super) fn props(&self, model: &Model) -> Map<String, Value> {
+        self.props_for(model, None)
+    }
+
+    /// All the properties, as the entity's tag is of them: a hierarchy's
+    /// `Cardinality` is that of all of its members, whoever asks. (What a
+    /// user sees of them is counted where it is shown alone: with the tag
+    /// of every page of a large dimension's elements, all of them were.)
+    pub(super) fn tag_props(&self, model: &Model) -> Map<String, Value> {
+        match self {
+            Node::Hierarchy(d, h) => hierarchy_props(d, hier(d, h), |_| true, |h| h.instances()),
+            _ => self.props(model),
+        }
     }
 
     /// The properties, for a request that selects `select` of them (`None`:
     /// all). Properties that cost something to work out and that nothing
     /// else needs (a member's attributes: a read per attribute, for every
     /// member of every tuple of an axis) are left out when not selected.
-    pub(super) fn props_for(&self, select: Option<&[String]>) -> Map<String, Value> {
+    pub(super) fn props_for(&self, model: &Model, select: Option<&[String]>) -> Map<String, Value> {
         let wants = |name: &str| {
             select.is_none_or(|s| {
                 s.iter().any(|x| {
@@ -370,25 +381,11 @@ impl Node {
                 }
             }
             Node::Hierarchy(d, h) => {
-                let h = hier(d, h);
-                if keep("Name") {
-                    m.insert("Name".into(), h.name().into());
-                }
-                if keep("UniqueName") {
-                    m.insert("UniqueName".into(), format!("[{}].[{}]", d.name(), h.name()).into());
-                }
-                if keep("Cardinality") {
-                    m.insert("Cardinality".into(), h.instances().into());
-                }
-                if keep("Structure") {
-                    m.insert("Structure".into(), h.structure().into());
-                }
-                if keep("Visible") {
-                    m.insert("Visible".into(), true.into());
-                }
-                if keep("Attributes") {
-                    m.insert("Attributes".into(), caption(h.name()));
-                }
+                return hierarchy_props(d, hier(d, h), keep, |h| match wants("Cardinality") {
+                    true => principal().seen_in(model, d, h).map_or_else(|| h.instances(), |s| s.places),
+                    // (For the tag alone: see `tag_props`.)
+                    false => h.instances(),
+                });
             }
             Node::Element(d, h, id) => {
                 let h = hier(d, h);
@@ -425,7 +422,11 @@ impl Node {
                     m.insert("Name".into(), name.into());
                 }
                 if wants("Cardinality") {
-                    m.insert("Cardinality".into(), hh.depth_table().iter().filter(|x| **x == *n).count().into());
+                    let count = match principal().seen_in(model, d, hh) {
+                        Some(seen) => seen.levels.get(*n as usize).copied().unwrap_or(0),
+                        None => hh.depth_table().iter().filter(|x| **x == *n).count(),
+                    };
+                    m.insert("Cardinality".into(), count.into());
                 }
                 if keep("Type") {
                     m.insert("Type".into(), 1.into());
@@ -464,7 +465,11 @@ impl Node {
                     m.insert("Type".into(), def.kind.as_str().into());
                 }
             }
-            Node::User(u, groups, administrator) => {
+            Node::User(u, stored, administrator) => {
+                let who = principal();
+                let groups = &groups_shown(&who, u, stored);
+                let administrator = &(*administrator
+                    || own(&who, u) && who.given.iter().any(|g| g.eq_ignore_ascii_case(saltydb_core::security::ADMIN)));
                 if keep("Name") {
                     m.insert("Name".into(), u.name.clone().into());
                 }
@@ -647,8 +652,16 @@ impl Node {
             // What the properties do not show is part of the tag too: one
             // changed since it was read must not have the tag it had.
             Node::Hierarchy(d, h) => {
-                let inside = d.fingerprint(hier(d, h));
-                Some(etag(&format!("{}:{inside:x}", self.collection_path()), props))
+                let h = hier(d, h);
+                let seed = format!("{}:{:x}", self.collection_path(), d.fingerprint(h));
+                // (See `tag_props`.)
+                let all = Value::from(h.instances());
+                if props.get("Cardinality").is_none_or(|shown| *shown == all) {
+                    return Some(etag(&seed, props));
+                }
+                let mut props = props.clone();
+                props.insert("Cardinality".into(), all);
+                Some(etag(&seed, &props))
             }
             Node::Subset(_, _, s, _) => Some(etag(&format!("{}:{:?}", self.collection_path(), s.elements), props)),
             Node::View(_, v, _) => match &v.kind {
@@ -673,25 +686,14 @@ impl Node {
         let now = std::cell::OnceCell::new();
         let readable = |d: &Dimension, id: ElementId| {
             let now = now.get_or_init(|| {
-                let secured = !who.admin
-                    && model.cube(&format!("{}{}", saltydb_core::security::ELEMENT_SECURITY_PREFIX, d.name())).is_ok();
+                let secured = !who.admin && saltydb_core::security::secures_elements(model, d.name());
                 model.dimension(d.name()).ok().filter(|_| secured).cloned()
             });
             let id = match now {
-                Some(now) if now.version() != d.version() => {
-                    if d.element(id).is_none() {
-                        return false;
-                    }
-                    let name = d.element_name(id);
-                    if now.element(id).is_some_and(|_| now.element_name(id) == name) {
-                        id
-                    } else {
-                        match now.hierarchies().find_map(|h| now.try_lookup_in(h, name)) {
-                            Some(id) if now.element_name(id) == name => id,
-                            _ => return false,
-                        }
-                    }
-                }
+                Some(now) if now.version() != d.version() => match d.element_in(id, now) {
+                    Some(id) => id,
+                    None => return false,
+                },
                 _ => id,
             };
             who.element_allows(model, d.name(), id, saltydb_core::security::Level::Read)
@@ -699,7 +701,7 @@ impl Node {
         // A dimension the caller may not read, reached through a cube or a
         // cellset that uses it, shows its name and no more (security M6).
         if let Node::Dimension(d) | Node::Hierarchy(d, _) = self {
-            if !who.dimension_level(model, d.name()).can_read() {
+            if !who.finds_dimension(model, d.name()) {
                 return Some(match p.as_str() {
                     "dimension" => Nav::One(Node::Dimension(d.clone())),
                     "defaulthierarchy" => Nav::Null("Hierarchy"),
@@ -708,6 +710,22 @@ impl Node {
                     | "privatesubsets" | "sessionsubsets" | "elements" => Nav::Many(Vec::new()),
                     _ => return None,
                 });
+            }
+        }
+        // Nor from a member of it, on to the others, nor from a subset of it
+        // (a view's, whose rows, columns or titles are of such a dimension).
+        let of = match self {
+            Node::Level(d, ..) | Node::Element(d, ..) | Node::Subset(d, ..) => Some(d),
+            Node::Member(m, _) => Some(&m.dimension),
+            _ => None,
+        };
+        if of.is_some_and(|d| !who.dimension_level(model, d.name()).can_read()) {
+            match p.as_str() {
+                "members" | "children" | "components" | "parents" | "edges" | "elements" => {
+                    return Some(Nav::Many(Vec::new()))
+                }
+                "parent" => return Some(Nav::Null("Member")),
+                _ => {}
             }
         }
         Some(match (self, p.as_str()) {
@@ -720,7 +738,7 @@ impl Node {
             },
             (Node::Hierarchy(d, _), "dimension") => Nav::One(Node::Dimension(d.clone())),
             (Node::Hierarchy(d, h), "levels") => {
-                let levels = hier(d, h).level_count();
+                let levels = levels_seen(model, d, hier(d, h));
                 Nav::Many((0..levels).map(|n| Node::Level(d.clone(), h.clone(), n)).collect())
             }
             (Node::Hierarchy(d, h), "defaultmember") => {
@@ -732,7 +750,7 @@ impl Node {
                     .or_else(|| hh.roots().find(|e| readable(d, *e)))
                     .or_else(|| hh.members().find(|e| readable(d, *e)));
                 match e {
-                    Some(e) => Nav::One(Node::Member(Box::new(plain_member(d, h, e)), None)),
+                    Some(e) => Nav::One(Node::Member(Box::new(plain_member(model, d, h, e)), None)),
                     None => Nav::Null("Member"),
                 }
             }
@@ -748,11 +766,22 @@ impl Node {
                 let total = hh.members().map(|e| tables.ordinal(e)).max().unwrap_or(0);
                 let every = total <= MEMBER_OCCURRENCES;
                 let mut seen = std::collections::HashSet::new();
+                // (To a reader some elements are hidden from: under each
+                // parent they read, once where they read none, as they are
+                // counted. Once more would be a hidden parent.)
+                let several = !who.sees_every_element() && !tables.is_single();
                 let mut order: Vec<(ElementId, Option<ElementId>)> = Vec::with_capacity(hh.len());
                 let mut stack: Vec<(ElementId, Option<ElementId>)> = hh.roots().map(|r| (r, None)).collect();
                 stack.reverse();
                 while let Some((e, p)) = stack.pop() {
+                    let hidden_parent = several && p.is_some_and(|p| !readable(d, p));
+                    if hidden_parent && hh.parents(e).iter().any(|p| readable(d, *p)) && readable(d, e) {
+                        continue;
+                    }
                     let first = seen.insert(e);
+                    if !first && several && (hidden_parent || !readable(d, e)) {
+                        continue;
+                    }
                     if !first && !every {
                         continue;
                     }
@@ -766,9 +795,11 @@ impl Node {
                         .into_iter()
                         .filter(|(e, _)| readable(d, *e))
                         .map(|(e, p)| {
-                            let mut m = plain_member_with(d, h, e, &mut weights);
+                            let mut m = plain_member_with(model, d, h, e, &mut weights);
                             // (Under a parent other than the one it is first met under.)
-                            if let Some(p) = p.filter(|p| firsts.parent(e) != Some(*p)) {
+                            // (A parent the reader may not know of is not
+                            // named.)
+                            if let Some(p) = p.filter(|p| firsts.parent(e) != Some(*p) && readable(d, *p)) {
                                 m.unique_name = format!(
                                     "[{}].[{}].[{}^{}]",
                                     d.name(),
@@ -792,7 +823,7 @@ impl Node {
                 Nav::Many(
                     hh.members()
                         .filter(|e| depths.get(*e as usize) == Some(n) && readable(d, *e))
-                        .map(|e| Node::Member(Box::new(plain_member_with(d, h, e, &mut weights)), None))
+                        .map(|e| Node::Member(Box::new(plain_member_with(model, d, h, e, &mut weights)), None))
                         .collect(),
                 )
             }
@@ -800,8 +831,7 @@ impl Node {
                 let edges = hier(d, h).edges().map(|e| Node::Edge(d.clone(), h.clone(), e));
                 // (Unfiltered where nothing is hidden: the list is made at
                 // its size, not grown edge by edge.)
-                let hidden = !who.admin
-                    && model.cube(&format!("{}{}", saltydb_core::security::ELEMENT_SECURITY_PREFIX, d.name())).is_ok();
+                let hidden = !who.admin && saltydb_core::security::secures_elements(model, d.name());
                 Nav::Many(match hidden {
                     false => edges.collect(),
                     true => edges
@@ -822,14 +852,14 @@ impl Node {
                 model
                     .private_subsets(&principal().user, d.name(), hier(d, h).name())
                     .into_iter()
-                    .map(|s| Node::Subset(d.clone(), h.clone(), Arc::new(s.clone()), SubsetOwner::Private))
+                    .map(|s| Node::Subset(d.clone(), h.clone(), s.clone(), SubsetOwner::Private))
                     .collect(),
             ),
             (Node::Hierarchy(d, h), "sessionsubsets") => Nav::Many(
                 model
                     .session_subsets(d.name(), hier(d, h).name())
                     .into_iter()
-                    .map(|s| Node::Subset(d.clone(), h.clone(), Arc::new(s.clone()), SubsetOwner::Session))
+                    .map(|s| Node::Subset(d.clone(), h.clone(), s.clone(), SubsetOwner::Session))
                     .collect(),
             ),
             (Node::Subset(d, h, ..), "hierarchy") => Nav::One(Node::Hierarchy(d.clone(), h.clone())),
@@ -922,17 +952,12 @@ impl Node {
                 }
                 None => Nav::Null("Level"),
             },
-            (Node::User(_, groups, _), "groups") => Nav::Many(groups.iter().cloned().map(Node::Group).collect()),
+            (Node::User(u, groups, _), "groups") => {
+                Nav::Many(groups_shown(&who, u, groups).into_iter().map(Node::Group).collect())
+            }
             // (The users a group has, as `Users` lists them: all of them to
             // those who manage security, oneself to everybody else.)
-            (Node::Group(g), "users") => Nav::Many(
-                model
-                    .users()
-                    .filter(|u| who.can_manage_security() || u.name.eq_ignore_ascii_case(&who.user))
-                    .filter_map(|u| user_node(model, &u.name))
-                    .filter(|n| matches!(n, Node::User(_, gs, _) if gs.iter().any(|x| x.eq_ignore_ascii_case(g))))
-                    .collect(),
-            ),
+            (Node::Group(g), "users") => Nav::Many(users_of(model, &who, g)),
             (Node::Hierarchy(d, h), "elements") => {
                 let shared: Arc<str> = h.as_str().into();
                 Nav::Many(
@@ -963,12 +988,13 @@ impl Node {
                 c.dimensions()
                     .iter()
                     .filter_map(|d| model.dimension(d).ok())
-                    .filter(|d| who.dimension_level(model, d.name()).can_read())
+                    .filter(|d| who.finds_dimension(model, d.name()))
                     .map(|d| Node::Dimension(d.clone()))
                     .collect(),
             ),
             (Node::Cellset(cs), "cube") => match (&cs.database, model.cube(&cs.cube)) {
-                (None, Ok(c)) => Nav::One(cube_node(model, c)),
+                // (The cube is as it is now, and so is the right to read it.)
+                (None, Ok(c)) if who.cube_level(model, c.name()).can_read() => Nav::One(cube_node(model, c)),
                 _ => Nav::Null("Cube"),
             },
             (Node::Cellset(cs), "axes") => {
@@ -1008,7 +1034,7 @@ impl Node {
             (Node::Member(m, _), "hierarchy") => {
                 Nav::One(Node::Hierarchy(m.dimension.clone(), m.hierarchy.to_string()))
             }
-            (Node::Member(m, _), "element") => match m.element {
+            (Node::Member(m, _), "element") => match m.element.filter(|e| readable(&m.dimension, *e)) {
                 Some(e) => Nav::One(Node::Element(m.dimension.clone(), (&*m.hierarchy).into(), e)),
                 None => Nav::Null("Element"),
             },
@@ -1025,7 +1051,9 @@ impl Node {
                     .and_then(|e| named.or_else(|| hh.parents(e).first().copied()))
                     .filter(|p| readable(&m.dimension, *p));
                 match parent {
-                    Some(p) => Nav::One(Node::Member(Box::new(plain_member(&m.dimension, &m.hierarchy, p)), None)),
+                    Some(p) => {
+                        Nav::One(Node::Member(Box::new(plain_member(model, &m.dimension, &m.hierarchy, p)), None))
+                    }
                     None => Nav::Null("Member"),
                 }
             }
@@ -1038,7 +1066,7 @@ impl Node {
                         .filter(|(c, _)| readable(&m.dimension, *c))
                         .map(|(c, _)| {
                             Node::Member(
-                                Box::new(plain_member_with(&m.dimension, &m.hierarchy, *c, &mut weights)),
+                                Box::new(plain_member_with(model, &m.dimension, &m.hierarchy, *c, &mut weights)),
                                 None,
                             )
                         })
@@ -1053,8 +1081,8 @@ impl Node {
     /// Finds an entity in a navigation collection by key.
     pub(super) fn nav_key(&self, model: &Model, prop: &str, k: &Key) -> R<Node> {
         let p = prop.to_ascii_lowercase();
-        if let Node::Dimension(d) | Node::Hierarchy(d, _) = self {
-            if !principal().dimension_level(model, d.name()).can_read() {
+        if let Node::Dimension(d) | Node::Hierarchy(d, _) | Node::Level(d, ..) | Node::Element(d, ..) = self {
+            if !principal().finds_dimension(model, d.name()) {
                 return Err(Error::not_found("Dimension", d.name().to_string()).into());
             }
         }
@@ -1088,7 +1116,7 @@ impl Node {
                     .trim()
                     .parse()
                     .map_err(|_| bad_request("Invalid level number specified. Non negative integer value expected."))?;
-                if n >= hier(d, h).level_count() {
+                if n >= levels_seen(model, d, hier(d, h)) {
                     return Err(Error::not_found("Level", n.to_string()).into());
                 }
                 Ok(Node::Level(d.clone(), h.clone(), n))
@@ -1099,13 +1127,13 @@ impl Node {
             },
             (Node::Hierarchy(d, h), "privatesubsets", Key::Single(name)) => {
                 match model.private_subset(&principal().user, d.name(), hier(d, h).name(), name) {
-                    Some(s) => Ok(Node::Subset(d.clone(), h.clone(), Arc::new(s.clone()), SubsetOwner::Private)),
+                    Some(s) => Ok(Node::Subset(d.clone(), h.clone(), s.clone(), SubsetOwner::Private)),
                     None => Err(Error::not_found("Subset", name.clone()).into()),
                 }
             }
             (Node::Hierarchy(d, h), "sessionsubsets", Key::Single(name)) => {
                 match model.session_subset(d.name(), hier(d, h).name(), name) {
-                    Some(s) => Ok(Node::Subset(d.clone(), h.clone(), Arc::new(s.clone()), SubsetOwner::Session)),
+                    Some(s) => Ok(Node::Subset(d.clone(), h.clone(), s.clone(), SubsetOwner::Session)),
                     None => Err(Error::not_found("Subset", name.clone()).into()),
                 }
             }
@@ -1153,8 +1181,14 @@ fn tuple_member(axis: &Arc<AxisResult>, tuple: usize, member: usize) -> Node {
 }
 
 /// A member of a hierarchy outside any axis (no display info).
-pub(crate) fn plain_member(d: &Arc<Dimension>, h: &str, e: ElementId) -> AxisMember {
-    plain_member_with(d, h, e, &mut std::collections::HashMap::new())
+pub(crate) fn plain_member(model: &Model, d: &Arc<Dimension>, h: &str, e: ElementId) -> AxisMember {
+    plain_member_with(model, d, h, e, &mut std::collections::HashMap::new())
+}
+
+/// How many levels of a hierarchy the caller sees: down to the deepest with
+/// a member they may read.
+fn levels_seen(model: &Model, d: &Dimension, h: &saltydb_core::Hierarchy) -> u32 {
+    principal().seen_in(model, d, h).map_or_else(|| h.level_count(), |s| s.levels.len() as u32)
 }
 
 /// [`plain_member`] for many members: each parent's children are indexed
@@ -1164,15 +1198,20 @@ pub(crate) fn plain_member(d: &Arc<Dimension>, h: &str, e: ElementId) -> AxisMem
 const MEMBER_OCCURRENCES: u64 = 1 << 20;
 
 fn plain_member_with(
+    model: &Model,
     d: &Arc<Dimension>,
     h: &str,
     e: ElementId,
     weights: &mut std::collections::HashMap<ElementId, std::collections::HashMap<ElementId, f64>>,
 ) -> AxisMember {
     let hh = hier(d, h);
+    let who = principal();
+    let seen = |e: ElementId| who.element_allows(model, d.name(), e, saltydb_core::security::Level::Read);
+    // (Under a parent the reader may know of.)
     let weight = hh
         .parents(e)
         .first()
+        .filter(|p| seen(**p))
         .and_then(|p| {
             weights
                 .entry(*p)
@@ -1192,7 +1231,7 @@ fn plain_member_with(
         hierarchy: hh.name().into(),
         element: Some(e),
         name: d.element_name(e).into(),
-        unique_name: Evaluator::unique_name_of(d, hh, e).into(),
+        unique_name: Evaluator::unique_name_of(d, hh, e, &seen).into(),
         ordinal: hh.member_tables().ordinal(e) as i64,
         weight,
         attributes_only: None,
@@ -1523,12 +1562,17 @@ impl Target for FilterNode<'_> {
         if let (Node::Member(..), [level, part]) = (&self.node, path) {
             if level.eq_ignore_ascii_case("Level") {
                 if let Some(Nav::One(l @ Node::Level(..))) = self.node.nav(self.model, "level") {
-                    let props = l.props();
+                    let props = l.props(self.model);
                     return props.iter().find(|(k, _)| k.eq_ignore_ascii_case(part)).map(|(_, v)| v.clone());
                 }
             }
         }
-        let props = self.props.get_or_init(|| self.node.props());
+        // (A hierarchy's members are counted for its `Cardinality` alone.)
+        let uncounted = matches!(self.node, Node::Hierarchy(..)) && !path[0].eq_ignore_ascii_case("Cardinality");
+        let props = match uncounted {
+            true => &self.node.tag_props(self.model),
+            false => self.props.get_or_init(|| self.node.props(self.model)),
+        };
         let mut v = props
             .get(&path[0])
             .cloned()
@@ -1641,7 +1685,7 @@ pub(super) fn root_nav(model: &Model, prop: &str) -> Option<(&'static str, Vec<N
             "Dimensions",
             model
                 .dimensions()
-                .filter(|d| p.dimension_level(model, d.name()).can_read())
+                .filter(|d| p.finds_dimension(model, d.name()))
                 .map(|d| Node::Dimension(d.clone()))
                 .collect(),
         )),
@@ -1651,20 +1695,33 @@ pub(super) fn root_nav(model: &Model, prop: &str) -> Option<(&'static str, Vec<N
         )),
         "users" => Some((
             "Users",
-            model
-                .users()
-                .filter(|u| p.can_manage_security() || u.name.eq_ignore_ascii_case(&p.user))
-                .map(|u| user_node(model, &u.name))
-                .collect::<Option<Vec<_>>>()
-                .unwrap_or_default(),
+            match p.can_manage_security() {
+                true => {
+                    let members = p.memberships(model);
+                    model.users().map(|u| user_among(model, u, &members)).collect()
+                }
+                false => model
+                    .users()
+                    .filter(|u| u.name.eq_ignore_ascii_case(&p.user))
+                    .filter_map(|u| user_node(model, &u.name))
+                    .collect(),
+            },
         )),
         "groups" => Some(("Groups", group_names(model).into_iter().map(Node::Group).collect())),
         _ => None,
     }
 }
 
-/// Groups defined in }Groups.
+/// The groups defined in `}Groups`: to those who manage security, as
+/// `Users` lists the users; to everybody else those they are in.
 fn group_names(model: &Model) -> Vec<String> {
+    let p = principal();
+    if !p.can_manage_security() {
+        return match user_node(model, &p.user) {
+            Some(Node::User(u, groups, _)) => groups_shown(&p, &u, &groups),
+            _ => p.groups.clone(),
+        };
+    }
     match model.dimension(saltydb_core::security::GROUPS) {
         Ok(d) => d
             .default_hierarchy()
@@ -1706,12 +1763,73 @@ fn user_type(groups: &[String], administrator: bool) -> &'static str {
     }
 }
 
-/// A user entity with its groups.
+/// Whether a user is the one who asks.
+fn own(who: &saltydb_core::security::Principal, u: &saltydb_core::security::UserInfo) -> bool {
+    u.name.eq_ignore_ascii_case(&who.user)
+}
+
+/// A user's groups as they are shown: those the database has them in and,
+/// to the user themselves, those the provider's token they signed in with
+/// gives them, whose rights they have too.
+fn groups_shown(
+    who: &saltydb_core::security::Principal,
+    u: &saltydb_core::security::UserInfo,
+    stored: &[String],
+) -> Vec<String> {
+    let mut groups = stored.to_vec();
+    if own(who, u) {
+        let new = |g: &&String| !stored.iter().any(|s| s.eq_ignore_ascii_case(g));
+        groups.extend(who.given.iter().filter(new).cloned());
+    }
+    groups
+}
+
+/// A user entity with the groups the database has them in.
 pub(super) fn user_node(model: &Model, name: &str) -> Option<Node> {
     let info = model.user(name)?.clone();
     let (groups, admin) =
         saltydb_core::security::Principal::for_user(model, &info.name).map(|p| (p.groups, p.admin)).unwrap_or_default();
     Some(Node::User(Box::new(info), groups, admin))
+}
+
+/// The same of one of many, with who is in which group.
+fn user_among(
+    model: &Model,
+    info: &saltydb_core::security::UserInfo,
+    members: &saltydb_core::security::Memberships,
+) -> Node {
+    let who = saltydb_core::security::Principal::among(model, &info.name, members);
+    let (groups, admin) = who.map(|p| (p.groups, p.admin)).unwrap_or_default();
+    Node::User(Box::new(info.clone()), groups, admin)
+}
+
+/// The users in a group `who` sees, in the order `Users` lists them: only
+/// those who are in it are looked at, whatever the other groups have.
+fn users_of(model: &Model, who: &saltydb_core::security::Principal, group: &str) -> Vec<Node> {
+    use saltydb_core::security::{group_id, CLIENTS};
+    let shown = |n: &Node| {
+        matches!(n, Node::User(u, groups, _)
+            if groups_shown(who, u, groups).iter().any(|g| g.eq_ignore_ascii_case(group)))
+    };
+    if !who.can_manage_security() {
+        let own = model.users().filter(|u| own(who, u));
+        return own.filter_map(|u| user_node(model, &u.name)).filter(shown).collect();
+    }
+    let members = who.memberships(model);
+    let mut places: Vec<usize> = match (group_id(model, group), model.dimension(CLIENTS)) {
+        (Some(id), Ok(clients)) => {
+            let named = members.users_in(id).filter(|u| clients.element(*u).is_some());
+            named.filter_map(|u| model.user_place(clients.element_name(u))).collect()
+        }
+        // (No element of that name to go by: every user is looked at.)
+        _ => (0..model.users().count()).collect(),
+    };
+    // (Whoever asks is in the groups of their provider's token too.)
+    places.extend(model.user_place(&who.user));
+    places.sort_unstable();
+    places.dedup();
+    let users = places.into_iter().filter_map(|at| model.user_at(at));
+    users.map(|u| user_among(model, u, &members)).filter(shown).collect()
 }
 
 /// The edge a key names by its two elements (`Edges(ParentName='p',
@@ -1747,7 +1865,7 @@ pub(super) fn root_key(model: &Model, prop: &str, k: &Key) -> R<Node> {
     match prop.to_ascii_lowercase().as_str() {
         "dimensions" => {
             let d = model.dimension(name)?;
-            if !p.dimension_level(model, d.name()).can_read() {
+            if !p.finds_dimension(model, d.name()) {
                 return Err(Error::not_found("Dimension", name.clone()).into());
             }
             Ok(Node::Dimension(d.clone()))
@@ -1760,14 +1878,14 @@ pub(super) fn root_key(model: &Model, prop: &str, k: &Key) -> R<Node> {
             Ok(cube_node(model, c))
         }
         "users" => {
-            if !p.can_manage_security() && !name.eq_ignore_ascii_case(&p.user) {
+            if !p.can_manage_security() && !names_equal(name, &p.user) {
                 return Err(Error::not_found("User", name.clone()).into());
             }
             user_node(model, name).ok_or_else(|| Error::not_found("User", name.clone()).into())
         }
         "groups" => group_names(model)
             .into_iter()
-            .find(|g| g.eq_ignore_ascii_case(name))
+            .find(|g| names_equal(g, name))
             .map(Node::Group)
             .ok_or_else(|| Error::not_found("Group", name.clone()).into()),
         _ => Err(unresolved(prop, "EntityContainer")),
@@ -1783,4 +1901,33 @@ fn quoted(s: &str) -> String {
 /// it (`None`: an axis of no cellset).
 fn tuples_path(cs: Option<&Arc<Cellset>>, axis: usize) -> Option<Arc<str>> {
     cs.map(|cs| format!("Cellsets{}/Axes({axis})/Tuples", key(&cs.id)).into())
+}
+
+/// A hierarchy's properties, those `keep` names, `count` its members'.
+fn hierarchy_props(
+    d: &Dimension,
+    h: &saltydb_core::Hierarchy,
+    keep: impl Fn(&str) -> bool,
+    count: impl FnOnce(&saltydb_core::Hierarchy) -> usize,
+) -> Map<String, Value> {
+    let mut m = Map::new();
+    if keep("Name") {
+        m.insert("Name".into(), h.name().into());
+    }
+    if keep("UniqueName") {
+        m.insert("UniqueName".into(), format!("[{}].[{}]", d.name(), h.name()).into());
+    }
+    if keep("Cardinality") {
+        m.insert("Cardinality".into(), count(h).into());
+    }
+    if keep("Structure") {
+        m.insert("Structure".into(), h.structure().into());
+    }
+    if keep("Visible") {
+        m.insert("Visible".into(), true.into());
+    }
+    if keep("Attributes") {
+        m.insert("Attributes".into(), caption(h.name()));
+    }
+    m
 }

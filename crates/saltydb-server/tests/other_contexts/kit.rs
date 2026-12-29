@@ -12,6 +12,7 @@ pub const ADMIN_PASSWORD: &str = "admin-pw";
 
 pub struct Server {
     pub origin: String,
+    pub registry: std::sync::Arc<saltydb_server::Registry>,
     secured: bool,
     agent: ureq::Agent,
     /// Session cookies by (database, user).
@@ -80,8 +81,15 @@ impl Server {
             .collect();
         let mut config = Config { databases, ..Config::default() };
         config.server.default_database = default.map(str::to_string);
-        let origin = saltydb_server::testkit::serve(&config).origin();
-        Server { origin, secured, agent: http::agent(), cookies: Default::default(), _dir: dir }
+        let served = saltydb_server::testkit::serve(&config);
+        Server {
+            origin: served.origin(),
+            registry: served.registry,
+            secured,
+            agent: http::agent(),
+            cookies: Default::default(),
+            _dir: dir,
+        }
     }
 
     /// A request at `db` (`""`: the default service root) with these

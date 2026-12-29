@@ -801,6 +801,8 @@ pub(super) fn handle(cluster: &Cluster, msg: Msg, to: NodeId) -> Result<Msg> {
     let kind = match &msg {
         Msg::Execute { .. } | Msg::LockCube { .. } => Some(Kind::Write),
         Msg::ReadCells { .. }
+        | Msg::ReadTotal { .. }
+        | Msg::ReadCellsTelling { .. }
         | Msg::LeafCells { .. }
         | Msg::ExecuteMdx { .. }
         | Msg::CubeCells { .. }
@@ -996,6 +998,53 @@ pub(super) fn answer(cluster: &Cluster, msg: Msg, to: NodeId) -> Result<Msg> {
             })?;
             Msg::CellsAt { cells, positions: db.positions_read(&pin) }
         }
+        Msg::ReadTotal { db, cube, coords, totals, telling, catalog } => {
+            let db = cluster.database(&db)?;
+            db.await_catalog(catalog)?;
+            let pin = saltydb_core::ReadPin::default();
+            let model = db.model();
+            let c = model.cube(&cube)?;
+            if !db.leads(c) || !pin.run(|| db.serves_reads(c)) {
+                return Ok(cluster.not_led(db.name(), c.shard()));
+            }
+            let dims = model.cube_dimensions(c)?;
+            if coords.len() != dims.len() || totals.len() != dims.len() {
+                return Err(Error::WrongArity { expected: dims.len(), got: coords.len().min(totals.len()) });
+            }
+            for ((d, id), total) in dims.iter().zip(&coords).zip(&totals) {
+                let members = total.iter().flat_map(|t| t.members.iter().chain(&t.of));
+                if let Some(id) = members.chain([id]).find(|id| d.element(**id).is_none()) {
+                    return Err(Error::not_found("Element", format!("{id} of {}", d.name())));
+                }
+            }
+            let total = |told| {
+                saltydb_core::rules::Total::from_parts(told)
+                    .ok_or_else(|| Error::invalid("a total whose weights are not its members'"))
+            };
+            let totals = totals.into_iter().map(|t| t.map(total).transpose()).collect::<Result<Vec<_>>>()?;
+            if telling {
+                let read = || saltydb_core::rules::read_total_telling(&model, c, &coords, &totals);
+                let (cell, none) = pin.run(|| db.routed(read))?;
+                let undefined = if none { vec![0] } else { Vec::new() };
+                return Ok(Msg::CellsToldAt { cells: vec![cell], undefined, positions: db.positions_read(&pin) });
+            }
+            let cell = pin.run(|| db.routed(|| saltydb_core::rules::read_total(&model, c, &coords, &totals)))?;
+            Msg::CellsAt { cells: vec![cell], positions: db.positions_read(&pin) }
+        }
+        Msg::ReadCellsTelling { db, cube, coords, catalog } => {
+            let db = cluster.database(&db)?;
+            db.await_catalog(catalog)?;
+            let pin = saltydb_core::ReadPin::default();
+            let model = db.model();
+            let c = model.cube(&cube)?;
+            if !db.leads(c) || !pin.run(|| db.serves_reads(c)) {
+                return Ok(cluster.not_led(db.name(), c.shard()));
+            }
+            let told = pin.run(|| db.routed(|| saltydb_core::rules::read_telling(&model, c, &coords.refs())))?;
+            let undefined = told.iter().enumerate().filter(|(_, (_, none))| *none).map(|(i, _)| i as u32).collect();
+            let cells = told.into_iter().map(|(v, _)| v).collect();
+            Msg::CellsToldAt { cells, undefined, positions: db.positions_read(&pin) }
+        }
         Msg::LeafCells { db, cube, under, catalog } => {
             let db = cluster.database(&db)?;
             db.await_catalog(catalog)?;
@@ -1011,7 +1060,7 @@ pub(super) fn answer(cluster: &Cluster, msg: Msg, to: NodeId) -> Result<Msg> {
         }
         Msg::ExecuteMdx { db, mdx: text, strict_names, identity, sandbox, session_subsets, catalog } => {
             let identity = identity.map_or_else(crate::auth::Identity::system, |(user, groups, admin)| {
-                crate::auth::Identity { user, groups, admin }
+                crate::auth::Identity { user, groups, admin, given: Vec::new() }
             });
             let db = cluster.database(&db)?;
             db.await_catalog(catalog)?;
@@ -1060,14 +1109,14 @@ pub(super) fn answer(cluster: &Cluster, msg: Msg, to: NodeId) -> Result<Msg> {
                     let (m, d) = (model.clone(), db.clone());
                     ex.run(move || {
                         pin.run(|| {
-                            let p = identity.principal();
+                            let p = identity.principal_in(&d);
                             let filter = saltydb_core::security::ElementFilter::new(&m, &p);
                             mdx::execute_taken(&m, &query, opts, &filter, Some(&*d), Some(&*others), Some(taken))
                         })
                     })
                 }
                 None => pin.run(|| {
-                    let p = identity.principal();
+                    let p = identity.principal_in(&db);
                     let filter = saltydb_core::security::ElementFilter::new(&model, &p);
                     mdx::execute_taken(&model, &query, opts, &filter, Some(&*db), Some(&*others), None)
                 }),

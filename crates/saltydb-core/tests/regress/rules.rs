@@ -1324,3 +1324,83 @@ fn a_total_over_a_rule_of_the_clock_that_turns_from_zero_follows_it() {
     }
     panic!("the first read came after the moment every time");
 }
+
+/// `!Dimension` of dimensions whose names hold braces and operators, in
+/// quotes too, and what is no dimension of the cube.
+#[test]
+fn placeholders_name_any_dimension() {
+    let db = open();
+    for d in ["}Zone", "R&D", "R", "Unit-Kind", "k}{"] {
+        dim(&db, d, "x y", "");
+    }
+    dim(&db, "M", "n s:S", "");
+    cube(&db, "P", &["}Zone", "R&D", "R", "Unit-Kind", "k}{", "M"]);
+    let at = ["x", "y", "x", "y", "x", "s"];
+    for (rule, gives) in [
+        ("!}Zone", "x"),
+        ("!} zone | '.'", "x."),
+        ("!R&D", "y"),
+        ("!R", "x"),
+        ("!R & D | !R", "yx"),
+        ("!Unit-Kind | !k}{", "yx"),
+        ("!'Unit-Kind' | !'}Zone'", "yx"),
+        ("IF('y' @= !'Unit-Kind' & ISLEAF = 1, 'leaf', 'no')", "leaf"),
+        ("IF('x' @= !R & 'x' @= !}Zone, 'both', 'no')", "both"),
+        ("IF(DIMIX('R&D', !R&D) = 2, 'second', 'no')", "second"),
+    ] {
+        rules(&db, "P", &format!("['s'] = S: {rule};"));
+        assert_eq!(text(&db, "P", &at), gives, "{rule}");
+    }
+    let m = db.model();
+    for (rule, message) in [
+        ("['s'] = S: 'x';\n['s'] = S: !}Zones;", "Dimension not found \"}Zones\""),
+        ("['s'] = S: 'x';\n['s'] = S: !;", "Dimension not found \"\""),
+        ("['s'] = S: 'x';\n['s'] = S: !'Unit Kind';", "Dimension not found \"Unit Kind\""),
+        // (A name with an operator in it, and one after it: in quotes only.)
+        ("['s'] = S: 'x';\n['s'] = S: IF('y' @= !Unit-Kind & ISLEAF = 1, 'leaf', 'no');", "unknown name 'Kind'"),
+        ("['s'] = S: 'x';\n['s'] = S: !Zone:Alt;", "Dimension not found \"Zone\""),
+    ] {
+        let errors = saltydb_core::rules::check(rule, &m, m.cube("P").unwrap());
+        assert_eq!(errors.iter().map(|e| (e.line, e.message.as_str())).collect::<Vec<_>>(), [(2, message)], "{rule}");
+    }
+}
+
+/// `!Dimension:Hierarchy` is the cell's element where it is one of the
+/// hierarchy and no text elsewhere, also where the hierarchy is not there
+/// (values as the reference server gave them). X is a total of both
+/// hierarchies, over other leaves in each.
+#[test]
+fn a_placeholder_of_a_hierarchy() {
+    let db = open();
+    dim(&db, "J", "L1 L2 T:C X:C", "T>L1 T>L2 X>L1");
+    hierarchy(&db, "J", "Alt", "L2 X:C Y:C", "X>L2 Y>L2");
+    dim(&db, "M", "n s:S", "");
+    cube(&db, "P", &["J", "M"]);
+    let read = |rule: &str| {
+        rules(&db, "P", &format!("['s'] = S: '<' | {rule} | '>';"));
+        ["L1", "L2", "T", "X", "Alt::X", "Alt::Y"].map(|e| text(&db, "P", &[e, "s"]))
+    };
+    let named = |of: [&str; 6]| of.map(|e| format!("<{e}>"));
+    assert_eq!(read("!J"), named(["L1", "L2", "T", "X", "X", "Y"]));
+    assert_eq!(read("!J:"), named(["L1", "L2", "T", "X", "X", "Y"]));
+    assert_eq!(read("!J:J"), named(["L1", "L2", "T", "X", "", ""]));
+    assert_eq!(read("!J : alt"), named(["", "L2", "", "", "X", "Y"]));
+    assert_eq!(read("!'J:Alt'"), named(["", "L2", "", "", "X", "Y"]));
+    assert_eq!(read("!J:Leaves"), named(["L1", "L2", "", "", "", ""]));
+    // A comment and an OR after it are read as they are elsewhere. (They
+    // were part of the hierarchy's name: there is none, so no text, and a
+    // condition false everywhere without an error.)
+    assert_eq!(read("!J:Alt # in the other\n"), named(["", "L2", "", "", "X", "Y"]));
+    for or in ["%", "OR"] {
+        let either = read(&format!("IF('X' @= !J:Alt {or} ISLEAF, 'y', 'n')"));
+        assert_eq!(either, named(["y", "y", "n", "n", "y", "n"]), "{or}");
+    }
+    assert_eq!(read("!'J:Later-On'"), named([""; 6]));
+    // (Without quotes the operator is one: the rules do not compile.)
+    let m = db.model();
+    assert!(!saltydb_core::rules::check("['s'] = S: !J:Later-On;", &m, m.cube("P").unwrap()).is_empty());
+    // The hierarchy made, the rules read it.
+    drop(m);
+    hierarchy(&db, "J", "Later-On", "L1", "");
+    assert_eq!(["L1", "L2"].map(|e| text(&db, "P", &[e, "s"])), ["<L1>", "<>"]);
+}

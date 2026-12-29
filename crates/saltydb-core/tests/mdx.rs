@@ -469,20 +469,20 @@ fn hidden_elements_are_not_read_by_naming_them() {
         mdx::execute(&model, &q, MdxOptions::default(), filter).map(|r| values(&r))
     };
     // South's sales in Jan are 5: whoever sees South reads them every way.
-    // Whoever does not reads what a member that is not there gives: the
-    // cell without it (a tuple read for its value, as for the member before
-    // a level's first: here the total, which the user sees), or no cell.
+    // Whoever does not reads no cell: a tuple read for its value is not the
+    // cell without it, as it is where there is no member for anybody (that
+    // before a level's first: here it would be the total's 15).
     for (formula, seen, unseen) in [
-        (format!("({R}.[South], {ME}.[Sales])"), "5", "15"),
-        (format!("({R}.[North].NextMember, {ME}.[Sales])"), "5", "15"),
-        (format!("({R}.[Other].PrevMember, {ME}.[Sales])"), "5", "15"),
-        (format!("(StrToMember(\"{R}.[South]\"), {ME}.[Sales])"), "5", "15"),
+        (format!("({R}.[South], {ME}.[Sales])"), "5", "null"),
+        (format!("({R}.[North].NextMember, {ME}.[Sales])"), "5", "null"),
+        (format!("({R}.[Other].PrevMember, {ME}.[Sales])"), "5", "null"),
+        (format!("(StrToMember(\"{R}.[South]\"), {ME}.[Sales])"), "5", "null"),
         (format!("[Sales].({R}.[South], {MO}.[Jan], {ME}.[Sales])"), "5", "null"),
         (format!("({R}.[North].Lead(1), {ME}.[Sales]) + 0"), "5", "null"),
         (format!("Sum({{{R}.[North], {R}.[South]}}, {ME}.[Sales])"), "15", "10"),
         (format!("Sum({{{R}.[South]}}, {ME}.[Sales])"), "5", "null"),
         (format!("Count({{{R}.[South]}})"), "1", "null"),
-        (format!("{R}.[North].NextMember.Name"), "'South'", "''"),
+        (format!("{R}.[North].NextMember.Name"), "'South'", "null"),
     ] {
         assert_eq!(cell(&AllowAll, &member(&formula)).unwrap(), [seen], "{formula}");
         assert_eq!(cell(&south, &member(&formula)).unwrap(), [unseen], "{formula}");
@@ -535,17 +535,18 @@ fn hidden_elements_are_not_read_by_naming_them() {
         }
     }
     // The default member (the first root, Total: 15 in Jan) hidden: the
-    // first member the user sees stands for the dimension.
+    // first member the user sees stands for the dimension the query leaves
+    // out. A formula that asks for it, or reaches it, reads no cell.
     let total = hide("Total");
     let unnamed = format!("SELECT {{{ME}.[Sales]}} ON 0 FROM [Sales] WHERE ({MO}.[Jan])");
     assert_eq!(cell(&AllowAll, &unnamed).unwrap(), ["15"]);
     assert_eq!(cell(&total, &unnamed).unwrap(), ["10"]);
     let default = member(&format!("({R}.DefaultMember, {ME}.[Sales])"));
     assert_eq!(cell(&AllowAll, &default).unwrap(), ["15"]);
-    assert_eq!(cell(&total, &default).unwrap(), ["10"]);
+    assert_eq!(cell(&total, &default).unwrap(), ["null"]);
     let parent = member(&format!("({R}.[North].Parent, {ME}.[Sales])"));
     assert_eq!(cell(&AllowAll, &parent).unwrap(), ["15"]);
-    assert_eq!(cell(&total, &parent).unwrap(), ["10"]);
+    assert_eq!(cell(&total, &parent).unwrap(), ["null"]);
 }
 
 /// A set of the query (`WITH SET`) is worked out once, however often the
@@ -601,6 +602,52 @@ fn query_sets_are_worked_out_once() {
     let r = mdx::execute(&model, &q, MdxOptions::default(), &AllowAll).unwrap();
     assert_eq!(mdx::eval::named_sets_made() - before, 2);
     assert_eq!(values(&r), ["8", "8", "8"]);
+}
+
+/// A set of the query that only calculated members read holds what it is
+/// made by, in a grid large enough for its cells to be read ahead too. (It
+/// was made while they were noted, every cell not read yet an empty one, and
+/// kept: a count of it was 0.)
+#[test]
+fn a_set_first_read_by_a_large_grid_is_the_same_set() {
+    let (_d, db) = db();
+    let model = db.model();
+    let sets = [
+        // (Jan: North 10, South 5, West nothing.)
+        (format!("Filter({{{R}.[North],{R}.[South],{R}.[West]}}, [Sales].({MO}.[Jan],{ME}.[Sales]) > 7)"), "1", "10"),
+        (format!("Filter({{{R}.[North],{R}.[South],{R}.[West]}}, {ME}.[Twice] > 7)"), "2", "15"),
+        (format!("TopCount({{{R}.[West],{R}.[South],{R}.[North]}}, 1, {ME}.[Sales])"), "1", "10"),
+        (format!("NonEmpty({{{R}.[West],{R}.[South],{R}.[North]}}, {{{ME}.[Sales]}})"), "2", "15"),
+    ];
+    for (set, count, sum) in sets {
+        for rows in [1, 4, 40] {
+            let q = format!(
+                "WITH SET [Over] AS {set} MEMBER {ME}.[Twice] AS {ME}.[Sales] * 2 \
+                 MEMBER {ME}.[N] AS Count([Over]) MEMBER {ME}.[S] AS Sum([Over], {ME}.[Sales]) \
+                 MEMBER {ME}.[N2] AS Count([Over]) + 0 MEMBER {ME}.[S2] AS Sum([Over], {ME}.[Sales]) + 0 \
+                 SELECT {{{ME}.[N],{ME}.[S],{ME}.[N2],{ME}.[S2]}} ON 0, {{{}}} ON 1 FROM [Sales] WHERE ({MO}.[Jan])",
+                vec![format!("{R}.[North]"); rows].join(",")
+            );
+            for cell_by_cell in [false, true] {
+                let opts = MdxOptions { cell_by_cell, ..MdxOptions::default() };
+                let r = mdx::execute(&model, &mdx::parse_query(&q).unwrap(), opts, &AllowAll).unwrap();
+                assert_eq!(values(&r), [count, sum, count, sum].repeat(rows), "{set} {rows}");
+            }
+        }
+    }
+    // Read first by a member worked out in another cube, where Jan's sales
+    // are none: the set is that of the query's.
+    let ops = vec![Op::CreateCube {
+        name: "Plan".into(),
+        dimensions: vec!["Region".into(), "Month".into(), "Measure".into()],
+    }];
+    db.execute(ops).unwrap();
+    let q = format!(
+        "WITH SET [Over] AS Filter({{{R}.[North],{R}.[South]}}, {ME}.[Sales] > 7) MEMBER {ME}.[N] AS Count([Over]) \
+         MEMBER {ME}.[There] AS [Plan].({ME}.[N]) SELECT {{{ME}.[There],{ME}.[N]}} ON 0 FROM [Sales] WHERE ({MO}.[Jan])"
+    );
+    let r = mdx::execute(&db.model(), &mdx::parse_query(&q).unwrap(), MdxOptions::default(), &AllowAll).unwrap();
+    assert_eq!(values(&r), ["1", "1"]);
 }
 
 /// A set written out inside a condition or a calculated member is

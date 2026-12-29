@@ -1482,10 +1482,12 @@ fn every_piece_of_a_model_with_sandbox_cells_at_the_size_of_a_frame_reads_back()
     }
     assert!(!h.private_views.is_empty() && h.processes.len() == 1 && h.chores.len() == 1 && h.prepared.len() == 1);
     assert!(h.locks.iter().any(|(t, _)| matches!(t, LockTarget::Element { .. })));
-    let subset = |name: &str, expression: Option<&str>| crate::dimension::Subset {
-        name: name.into(),
-        expression: expression.map(str::to_string),
-        elements: if expression.is_some() { Vec::new() } else { vec!["a".into(), "\u{e9}".into()] },
+    let subset = |name: &str, expression: Option<&str>| {
+        Arc::new(crate::dimension::Subset {
+            name: name.into(),
+            expression: expression.map(str::to_string),
+            elements: if expression.is_some() { Vec::new() } else { vec!["a".into(), "\u{e9}".into()] },
+        })
     };
     h.private_subsets = vec![
         ("ana".into(), "P0".into(), "P0".into(), vec![subset("Mine", None), subset("Dyn", Some("{[P0].Members}"))]),

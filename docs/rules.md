@@ -23,10 +23,13 @@ FEEDERS;                                       # everything after this is ignore
 | --- | --- |
 | `GET Cubes('c')?$select=Rules` | Rule text (`null` without rules) |
 | `PATCH Cubes('c')` `{"Rules": "..."}` | Sets the rules; `{"Rules": null}` removes them |
-| `POST Cubes('c')/tm1.CheckRules` | Compile errors: `[{"LineNumber", "Message"}]`, empty when valid |
+| `POST Cubes('c')/tm1.CheckRules` | Compile errors of the cube's rules, or of the `{"Rules": "..."}` given (by those who may change rules: else `400`, code `63`): `[{"LineNumber", "Message"}]`, empty when valid |
 
 As in TM1, rules that do not compile are stored but inactive (cells read as if there were no
-rules); `tm1.CheckRules` reports why. Rules are part of the catalog: they are logged,
+rules); `tm1.CheckRules` reports why. Three security cubes are the exception, where a cell without
+an entry lets the user through: with rules that do not compile, `}CellSecurity_<cube>` hides every
+cell, `}SecurityOverlayGlobal_<cube>` locks every cell and `}Capabilities` refuses every feature,
+to all but administrators (see [security](security.md#cell-security)). Rules are part of the catalog: they are logged,
 checkpointed and replicated like other model changes.
 
 ## Semantics
@@ -66,6 +69,10 @@ checkpointed and replicated like other model changes.
   well, as on the reference server: the read succeeds and the cells of the cycle, and every total
   holding them, show empty. Leaf cycles are found on the evaluation stack; cycles through
   consolidations run out of depth (5,000 nested evaluations) and give the same.
+* **A rule can pass over a cell without a value** (an error cell, a circular one): by a comparison,
+  a factor of 0, `ConsolidatedMax`. The cell it gives, and the totals over that, then show a number.
+  Queries show that number; a rule of a security cube that reads it gives no right (see
+  [security](security.md#cell-security)).
 * `STET` falls back to the stored (or consolidated) value; the cell is then not rule-derived.
   `CONTINUE` tries the next statement whose area holds the cell (under the same qualifier test);
   past the last one a leaf is its stored value and a consolidated cell the sum of its leaves,
@@ -99,12 +106,35 @@ Operators: `+ - * / \ ^` (in a row to the left: `2 ^ 3 ^ 2` is 64), `|` (concate
 reference server), `CODEW`, `CHARW`, and the date functions `DAYNO`, `DATE`, `DATES`, `DAY`,
 `MONTH`, `YEAR`, `TIMST`, `TIMVL`, `NOW`, `TODAY`, `TIME` (serial dates count days from
 1960-01-01; the clock is UTC). `SUBSIZ`, `SUBNM`, `ATTRSL` and `ATTRNL` are not rule functions on
-the reference server either (it rejects them in rules). `!Dim` is the current element's name (dimension
-names may contain spaces: `!Company Code`; in a statement wrapped across lines the name may
-follow the `!` on the next line). A function with too few or too many arguments, or with text for
+the reference server either (it rejects them in rules). `!Dim` is the current element's name (see
+[below](#the-current-element)). A function with too few or too many arguments, or with text for
 a number (or a number for text) as one, does not compile; nor does an operator given text where
 it takes a number (`'a' + 1`, `!Month = 'Jan'`: text is compared with `@=`) or a number where it
 takes text (`'a' | 1`, `1 @= 'x'`).
+
+### The current element
+
+`!Dim` is the name of the cell's element of a dimension of the cube. The name is written without
+quotes, case and spaces do not count, and it may follow the `!` on the next line:
+
+```text
+['b'] = S: IF(!}Groups @= 'Planners', 'WRITE', 'READ');
+```
+
+* It may start with a brace and hold them (`!}Groups`, `!}Clients`), spaces (`!Company Code`),
+  digits, dots and underscores.
+* It may hold what is an operator elsewhere, or `]`, where the cube has a dimension of exactly that
+  name: `!Cost-Center`, `!R&D`. The longest name counts: in a cube of `R` and `R&D`, `!R&D` is the
+  second, and `!R & 1 = 1` is `!R` and a condition. Such a name has to be all there is up to the next
+  `,`, `;`, `)`, `(`, `|`, `@`, `:` or quote: where another operator follows it, write it in quotes
+  (`'North' @= !'Cost-Center' & ISLEAF = 1`), or `!Cost-Center` is read as `!Cost` less something,
+  which does not compile.
+* In quotes any name can be written: `!'Cost (old)'`. One with `,`, `;`, `(`, `)`, `|` or `@` in it has to be.
+* `!Dim:Hierarchy` is the element's name where the element is in that hierarchy, and no text where it
+  is not (or the dimension has no such hierarchy). The hierarchy's name ends at the first operator (the words
+  `AND` and `OR` too), bracket or comment (`#`). One that holds any of these is written in quotes
+  with its dimension: `!'Region:By-Size'`, `!'Region:North and South'`.
+* A name that is no dimension of the cube does not compile.
 
 TM1 compatibility details (checked against the reference server):
 
@@ -163,7 +193,7 @@ Each leaf statement is analysed for where it can be non-zero:
 | `['a'] \ ['b']` | both are non-zero (`\` gives 0 over zero) |
 | `ABS(['a'])`, `ROUND(['a'])`, `SQRT(['a'])`, `['a'] ^ k` (k > 0) | `a` is non-zero |
 | `MIN(['a'], ['b'])`, `MAX(['a'], ['b'])` | either is non-zero |
-| `DB('C', !Dim, 'e', <expression>)` | the referenced cells of `C` are non-zero (a consolidated element stands for its leaves). An argument computed from one dimension, such as `DIMNM('Period', DIMIX('Period', !Period) - 1)` or `ATTRS('Product', !Product, 'Group')`, is evaluated per element of that dimension and followed exactly; other computed arguments leave their position open |
+| `DB('C', !Dim, 'e', <expression>)` | the referenced cells of `C` are non-zero (a consolidated element stands for its leaves, and, where a rule gives the total, for what that rule reads). An argument computed from one dimension, such as `DIMNM('Period', DIMIX('Period', !Period) - 1)` or `ATTRS('Product', !Product, 'Group')`, is evaluated per element of that dimension and followed exactly; other computed arguments leave their position open |
 | `STET` | the cell is stored |
 | `CONTINUE` | nowhere: later statements and stored values are accounted for separately |
 | constants, other functions | anywhere in the area |

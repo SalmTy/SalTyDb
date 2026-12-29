@@ -567,16 +567,18 @@ fn run_group(
     let mut txn = db.begin();
     let mut replies: Vec<Reply> = Vec::with_capacity(group.len());
     let mut local = outcomes.clone();
-    let ((), made) = noting_cellsets(|| {
-        for sub in group {
-            let reply = run(&mut txn, svc, sub, roots, &local, budget);
-            record(&mut local, &sub.id, &reply);
-            let failed = reply.status >= 400;
-            replies.push(reply);
-            if failed {
-                break;
+    let (((), made), on_sessions) = crate::rest::ended::sessions_put_off(|| {
+        noting_cellsets(|| {
+            for sub in group {
+                let reply = run(&mut txn, svc, sub, roots, &local, budget);
+                record(&mut local, &sub.id, &reply);
+                let failed = reply.status >= 400;
+                replies.push(reply);
+                if failed {
+                    break;
+                }
             }
-        }
+        })
     });
     let undone = || {
         for id in &made {
@@ -588,9 +590,15 @@ fn run_group(
         Some(at) => {
             drop(txn); // rollback
             undone();
+            on_sessions.end(false);
             let group_name = group[0].group.clone().unwrap_or_default();
             let failed_id = group[at].id.clone();
             let error = replies.swap_remove(at);
+            // (Written once the transaction is over: see `rest::dispatch`,
+            // which writes the refusals of requests outside one.)
+            if error.denied {
+                crate::auth::audit_refusal(db, &svc.identity.user, &group[at].method, &group[at].url);
+            }
             group
                 .iter()
                 .enumerate()
@@ -608,9 +616,13 @@ fn run_group(
                 .collect()
         }
         None => match txn.commit() {
-            Ok(_) => replies,
+            Ok(_) => {
+                on_sessions.end(true);
+                replies
+            }
             Err(e) => {
                 undone();
+                on_sessions.end(false);
                 let r = Reply::from(e);
                 group.iter().map(|_| Reply::new(r.status, r.body.clone())).collect()
             }

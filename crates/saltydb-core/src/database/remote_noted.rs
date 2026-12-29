@@ -67,6 +67,35 @@ impl Remote for Noted {
     fn read_cells(&self, database: &str, shard: u32, cube: &str, coords: Places) -> Result<Vec<CellValue>> {
         noted(self.0.read_cells(database, shard, cube, coords))
     }
+    fn read_cells_telling(
+        &self,
+        database: &str,
+        shard: u32,
+        cube: &str,
+        coords: Places,
+    ) -> Result<Vec<(CellValue, bool)>> {
+        noted(self.0.read_cells_telling(database, shard, cube, coords))
+    }
+    fn read_total(
+        &self,
+        database: &str,
+        shard: u32,
+        cube: &str,
+        coords: &[ElementId],
+        totals: &crate::rules::Totals,
+    ) -> Result<CellValue> {
+        noted(self.0.read_total(database, shard, cube, coords, totals))
+    }
+    fn read_total_telling(
+        &self,
+        database: &str,
+        shard: u32,
+        cube: &str,
+        coords: &[ElementId],
+        totals: &crate::rules::Totals,
+    ) -> Result<(CellValue, bool)> {
+        noted(self.0.read_total_telling(database, shard, cube, coords, totals))
+    }
     fn read_cells_in_sandbox(
         &self,
         database: &str,

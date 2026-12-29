@@ -344,3 +344,26 @@ fn an_unknown_element_of_an_attribute_cube_with_rules_is_not_found() {
         assert!(matches!(read, Err(Error::NotFound { kind: "Element", .. })), "{unknown:?}: {read:?}");
     }
 }
+
+/// Rules of the attributes of a dimension with an operator in its name,
+/// whose element they name without quotes (`!Place-Kind`), and of the
+/// attributes' own dimension.
+#[test]
+fn attributes_by_the_placeholder_of_a_dimension_with_an_operator() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    db.execute(vec![
+        Op::CreateDimension { name: "Place-Kind".into() },
+        add("Place-Kind", "a", ElementType::Numeric),
+        Op::AddAttribute { dimension: "Place-Kind".into(), name: "Code".into(), kind: AttributeKind::String },
+        Op::CreateDimension { name: "Measure".into() },
+        add("Measure", "Note", ElementType::String),
+        Op::CreateCube { name: "Kinds".into(), dimensions: vec!["Place-Kind".into(), "Measure".into()] },
+    ])
+    .unwrap();
+    let attributes = "}ElementAttributes_Place-Kind";
+    rules(&db, attributes, "['Code'] = S: !}ElementAttributes_Place-Kind | ' of ' | !Place-Kind;");
+    rules(&db, "Kinds", "['Note'] = S: ATTRS('Place-Kind', !Place-Kind, 'Code') | '.';");
+    assert_eq!(cell(&db, attributes, "a", "Code"), CellValue::String("Code of a".into()));
+    assert_eq!(cell(&db, "Kinds", "a", "Note"), CellValue::String("Code of a.".into()));
+}

@@ -560,6 +560,9 @@ impl<'a> Evaluator<'a> {
                     }
                     match self.eval(item, ctx, None)? {
                         V::Member(Some(m)) => members.push(m),
+                        // (Hidden from the user: the whole formula gives
+                        // nothing, see `hidden_cell`.)
+                        V::Member(None) if self.secured => return Ok(None),
                         // A member that does not exist: no tuple, no value.
                         V::Member(None) => return Ok(Some(BlockExpr::Const(V::Empty))),
                         _ => return Ok(None),
@@ -655,9 +658,7 @@ impl<'a> Evaluator<'a> {
         if !self.note_axes(ctx, axes.iter().filter_map(|a| a.first())) {
             return Ok(None);
         }
-        // (Where cells may be hidden from the user, the formulas read cell
-        // by cell: each read is checked.)
-        if self.calcs.is_empty() || self.masks {
+        if self.calcs.is_empty() {
             return Ok(None);
         }
         let n = self.dims.len();
@@ -804,6 +805,24 @@ impl<'a> Evaluator<'a> {
             let values = self.read_block(cube, &refs)?;
             read.extend(values);
         }
+        // Which of the cells the programs read are hidden from the user
+        // (none asked about where nothing may be). Asked here, once a cell:
+        // the filter answers on the request's own thread alone.
+        let mut hidden: Vec<bool> = Vec::new();
+        if self.masks {
+            let mut of_program = vec![false; rows.len()];
+            for (calc, leaves) in calc_of.iter().zip(&row_of_leaf) {
+                leaves.iter().filter(|_| calc.is_some()).for_each(|r| of_program[*r] = true);
+            }
+            let asked = |at: usize| of_program[at / read_strides[calc_axis] % rows.len()];
+            let of_programs = flat.chunks_exact(n).enumerate().filter(|(at, _)| asked(*at));
+            self.filter.ask_ahead(cube, &mut of_programs.map(|(_, ids)| ids));
+            hidden.reserve_exact(read_total);
+            for (at, ids) in flat.chunks_exact(n).enumerate() {
+                crate::cancel::check_every(at, 65536)?;
+                hidden.push(asked(at) && self.filter.cell_hidden(cube, ids));
+            }
+        }
         // Every cell of the grid: an element cell is one of the cells read,
         // a calculated cell its program over the cells read for its leaves.
         enum Cell {
@@ -857,10 +876,17 @@ impl<'a> Evaluator<'a> {
             match calc_of[idx[calc_axis]] {
                 None => Cell::Read(others + leaf_rows[0] * read_strides[calc_axis]),
                 Some(c) => {
+                    // (A formula that reads a hidden cell gives nothing.)
+                    let met_hidden = std::cell::Cell::new(false);
                     let v = run_block(&program(c).0, &|leaf| {
-                        as_value(&read[others + leaf_rows[leaf] * read_strides[calc_axis]])
+                        let at = others + leaf_rows[leaf] * read_strides[calc_axis];
+                        if hidden.get(at) == Some(&true) {
+                            met_hidden.set(true);
+                        }
+                        as_value(&read[at])
                     });
-                    Cell::Calculated(if matches!(v, V::Num(x) if x == 0.0) { V::Empty } else { v }, c)
+                    let nothing = met_hidden.get() || matches!(v, V::Num(x) if x == 0.0);
+                    Cell::Calculated(if nothing { V::Empty } else { v }, c)
                 }
             }
         };
@@ -1140,8 +1166,8 @@ impl<'a> Evaluator<'a> {
 
     pub(super) fn cell_result(&mut self, coords: &[Mem]) -> Result<CellResult> {
         // (As it is: see `cell_unmasked`.)
-        let coords = &coords[..self.dims.len().min(coords.len())];
         let v = self.cell_unmasked(coords)?;
+        let coords = &coords[..self.dims.len().min(coords.len())];
         let calc = coords.iter().filter_map(|m| match m.id {
             MId::Calc(c) => Some(c),
             _ => None,
@@ -1184,6 +1210,10 @@ impl<'a> Evaluator<'a> {
             _ => false,
         };
         let is_null = is_null && !(rule_derived && undefvals);
+        // (A cell of the cube's own elements is hidden by the server, by
+        // its elements. One at which members meet has none to go by.)
+        let hidden = calculated && self.cell_masked(coords);
+        let (value, is_null) = if hidden { (CellValue::Number(0.0), true) } else { (value, is_null) };
         let picklist = match (&element_coords, self.cube) {
             _ if calculated || rule_derived || consolidated && !string_cell => None,
             (Some(ids), Some(cube)) if self.opts.cell_flags && crate::picklist::has_sources(self.model, cube) => {
@@ -1200,8 +1230,8 @@ impl<'a> Evaluator<'a> {
             rule_derived,
             picklist,
             format_string,
-            hidden: false,
-            restricted: false,
+            hidden,
+            restricted: hidden,
             annotated: false,
         })
     }
@@ -1266,7 +1296,9 @@ impl<'a> Evaluator<'a> {
                     Some(Mem { id: MId::Element(p), .. }) => Some(p),
                     _ => tables.parent(e),
                 };
+                // (Under a parent the user may know of, as `MEMBER_WEIGHT`.)
                 let w = parent
+                    .filter(|p| !self.secured || self.visible(Mem::el(m.h, *p)))
                     .and_then(|p| {
                         // (The first edge to a child counts, as a search in order finds it.)
                         let by_child = weights.entry((m.h, p)).or_insert_with(|| {
@@ -1292,7 +1324,9 @@ impl<'a> Evaluator<'a> {
         let (name, unique_name): (Arc<str>, Arc<str>) = match m.id {
             MId::Element(e) if m.via == NO_VIA => {
                 text.clear();
-                Self::push_unique_name_of(text, path, &hi.dim, h, e, None);
+                let seen = |e: ElementId| self.visible(Mem::el(m.h, e));
+                let seen = self.secured.then_some(&seen as names::Seen);
+                Self::push_unique_name_of(text, path, &hi.dim, h, e, None, seen);
                 (hi.dim.element_name(e).into(), text.as_str().into())
             }
             _ => (self.member_name(m).into(), self.unique_name(m).into()),
@@ -1746,6 +1780,158 @@ mod tests {
                 }
                 assert!(one.cells.len() > 2000, "{}", one.cells.len());
                 assert!(cells(&one).iter().any(|c| c.contains("\"n5\"")), "texts are in it");
+            }
+        }
+
+        /// A user from whom cells of K are hidden, by the names of their
+        /// elements, and the cells asked about.
+        struct Hides<'a> {
+            db: &'a Database,
+            cells: &'a [[&'a str; 3]],
+            asked: std::sync::Mutex<Vec<Vec<u32>>>,
+            owner: std::thread::ThreadId,
+        }
+
+        impl<'a> Hides<'a> {
+            fn new(db: &'a Database, cells: &'a [[&'a str; 3]]) -> Self {
+                Hides { db, cells, asked: Default::default(), owner: std::thread::current().id() }
+            }
+        }
+
+        impl mdx::MemberFilter for Hides<'_> {
+            fn visible(&self, _: &str, _: &str, _: u32) -> bool {
+                true
+            }
+            fn restricts_elements(&self) -> bool {
+                false
+            }
+            fn hides_cells(&self, _: &crate::Cube) -> bool {
+                !self.cells.is_empty()
+            }
+            fn cell_hidden(&self, cube: &crate::Cube, at: &[u32]) -> bool {
+                assert_eq!(std::thread::current().id(), self.owner, "asked on its request's thread");
+                self.asked.lock().unwrap().push(at.to_vec());
+                let model = self.db.model();
+                let name = |(d, e): (&str, &u32)| model.dimension(d).unwrap().element_name(*e).to_string();
+                let names: Vec<String> = ["Rg", "Mo", "Ms"].into_iter().zip(at).map(name).collect();
+                assert_eq!(cube.name(), "K");
+                self.cells.iter().any(|k| k[..] == names[..])
+            }
+        }
+
+        fn run_as(db: &Database, q: &str, cell_by_cell: bool, filter: &dyn mdx::MemberFilter) -> CellsetResult {
+            let opts = MdxOptions { cell_by_cell, ..Default::default() };
+            mdx::execute(&db.model(), &mdx::parse_query(q).unwrap(), opts, filter).unwrap()
+        }
+
+        /// Formulas over Sales and Units, each with a cell it may do
+        /// without: what each reads of them is what the interpreter reads.
+        const READS: [(&str, &str); 16] = [
+            ("both", "{s} + {u}"),
+            ("if", "IIF({s} > 3, {u}, 0 - 1)"),
+            ("asks", "IIF({u} > 0, 1, 2)"),
+            ("and", "IIF({s} > 3 AND {u} > 0, 1, 2)"),
+            ("or", "IIF({s} > 3 OR {u} > 0, 1, 2)"),
+            ("either", "IIF({s} > 3 XOR {u} > 0, 1, 2)"),
+            ("first", "CoalesceEmpty({s}, {u}, 9)"),
+            ("only", "CoalesceEmpty({u})"),
+            ("text", "CoalesceEmpty([Ms].[Ms].[Note], {u})"),
+            ("chosen", "CoalesceEmpty(IIF({s} > 1, [Ms].[Ms].[Note], {u}), 7)"),
+            ("one", "CoalesceEmpty({s}, 5)"),
+            ("round", "Round({s} / 3, {u})"),
+            ("not", "IIF(NOT ({u} > 0), 1, 2)"),
+            ("over", "[Ms].[Ms].[both] * 2"),
+            ("late", "([Ms].[Ms].[Sales], [Mo].[Mo].[Feb]) - {s}"),
+            ("deep", "IIF({s} > 3, [Ms].[Ms].[over], [Ms].[Ms].[first])"),
+        ];
+
+        /// A user from whom cells are hidden is given a grid by the same
+        /// path as everybody else, a cell of it everybody's or none: none
+        /// where the formula reads a hidden cell, and only there. Each cell
+        /// read for a formula is asked about once, on the request's thread,
+        /// and none where no cell may be hidden.
+        #[test]
+        fn a_grid_with_hidden_cells_is_made_as_one_without() {
+            let (_dir, db) = model(40);
+            // (Sales and Units: r0 0 0, r2 2 2, r5 5 2, r14 0 2, r4 4 1.)
+            let hidden = [
+                ["r5", "Jan", "Units"],
+                ["r2", "Jan", "Units"],
+                ["r14", "Jan", "Units"],
+                ["r0", "Jan", "Units"],
+                ["r9", "Feb", "Sales"],
+                ["r4", "Jan", "Sales"],
+                ["Tot", "Jan", "Units"],
+            ];
+            let at = |x: &str| x.replace("{s}", "[Ms].[Ms].[Sales]").replace("{u}", "[Ms].[Ms].[Units]");
+            let with: String = READS.iter().map(|(n, x)| format!("MEMBER [Ms].[Ms].[{n}] AS {} ", at(x))).collect();
+            let cols: Vec<String> = ["Sales", "Units"]
+                .into_iter()
+                .chain(READS.map(|(n, _)| n))
+                .map(|n| format!("[Ms].[Ms].[{n}]"))
+                .collect();
+            let (cols, rows) = (cols.join(", "), "[Rg].[Rg].Members");
+            for (on0, on1) in [(&*cols, rows), (rows, &*cols)] {
+                for non_empty in ["", "NON EMPTY "] {
+                    let q = format!(
+                        "WITH {with} SELECT {{{on0}}} ON 0, {non_empty}{{{on1}}} ON 1 FROM [K] WHERE ([Mo].[Mo].[Jan])"
+                    );
+                    let made = |cell_by_cell: bool, filter: &dyn mdx::MemberFilter| {
+                        let before = grids_made();
+                        let r = run_as(&db, &q, cell_by_cell, filter);
+                        assert_eq!(grids_made() - before, usize::from(!cell_by_cell), "{q}");
+                        (cells(&r), names(&r, 0), names(&r, 1))
+                    };
+                    let all = made(false, &AllowAll);
+                    assert_eq!(all, made(true, &AllowAll), "{q}");
+                    let user = Hides::new(&db, &hidden);
+                    let one_by_one = made(true, &user);
+                    for (threads, cached) in [(1, true), (1, false), (4, true), (4, false)] {
+                        user.asked.lock().unwrap().clear();
+                        crate::scoped(&CALC_GRID_THREADS, Some(threads), || {
+                            crate::scoped(&CALC_CACHE_OFF, !cached, || {
+                                assert_eq!(made(false, &user), one_by_one, "{threads} threads, {cached}: {q}");
+                            });
+                        });
+                        // (Sales, Units and Note of Jan, and Sales of Feb,
+                        // of 41 rows.)
+                        let mut asked = std::mem::take(&mut *user.asked.lock().unwrap());
+                        assert_eq!(asked.len(), 4 * 41);
+                        asked.sort();
+                        asked.dedup();
+                        assert_eq!(asked.len(), 4 * 41, "each once");
+                    }
+                    let nobody = Hides::new(&db, &[]);
+                    assert_eq!(made(false, &nobody), all, "{q}");
+                    assert!(nobody.asked.lock().unwrap().is_empty());
+                }
+            }
+            // By hand, the formulas a row shows none of though others are
+            // shown them: r5 (5, 2), r2 (2, 2), r14 (0, 2), r0 (0, 0),
+            // without Units; r9 (2, 0) without Sales of Feb; r4 (4, 1)
+            // without Sales; r1 with everything.
+            let q = format!("WITH {with} SELECT {{{cols}}} ON 0, {{{rows}}} ON 1 FROM [K] WHERE ([Mo].[Mo].[Jan])");
+            let (all, user) = (run(&db, &q), run_as(&db, &q, false, &Hides::new(&db, &hidden)));
+            let (columns, at) = (names(&all, 0), names(&all, 1));
+            let without = |row: &str| -> String {
+                let r = at.iter().position(|n| n == row).unwrap() * columns.len();
+                let none = |c: &usize| {
+                    let (a, u) = (all.cells.get(r + c).unwrap(), user.cells.get(r + c).unwrap());
+                    assert!(u.is_null || u.value == a.value, "{row} {}: {:?} {:?}", columns[*c], a.value, u.value);
+                    u.is_null && !a.is_null
+                };
+                (0..columns.len()).filter(none).map(|c| columns[c].as_str()).collect::<Vec<_>>().join(" ")
+            };
+            for (row, none) in [
+                ("r1", ""),
+                ("r5", "both if asks and either only round not over deep"),
+                ("r2", "both asks or either only text round not over"),
+                ("r14", "both asks or either first only text chosen not over deep"),
+                ("r0", "asks or either first chosen not deep"),
+                ("r9", "late"),
+                ("r4", "both if and or either first chosen one round over late deep"),
+            ] {
+                assert_eq!(without(row), none, "{row}");
             }
         }
     }

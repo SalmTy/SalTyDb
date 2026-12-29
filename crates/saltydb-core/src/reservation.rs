@@ -166,6 +166,7 @@ impl Model {
         if mode == Mode::Off {
             return None;
         }
+        CHECKERS_MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let user_key = NameKey::new(user);
         let mut entries = Vec::new();
         for r in self.reservations(cube) {
@@ -240,6 +241,11 @@ impl<'a> DimCover<'a> {
         }
     }
 }
+
+/// How often the reservations of a cube were resolved for the cells of a
+/// write (counted for the tests: once a request, not once a cell).
+#[doc(hidden)]
+pub static CHECKERS_MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Pre-resolved data reservation checker for a batch of cell writes on one cube.
 pub struct ReservationChecker<'a> {

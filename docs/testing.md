@@ -527,6 +527,7 @@ Read by tests and measurements only (none changes what a server does):
 | `SALTYDB_LARGE_CELLS`, `_MIX_CELLS`, `_ORDER_CELLS`, `_MDX_CELLS`, `_RULE_CELLS`, `_WRITE_CELLS`, `_ZONE_CELLS`, `_WRITE_SECONDS`, `_ROLL_ACCOUNTS`, `_ROLL_PERIODS`, `_PLAN_PRODUCTS`, `_MERGED`, `_NO_RULES`, `_ONE_THREAD` | `query_perf` | Sizes and variants of the engine measurements (`tools/perf/suites.json` sets them) |
 | `SALTYDB_BULK_THREADS`, `_BULK_BATCHES`, `_DIM_ELEMENTS` | `bulk_write` | Sizes of the bulk-write measurements |
 | `SALTYDB_SECURED_ELEMENTS` | `security_scale` | Elements of the secured dimension |
+| `SALTYDB_RIGHTS_USERS`, `SALTYDB_RIGHTS_SESSIONS`, `SALTYDB_RIGHTS_ELEMENTS`, `SALTYDB_RIGHTS_EXPANDED`, `SALTYDB_RIGHTS_WRITES` | `rights_perf` | Users of the model, those signed in, elements of the secured dimension, groups listed with their users, rights written with a request after each |
 | `SALTYDB_PROFILE_DIR`, `_MDX`, `_SEPARATE`, `_KERNEL_MIN`, `_KERNEL_PARALLEL` | `profile_query` | A data directory and a query to profile, and the kernels' thresholds |
 | `SALTYDB_LOG_DIR` | `log_stats` | A log directory to summarize |
 | `SALTYDB_ODBC_CONN` | `processes` | An ODBC connection string for the round trip (skipped without) |
