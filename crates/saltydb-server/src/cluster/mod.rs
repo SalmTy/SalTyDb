@@ -1659,6 +1659,24 @@ impl Cluster {
         local: impl Fn() -> Msg,
         decode: impl Fn(Msg) -> Option<T>,
     ) -> Result<T> {
+        self.route_within(None, db, group, idempotent, remote, local, decode)
+    }
+
+    /// [`Self::route`] of a question any leader answers at once: one that has
+    /// not after `each` is not waited for, and the group's leader is looked for
+    /// again. (A node that has no member of the group is not told that another
+    /// leads it, and waited for a frozen one for as long as any reply may take.)
+    #[allow(clippy::too_many_arguments)]
+    fn route_within<T>(
+        &self,
+        each: Option<Duration>,
+        db: &str,
+        group: Group,
+        idempotent: bool,
+        remote: &Msg,
+        local: impl Fn() -> Msg,
+        decode: impl Fn(Msg) -> Option<T>,
+    ) -> Result<T> {
         let members = self.members(group);
         if members.is_empty() {
             return Err(unsent(io_err(format!("{} has no nodes yet: {}", group_name(db, group), self.waiting()))));
@@ -1716,7 +1734,10 @@ impl Cluster {
                 }
             } else {
                 match self.peer(target) {
-                    Some(_) => self.call(target, remote, idempotent, Wait::Leading(db, group, target)),
+                    Some(_) => {
+                        let wait = each.map_or(Wait::Leading(db, group, target), Wait::For);
+                        self.call(target, remote, idempotent, wait)
+                    }
                     None => Ok(Msg::NotLeader { leader: None }),
                 }
             };

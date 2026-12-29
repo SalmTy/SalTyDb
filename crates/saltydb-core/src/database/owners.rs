@@ -470,12 +470,34 @@ impl Database {
     /// One round of `spawn_lease_renewal`: renews the cubes this node's
     /// transactions own at the leaders of their shards, and those taken in
     /// this node's copy of a shard another node leads by now.
-    pub(super) fn renew_leases(&self) {
+    ///
+    /// Each shard's beside the others', and none is waited for: a shard whose
+    /// leader does not answer is left out of the next rounds until it has, or
+    /// was given up, and holds up its own cubes alone. (All were one round:
+    /// with one leader silent the next round, for the cubes at every other
+    /// leader too, began only once it was given up, and their leases ran out
+    /// meanwhile.)
+    pub(super) fn renew_leases(self: &Arc<Self>) {
         let mut owned = self.owned_elsewhere.lock().clone();
         let here = self.owned_here.lock().clone();
         let Some(r) = self.remote.read().clone().filter(|_| !owned.is_empty() || !here.is_empty()) else { return };
         owned.extend(here.into_iter().filter(|(_, _, shard)| !r.leads_shard(self.name(), *shard)));
-        self.renew_each(&r, owned);
+        let mut of_shard: rustc_hash::FxHashMap<u32, Vec<_>> = Default::default();
+        owned.into_iter().for_each(|cube| of_shard.entry(cube.2).or_default().push(cube));
+        for (shard, owned) in of_shard {
+            /// A shard's renewals under way, however they end.
+            struct Renewing(Arc<Database>, u32);
+            impl Drop for Renewing {
+                fn drop(&mut self) {
+                    self.0.renewing.lock().remove(&self.1);
+                }
+            }
+            if !self.renewing.lock().insert(shard) {
+                continue;
+            }
+            let (round, r) = (Renewing(self.clone(), shard), r.clone());
+            crate::par::beside(move || round.0.renew_each(&r, owned));
+        }
     }
 
     /// Renews each of these (transaction, cube, shard) at its shard's leader.
@@ -486,9 +508,9 @@ impl Database {
         // transaction over many cubes of other nodes must have them all
         // renewed well within a lease.
         // (On threads that are kept: a new one for each began late on a machine
-        // with more to do than processors, and eight at a time, each eight
-        // once the last of those before it was answered, the later ones waited
-        // for the leader that did not answer.)
+        // with more to do than processors. Eight at a time, each eight once the
+        // last of those before it was answered, the later ones waited for the
+        // slowest.)
         crate::par::together_at_most(8, owned, |(tx, cube, shard)| {
             // (Not taken again where the leader has no owner for it: its lease
             // ran out, or a new leader was not told of it. Another writer may

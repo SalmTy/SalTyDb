@@ -306,6 +306,33 @@ pub fn together_at_most<T: Send, R: Send>(
     together_in(Pool::waiting(), most, work, f)
 }
 
+/// Does `work` on a thread of those that wait for other nodes, and does not
+/// wait for it: work of its own, which takes nothing of the caller's. (With all
+/// of them taken on a new thread, and on the caller's where the system gives
+/// none: left out it would wait for what they wait for. So it is for callers
+/// that have no request's context, as the threads that live with a database.)
+pub fn beside(work: impl FnOnce() + Send + 'static) {
+    beside_in(Pool::waiting(), work)
+}
+
+/// [`beside`] on the threads of `pool`.
+fn beside_in(pool: &'static Pool, work: impl FnOnce() + Send + 'static) {
+    let job: Job = Box::new(move || {
+        // (Nobody waits to be told of a panic, which has been written out.)
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+    });
+    let Err(job) = pool.submit(job) else { return };
+    let started = spawn_or_return(job, |theirs| {
+        std::thread::Builder::new().name("saltydb-beside".into()).spawn(move || {
+            let job = theirs.lock().take().expect("the thread's work, taken once");
+            job()
+        })
+    });
+    if let Err(job) = started {
+        job();
+    }
+}
+
 /// [`together_at_most`] for whole requests (the reads of a batch), which work
 /// and may start parts and work done together of their own: on threads that
 /// are kept for them alone. Where all of those have work the caller does its
@@ -574,6 +601,41 @@ mod tests {
         assert_eq!(parts[0], (0, 11), "the others waited for the first: {parts:?}");
         assert!(parts.iter().enumerate().all(|(i, p)| p.0 == i), "{parts:?}");
         assert_eq!((high.into_inner(), pool.threads()), (2, 1));
+    }
+
+    /// Work done beside its caller is not waited for, on a thread that is used
+    /// again, also after a panic; with all of them taken it begins all the
+    /// same.
+    #[test]
+    fn work_done_beside_its_caller_is_not_waited_for() {
+        let pool = pool(1);
+        let (tell, told) = std::sync::mpsc::channel();
+        let (go, held) = std::sync::mpsc::channel::<()>();
+        let first = tell.clone();
+        beside_in(pool, move || {
+            held.recv_timeout(Duration::from_secs(60)).expect("the caller waited for it");
+            first.send(std::thread::current().id()).unwrap();
+            panic!("amid the work");
+        });
+        let second = tell.clone();
+        beside_in(pool, move || second.send(std::thread::current().id()).unwrap());
+        let other = told.recv_timeout(Duration::from_secs(60)).expect("it waited for the thread that is taken");
+        assert_ne!(other, std::thread::current().id());
+        go.send(()).unwrap();
+        let kept = told.recv_timeout(Duration::from_secs(60)).unwrap();
+        let until = std::time::Instant::now() + Duration::from_secs(20);
+        while !(pool.rests() && pool.threads() == 1) {
+            assert!(std::time::Instant::now() < until, "{} threads kept", pool.threads());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // (Nothing of its caller's either.)
+        crate::audit::act_as("rowan", || {
+            beside_in(pool, move || {
+                assert_eq!(crate::audit::acting(), None);
+                tell.send(std::thread::current().id()).unwrap()
+            })
+        });
+        assert_eq!((told.recv_timeout(Duration::from_secs(60)).unwrap(), pool.threads()), (kept, 1));
     }
 
     /// Whole requests that do work together of their own, on the threads that

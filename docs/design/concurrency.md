@@ -61,12 +61,15 @@ remote call to another node, a `std::thread::scope`, the blocking pool.
   They run on the threads of one pool (`saltydb-part`, twice the processors at most, a thread ends
   after ten seconds without a part). A part the pool has no thread for runs on the calling thread,
   there and then: parts must not wait for each other.
-* What waits for other nodes (the shards of a transaction, the leases of cubes owned elsewhere,
+* What waits for other nodes (the shards of a transaction, the renewals of a shard's leases,
   questions to several nodes) is done with `par::together`, on threads of another pool, which take
   no processor. The reads of a `$batch` are whole requests: `par::requests_together`, on a third
   pool (four times the processors, at least 32). In both the caller does its own share, and
   whatever no thread has begun: nobody waits for a thread to begin, which takes 50 ms and more
   where the processors are all taken, nor for one that another work holds.
+* The leases of cubes owned elsewhere are renewed a shard at a time beside each other
+  (`par::beside`, on the threads that wait for other nodes), and no round waits for a shard whose
+  leader does not answer: it is left out until its renewals are over.
 * The threads that answer the other nodes, and those that compress large responses, are kept too
   (`server/src/thread_pool.rs`).
 
@@ -86,7 +89,8 @@ in a thread-local must be gone when it ends, also by a panic:
 * What a thread keeps on purpose from one work to the next is kept by all it depends on: a cube by
   its own number (not its name or address), its data by the version read **and** its dimensions, a
   model by its generation. A model that is being staged has a generation of its own at every
-  change (`stage::stage`); it shares none with the model it was copied from.
+  change (`stage::stage`), the cells of an attribute cube included, which are a dimension's; it
+  shares none with the model it was copied from.
 
 `tests/thread_leaks` of the engine and of the server ask the same of whole requests: one after
 another on one thread, and many at once on few, each answer against the one given alone.

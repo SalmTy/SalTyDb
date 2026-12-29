@@ -471,6 +471,8 @@ pub struct Database {
     /// cube, shard): renewed at the shard's leader once another node leads
     /// it (`spawn_lease_renewal`), which took the ownership up for a lease.
     owned_here: Mutex<Vec<(u64, String, u32)>>,
+    /// The shards whose cubes owned from here are being renewed now.
+    renewing: Mutex<rustc_hash::FxHashSet<u32>>,
     /// Transactions of this node that owned cubes at the leaders of their
     /// shards and have ended, with when (see `ended_owners`).
     ended_elsewhere: Mutex<std::collections::VecDeque<(Instant, u64)>>,
@@ -861,6 +863,7 @@ impl Database {
             broken: std::sync::OnceLock::new(),
             owned_elsewhere: Mutex::new(Vec::new()),
             owned_here: Mutex::new(Vec::new()),
+            renewing: Mutex::default(),
             ended_elsewhere: Mutex::new(std::collections::VecDeque::new()),
             remote_reads: AtomicU64::new(0),
         });

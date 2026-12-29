@@ -90,7 +90,9 @@ impl Remote for Cluster {
             holder,
             lease_ms: lease.as_millis() as u64,
         };
-        self.route(database, Some(shard), true, &msg(), msg, applied)
+        // (Asked of the next leader well within the lease.)
+        let each = (lease / 5).clamp(Duration::from_millis(200), Duration::from_secs(5));
+        self.route_within(Some(each), database, Some(shard), true, &msg(), msg, applied)
     }
 
     fn transfer_cube(&self, database: &str, shard: u32, cube: &str, from: u64, to: u64, lease: Duration) -> Result<()> {
