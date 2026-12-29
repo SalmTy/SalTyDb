@@ -277,7 +277,7 @@ fn a_write_comes_after_what_was_committed_before_it() {
         fn serves_reads(&self, _: &str, _: u32) -> bool {
             std::thread::current().name() != Some("saltydb-resolve")
         }
-        fn follow_catalog(&self, _: &str) -> Result<()> {
+        fn confirm_catalog(&self, _: &str) -> Result<()> {
             // (The first time it is not known how far the catalog is: asked
             // again.)
             if self.asked.fetch_add(1, Ordering::AcqRel) == 0 {
@@ -335,7 +335,7 @@ fn writes_that_ask_together_are_answered_by_a_question_begun_after_them() {
         fails: std::sync::atomic::AtomicBool,
     }
     impl Remote for Slow {
-        fn follow_catalog(&self, _: &str) -> Result<()> {
+        fn confirm_catalog(&self, _: &str) -> Result<()> {
             self.begun.fetch_add(1, Ordering::AcqRel);
             while self.held.load(Ordering::Acquire) {
                 std::thread::sleep(Duration::from_millis(1));

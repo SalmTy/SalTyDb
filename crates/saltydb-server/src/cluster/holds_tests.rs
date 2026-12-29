@@ -229,7 +229,7 @@ fn a_write_after_a_commit_its_shard_was_never_told_of_stays() {
 #[test]
 fn a_node_alone_does_not_know_what_the_catalog_decided() {
     let (_nodes, mut all) = cluster_of(&["a", "b", "c"], 3, &["P"]);
-    let knows = |n: &Node| cluster(n).follow_catalog("P");
+    let knows = |n: &Node| cluster(n).confirm_catalog("P");
     all.iter().for_each(|n| again(|| knows(n)));
     let left = all.remove(0);
     lead(&[&left, &all[0], &all[1]], &left, None);
@@ -240,8 +240,119 @@ fn a_node_alone_does_not_know_what_the_catalog_decided() {
         Err(e) => panic!("{e}"),
     };
     wait_long("the node to know that it is alone", || told().is_some(), || said(&[&left]));
-    assert!(told().unwrap().contains("no node tells how far"), "{:?}", told());
+    assert!(told().unwrap().contains("no leader tells how far"), "{:?}", told());
     stopped(left);
+}
+
+/// A network that comes apart as a transaction over two shards is under way: the
+/// leader of one shard keeps the majority of it on the side that is not the
+/// catalog's majority. The other side decides the transaction and answers its
+/// client. A write of the same cell on the first side is not taken for the newer
+/// one there, whichever node that side has beside the shard's leader: one that
+/// knows as little, or the catalog's leader of before, which goes on naming
+/// itself. (Any node that answered counted as knowing how far the catalog is: the
+/// write was acknowledged, and the transaction's older cell went over it as the
+/// sides came together.)
+#[test]
+fn a_side_without_the_catalogs_majority_takes_no_write_over_undecided_cells() {
+    let (_nodes, all) = cluster_of(&["a", "b", "c", "d", "e"], 3, &["P"]);
+    let refs: Vec<&Node> = all.iter().collect();
+    let db = |n: &Node| n.get("P").unwrap().clone();
+    let members = |shard: u32| -> Vec<&Node> {
+        let of = cluster(refs[0]).members(Some(shard));
+        refs.iter().filter(|n| of.contains(&cluster(n).me())).copied().collect()
+    };
+    let is = |a: &Node, b: &Node| Arc::ptr_eq(a, b);
+    // Two cubes, and two nodes with copies of the first one's shard that are not
+    // both among those of the other's.
+    let cubes: Vec<String> = (0..3).map(|k| format!("K{k}")).collect();
+    let pairs = cubes.iter().flat_map(|k| cubes.iter().map(move |other| (k, other)));
+    let (k, other, side) = pairs
+        .filter(|(k, other)| shard_of(refs[0], k) != shard_of(refs[0], other))
+        .find_map(|(k, other)| {
+            let (of_k, beside) = (members(shard_of(refs[0], k)), members(shard_of(refs[0], other)));
+            let away = of_k.iter().position(|n| !beside.iter().any(|b| is(n, b)))?;
+            Some((k, other, [of_k[(away + 1) % of_k.len()], of_k[away]]))
+        })
+        .expect("two shards that are not on the same nodes");
+    let (at, beside) = (shard_of(refs[0], k), shard_of(refs[0], other));
+    let (a, e) = (side[0], side[1]);
+    let rest: Vec<&Node> = refs.iter().filter(|n| !is(n, a) && !is(n, e)).copied().collect();
+    let through = *rest.iter().find(|n| members(beside).iter().any(|m| is(m, n))).unwrap();
+    let numbers = |of: &[&Node]| of.iter().map(|n| cluster(n).me()).collect::<Vec<_>>();
+    let to = |cube: &str, value: f64| Op::WriteCells {
+        cube: cube.into(),
+        cells: vec![saltydb_core::CellWrite { coords: vec![0, 0], value: CellValue::Number(value) }],
+    };
+    // (Whether the transaction was committed: on a busy machine an election may
+    // take longer than it waits.)
+    let round = |catalog: &Node, value: f64| -> bool {
+        lead(&refs, catalog, None);
+        lead(&refs, a, Some(at));
+        lead(&refs, through, Some(beside));
+        write(a, "P", k, value);
+        write(a, "P", other, value);
+        let written =
+            || members(at).iter().all(|n| holds(n, k, value)) && members(beside).iter().all(|n| holds(n, other, value));
+        wait_long("the values before", written, || said(&refs));
+        // The first shard prepares; the other one does once the sides are apart.
+        let hold = |held: bool| {
+            for n in members(beside).into_iter().filter(|n| !is(n, through)) {
+                cluster(n).hold_messages(Some(beside), held);
+                cluster(n).hold("P", Some(beside), held).unwrap();
+            }
+        };
+        hold(true);
+        let run = std::thread::spawn({
+            let (db, ops) = (db(through), vec![to(k, value + 1.0), to(other, value + 2.0)]);
+            move || db.execute(ops)
+        });
+        wait_long(
+            "the shard to prepare",
+            || members(at).iter().all(|n| db(n).prepared_transactions() == 1),
+            || said(&refs),
+        );
+        side.iter().for_each(|n| cluster(n).cut_from(&numbers(&rest)));
+        rest.iter().for_each(|n| cluster(n).cut_from(&numbers(&side)));
+        let leads = |n: &Node, group: Group| {
+            cluster(n).raft("P", group).is_some_and(|raft| cluster(n).leads_now(&raft, "P", group))
+        };
+        wait_long("a leader of the catalog", || rest.iter().any(|n| leads(n, None)), || said(&refs));
+        hold(false);
+        let committed = run.join().unwrap().is_ok();
+        assert!(leads(a, Some(at)), "the shard's leader kept its majority\n{}", said(&refs));
+        let forced = committed && [a, e].iter().all(|n| holds(n, k, value) && db(n).prepared_transactions() >= 1);
+        // The client's write, on the side that does not know of the commit.
+        std::thread::scope(|s| {
+            let client = s.spawn(|| write(a, "P", k, value + 20.0));
+            let told = || client.is_finished() || cluster(a).confirm_catalog("P").is_err();
+            wait_long("the write, or that it cannot be made", told, || said(&refs));
+            std::thread::sleep(Duration::from_millis(300));
+            let taken = client.is_finished();
+            refs.iter().for_each(|n| cluster(n).cut_from(&[]));
+            client.join().unwrap();
+            let ended = || refs.iter().all(|n| db(n).prepared_transactions() == 0);
+            wait_long("the transaction to end on every node", ended, || said(&refs));
+            let last = members(at).iter().map(|n| db(n).applied_lsn(Some(at))).max().unwrap();
+            let there = || members(at).iter().all(|n| db(n).applied_lsn(Some(at)) >= last);
+            wait_long("the shard's log on every node", there, || said(&refs));
+            for n in members(at) {
+                let name = &cluster(n).config().node_id;
+                assert_eq!(
+                    cell(n, "P", k),
+                    Some(CellValue::Number(value + 20.0)),
+                    "on {name}, taken while the sides were apart: {taken}, committed before: {forced}"
+                );
+            }
+            assert!(!(taken && forced), "taken by a side that does not know what is decided");
+        });
+        forced
+    };
+    for (i, catalog) in [rest[0], e].into_iter().enumerate() {
+        let forced = (1..=5).any(|n| round(catalog, (i * 1000 + n * 100) as f64));
+        assert!(forced, "the transaction was never committed while the sides were apart");
+    }
+    all.into_iter().for_each(stopped);
 }
 
 fn holds(node: &Node, cube: &str, value: f64) -> bool {

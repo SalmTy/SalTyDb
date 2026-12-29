@@ -913,6 +913,7 @@ pub(super) fn answer(cluster: &Cluster, msg: Msg, to: NodeId) -> Result<Msg> {
         Msg::AppliedHere { db, shard, index } => Msg::Applied(cluster.applied_here(&db, shard, index)),
         Msg::GroupMembers { db, group } => Msg::MembersAt(cluster.committed_members(&db, group)),
         Msg::CatalogPosition { db } => Msg::CatalogAt(cluster.catalog_reached(&*cluster.database(&db)?)),
+        Msg::CatalogCommitted { db } => cluster.catalog_committed(&db)?,
         Msg::Clock => Msg::ClockAt(saltydb_core::time::now_ms()),
         Msg::LockCube { db, cube, holder, wait_ms, lease_ms, catalog } => {
             let db = cluster.database(&db)?;

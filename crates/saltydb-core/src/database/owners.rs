@@ -279,7 +279,7 @@ impl Database {
                 a.begun += 1;
                 drop(a);
                 let mut answer = Answer { of: &self.catalog_asked, known: false };
-                let done = remote.follow_catalog(self.name());
+                let done = remote.confirm_catalog(self.name());
                 answer.known = done.is_ok();
                 return done;
             }
@@ -288,7 +288,7 @@ impl Database {
         }
         match a.known >= mine {
             true => Ok(()),
-            false => Err(Error::Cluster { sent: false, message: "no node tells how far the catalog is".into() }),
+            false => Err(Error::Cluster { sent: false, message: "no leader tells how far the catalog is".into() }),
         }
     }
 

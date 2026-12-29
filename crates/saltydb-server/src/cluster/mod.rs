@@ -258,6 +258,12 @@ enum Msg {
         db: String,
     },
     CatalogAt(u64),
+    /// How far the catalog was committed, asked of its leader: answered
+    /// (`CatalogAt`) by one a majority acknowledges, and `NotLeader` by any
+    /// other node (see `Cluster::catalog_committed`).
+    CatalogCommitted {
+        db: String,
+    },
     /// The time on the node asked (`ClockAt`: milliseconds since 1970 by
     /// its system clock), to compare the nodes' clocks.
     Clock,
@@ -730,6 +736,9 @@ pub struct Cluster {
     /// See `hold_messages`.
     #[cfg(feature = "test-support")]
     messages_held: Mutex<BTreeSet<Group>>,
+    /// See `cut_from`.
+    #[cfg(feature = "test-support")]
+    cut_from: Mutex<BTreeSet<NodeId>>,
     /// See `hold_commits`.
     #[cfg(feature = "test-support")]
     commits_held: Mutex<BTreeSet<Group>>,
@@ -901,6 +910,8 @@ impl Cluster {
             #[cfg(feature = "test-support")]
             messages_held: Mutex::default(),
             #[cfg(feature = "test-support")]
+            cut_from: Mutex::default(),
+            #[cfg(feature = "test-support")]
             commits_held: Mutex::default(),
             contact: Mutex::new(HashMap::new()),
             tls: std::sync::OnceLock::new(),
@@ -1034,6 +1045,13 @@ impl Cluster {
         } else {
             groups.remove(&group);
         }
+    }
+
+    /// Has this node reach none of these others from now on (tests: a network
+    /// that comes apart, where each side is cut from the other).
+    #[cfg(feature = "test-support")]
+    pub fn cut_from(&self, others: &[NodeId]) {
+        *self.cut_from.lock() = others.iter().copied().collect();
     }
 
     /// Has this node log what the catalog's leader sends it and not be told
@@ -1281,6 +1299,11 @@ impl Cluster {
                 false => format!("no address of node {node} is known"),
             }))
         })?;
+        #[cfg(feature = "test-support")]
+        if self.cut_from.lock().contains(&node) {
+            peer.mark_down();
+            return Err(unsent(io_err(format!("node {} unreachable: cut off", peer.name))));
+        }
         let (number, node) = (node, &peer.name);
         let mut last = None;
         for attempt in 0..2 {
@@ -2015,9 +2038,9 @@ impl Cluster {
     /// be the moment behind that the change takes to reach it. Where no
     /// leader is known, or it cannot be asked (a node just started), as far
     /// as any of the other nodes. An error where it did not get there in
-    /// time: what this node holds is known to be of the past. `false`: no node
-    /// said how far it is.
-    pub fn catch_up_catalog(&self, db: &Database) -> Result<bool> {
+    /// time: what this node holds is known to be of the past. (Without one it
+    /// may be all the same: see `catalog_committed`.)
+    pub fn catch_up_catalog(&self, db: &Database) -> Result<()> {
         let ask = |id: NodeId| -> Option<u64> {
             let msg = Msg::CatalogPosition { db: db.name().to_string() };
             match self.call(id, &msg, true, Wait::For(CATALOG_ASK)) {
@@ -2029,12 +2052,26 @@ impl Cluster {
         if leader == Some(self.me()) {
             // (The leader itself may be behind: another node applied what
             // this one committed before this one did.)
-            db.await_catalog_for(self.catalog_reached(db), CATALOG_ASK).map(|_| true)
+            db.await_catalog_for(self.catalog_reached(db), CATALOG_ASK)
         } else {
             let others = || self.members(None).into_iter().filter(|id| *id != self.me() && Some(*id) != leader);
             let furthest = leader.and_then(ask).or_else(|| others().filter_map(ask).max());
-            db.await_catalog_for(furthest.unwrap_or(0), CATALOG_ASK).map(|_| furthest.is_some())
+            db.await_catalog_for(furthest.unwrap_or(0), CATALOG_ASK)
         }
+    }
+
+    /// How far the catalog was committed when this was asked, as its leader: one
+    /// a majority acknowledges, so that no other was elected and committed more.
+    /// (A leader cut off from the others goes on naming itself; any other node
+    /// may be as far behind as the one that asks.)
+    fn catalog_committed(&self, database: &str) -> Result<Msg> {
+        Ok(match self.leading(database, None) {
+            Ok(raft) if self.leads_now(&raft, database, None) => {
+                Msg::CatalogAt(self.catalog_reached(&*self.database(database)?))
+            }
+            Ok(_) => Msg::NotLeader { leader: None },
+            Err(leader) => Msg::NotLeader { leader },
+        })
     }
 
     /// How far the catalog has got as this node knows: where it leads the

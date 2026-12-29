@@ -280,8 +280,11 @@ cubes that exceed one machine.
   in: those an owner has prepared or on their way, though its hold has run out since (they are made
   of what it read), and those of a transaction that was decided before the write came (its client
   may have the answer; the leader brings its catalog up to date to know, and finishes the
-  transaction itself after 250 ms). Where the leader cannot learn how far the catalog is, it takes
-  no write of a cube that has undecided cells prepared until it can. It does not wait for prepared cells of a transaction without a
+  transaction itself after 250 ms). How far the catalog is, only the catalog's leader says, and only
+  while a majority acknowledges it: another node may lack the decision as well. Where the shard's
+  leader does not learn it (it is cut off from the catalog's majority, or the catalog is electing a
+  leader), it takes no write of a cube that has undecided cells prepared until it does; such a write
+  is refused as not made after `Engine.LockWaitSeconds`. It does not wait for prepared cells of a transaction without a
   decision that owns no cube: two of those that each prepared a cube the other writes too would wait
   for each other.
   An owner gives its cube up at the shard's leader only, so a node that led the shard before

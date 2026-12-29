@@ -704,9 +704,8 @@ impl Remote for Behind {
         }
         self.node.execute_as(database, shard, ops, holder)
     }
-    fn follow_catalog(&self, _: &str) -> Result<()> {
+    fn follow_catalog(&self, _: &str) {
         self.followed.store(true, Ordering::Release);
-        Ok(())
     }
     forward!(node: lock_cube unlock_cube renew_cube cube_cells cube_cell_count shard_applied_everywhere read_cells serves_reads leader_committed leaf_cells);
 }
@@ -822,8 +821,8 @@ impl Remote for Ahead {
         }
         self.node.execute_as(database, shard, ops, holder)
     }
-    fn follow_catalog(&self, _: &str) -> Result<()> {
-        self.node.db.lock().upgrade().unwrap().await_catalog(self.at)
+    fn follow_catalog(&self, _: &str) {
+        self.node.db.lock().upgrade().unwrap().await_catalog(self.at).unwrap();
     }
     forward!(node: lock_cube unlock_cube renew_cube cube_cells cube_cell_count shard_applied_everywhere read_cells serves_reads leader_committed leaf_cells);
 }

@@ -177,9 +177,15 @@ pub trait Remote: Send + Sync {
     }
     /// Brings this node's catalog as far as its leader's (a moment at
     /// most): a run's cells a shard refused for a model change this node
-    /// had yet to apply are resolved again on it.
-    /// An error where that is not known to have come about.
-    fn follow_catalog(&self, database: &str) -> Result<()> {
+    /// had yet to apply are resolved again on it. As far as it gets: whether
+    /// that is all there is, `confirm_catalog` says.
+    fn follow_catalog(&self, database: &str) {
+        let _ = database;
+    }
+    /// Brings this node's catalog as far as it was committed when this was
+    /// called. An error where that is not known to have come about: this node
+    /// may lack what the others decided, then.
+    fn confirm_catalog(&self, database: &str) -> Result<()> {
         let _ = database;
         Ok(())
     }
@@ -2025,7 +2031,7 @@ impl Database {
                 // was made in part: its increments would count twice.
                 Err(e) if !matches!(e, Error::Cluster { .. }) && !e.made_in_part() => {
                     if let Some(remote) = self.remote.read().clone() {
-                        let _ = remote.follow_catalog(self.name());
+                        remote.follow_catalog(self.name());
                     }
                     if self.visible_catalog() <= catalog_at {
                         return Err(e);
