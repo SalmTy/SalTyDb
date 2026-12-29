@@ -99,7 +99,7 @@ impl Kept {
                     job()
                 });
                 let work: Vec<Option<Box<dyn FnOnce() -> T + Send>>> = vec![None, Some(job)];
-                let mut done = together_in(self.pool, work, |part| match part {
+                let mut done = together_in(self.pool, usize::MAX, work, |part| match part {
                     None => {
                         begins.lock().unwrap().recv_timeout(Duration::from_secs(60)).expect("the kept thread begins");
                         None
@@ -472,7 +472,7 @@ fn interleaved(kind: Kind) {
                                 let parts: Vec<_> = (0..3).map(|_| spawn(s, move || look(round))).collect();
                                 parts.into_iter().map(|p| p.join().unwrap()).collect()
                             }),
-                            Kind::Together => together_in(pool, vec![(); 3], |()| look(round))
+                            Kind::Together => together_in(pool, usize::MAX, vec![(); 3], |()| look(round))
                                 .into_iter()
                                 .map(|r| r.unwrap())
                                 .collect(),

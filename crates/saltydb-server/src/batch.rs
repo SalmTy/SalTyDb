@@ -466,8 +466,10 @@ pub(crate) fn readers_refused() -> String {
     format!("Server.BatchParallelReads is a number from 1 (one request after another) to {MAX_READERS}")
 }
 
-/// Runs independent reads on worker threads; the replies are in the order
-/// of the requests. The workers carry the batch's cancellation token.
+/// Runs independent reads, several at once: on this thread and on others that
+/// are kept for them (see `par::requests_together`, which carries the batch's
+/// cancellation token and the rest). The replies are in the order of the
+/// requests.
 fn run_reads(
     db: &Arc<Database>,
     svc: &crate::rest::Services,
@@ -478,25 +480,10 @@ fn run_reads(
     budget: &Budget,
 ) -> Vec<Reply> {
     let workers = saltydb_core::numa::cores().min(readers).min(reads.len());
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let slots: Vec<parking_lot::Mutex<Option<Reply>>> = reads.iter().map(|_| parking_lot::Mutex::new(None)).collect();
-    // (The readers are parts of the batch's work: `par::spawn_thread` carries
-    // its token and the rest, see `saltydb_core::context`.)
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            let (next, slots) = (&next, &slots);
-            saltydb_core::par::spawn_thread(scope, move || loop {
-                let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let Some(sub) = reads.get(at) else { break };
-                let reply = run(&mut db.clone(), svc, sub, roots, outcomes, budget);
-                *slots[at].lock() = Some(reply);
-            });
-        }
-    });
-    slots
-        .into_iter()
-        .map(|s| s.into_inner().unwrap_or_else(|| Reply::error(500, "500", "The request did not run.")))
-        .collect()
+    let read = |sub| run(&mut db.clone(), svc, sub, roots, outcomes, budget);
+    let replies = saltydb_core::par::requests_together(workers, reads.iter().collect(), read);
+    // (One that panicked ends the batch, as it would alone.)
+    replies.into_iter().map(|r| r.unwrap_or_else(|why| std::panic::resume_unwind(why))).collect()
 }
 
 fn record(outcomes: &mut HashMap<String, (u16, Option<String>)>, id: &str, reply: &Reply) {

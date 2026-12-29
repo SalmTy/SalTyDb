@@ -1778,12 +1778,18 @@ const BESIDE_FROM_BYTES: usize = 1 << 20;
 /// that a body is compressed where it is written.
 static BESIDE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// The threads they run on, used again: with the processors taken by other
+/// work a new one began so late that the body waited for it (102 ms for a body
+/// that takes 59 so).
+static COMPRESSORS: std::sync::LazyLock<Arc<crate::thread_pool::Threads>> =
+    std::sync::LazyLock::new(|| crate::thread_pool::Threads::new("saltydb-compress", Duration::from_secs(10)));
+
 /// A streamed body's compressor: on the writing thread at first, then on
 /// one of its own (see `BESIDE_FROM_BYTES`), fed through a short queue of
 /// the writer's blocks.
 enum Beside {
     Here(Box<dyn Packer>, usize),
-    There(std::sync::mpsc::SyncSender<Vec<u8>>, std::thread::JoinHandle<std::io::Result<()>>),
+    There(std::sync::mpsc::SyncSender<Vec<u8>>, std::sync::mpsc::Receiver<std::io::Result<()>>),
     Ended,
 }
 
@@ -1809,26 +1815,25 @@ impl Beside {
         let held = Arc::new(parking_lot::Mutex::new(Some(packer)));
         let theirs = held.clone();
         let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(8);
-        let started = std::thread::Builder::new().name("saltydb-compress".into()).spawn(move || {
+        let (tell, told) = std::sync::mpsc::channel();
+        let started = COMPRESSORS.run(move || {
+            // (Taken back: no thread was to be had then.)
+            let Some(mut packer) = theirs.lock().take() else { return };
             let result = (|| {
-                let mut packer = theirs.lock().take().ok_or_else(|| std::io::Error::other("no compressor"))?;
                 for block in rx {
                     packer.write_all(&block)?;
                 }
                 packer.end()
             })();
             BESIDE.fetch_sub(1, Ordering::AcqRel);
-            result
+            let _ = tell.send(result);
         });
-        *self = match started {
-            Ok(thread) => Beside::There(tx, thread),
-            Err(_) => {
+        *self = match started.err().and_then(|_| held.lock().take()) {
+            Some(packer) => {
                 BESIDE.fetch_sub(1, Ordering::AcqRel);
-                match held.lock().take() {
-                    Some(packer) => Beside::Here(packer, usize::MAX / 2),
-                    None => Beside::Ended,
-                }
+                Beside::Here(packer, usize::MAX / 2)
             }
+            None => Beside::There(tx, told),
         };
     }
 
@@ -1836,9 +1841,9 @@ impl Beside {
     fn end(self) -> std::io::Result<()> {
         match self {
             Beside::Here(packer, _) => packer.end(),
-            Beside::There(tx, thread) => {
+            Beside::There(tx, ended) => {
                 drop(tx);
-                thread.join().unwrap_or_else(|_| Err(std::io::Error::other("the compressing thread ended")))
+                ended.recv().unwrap_or_else(|_| Err(std::io::Error::other("the compressing thread ended")))
             }
             Beside::Ended => Err(std::io::Error::other("the compressor is gone")),
         }
@@ -1856,15 +1861,15 @@ impl std::io::Write for Beside {
             return Ok(buf.len());
         }
         match std::mem::replace(self, Beside::Ended) {
-            Beside::There(tx, thread) => {
+            Beside::There(tx, ended) => {
                 if tx.send(buf.to_vec()).is_ok() {
-                    *self = Beside::There(tx, thread);
+                    *self = Beside::There(tx, ended);
                     return Ok(buf.len());
                 }
                 // The thread ended: with what it failed on (the client
                 // went away, as a rule).
                 drop(tx);
-                Err(match thread.join() {
+                Err(match ended.recv() {
                     Ok(Err(e)) => e,
                     _ => std::io::Error::other("the compressing thread ended"),
                 })

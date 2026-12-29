@@ -349,12 +349,8 @@ impl Cluster {
     /// Opens a connection to each of these nodes, all at once: what comes of
     /// it is seen as they meet.
     fn meet_at(&self, at: BTreeSet<(String, String)>) {
-        std::thread::scope(|s| {
-            for (name, address) in at {
-                s.spawn(move || {
-                    let _ = self.ask_unnumbered(&MemberNode { id: 0, name, address }, &Msg::Number);
-                });
-            }
+        saltydb_core::par::together(at.into_iter().collect(), |(name, address)| {
+            drop(self.ask_unnumbered(&MemberNode { id: 0, name, address }, &Msg::Number));
         });
     }
 

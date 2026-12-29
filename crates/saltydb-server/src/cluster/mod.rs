@@ -1911,14 +1911,7 @@ impl Cluster {
         // The followers are asked at the same time: each answer is a round
         // trip of its own. (In turn, the answer took as long as all of them
         // together.)
-        let everywhere = match others.as_slice() {
-            [] => true,
-            [one] => applied(one),
-            several => std::thread::scope(|s| {
-                let asked: Vec<_> = several.iter().map(|n| s.spawn(|| applied(n))).collect();
-                asked.into_iter().all(|a| a.join().unwrap_or(false))
-            }),
-        };
+        let everywhere = saltydb_core::par::together(others, |n| applied(&n)).into_iter().all(|a| a.unwrap_or(false));
         Ok(Msg::Applied(everywhere))
     }
 

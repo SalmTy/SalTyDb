@@ -161,10 +161,7 @@ impl Cluster {
                 _ => None,
             }
         };
-        std::thread::scope(|s| {
-            let asking: Vec<_> = others.into_iter().map(|n| s.spawn(move || ask(n))).collect();
-            asking.into_iter().filter_map(|a| a.join().ok().flatten()).collect()
-        })
+        saltydb_core::par::together(others, ask).into_iter().filter_map(|told| told.ok().flatten()).collect()
     }
 
     /// The last entry of this node's log of the catalog, committed or not.

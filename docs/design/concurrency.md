@@ -60,8 +60,36 @@ remote call to another node, a `std::thread::scope`, the blocking pool.
 * Parts of one work (scans, kernels, merges) start through `par::spawn` inside a `par::scope`.
   They run on the threads of one pool (`saltydb-part`, twice the processors at most, a thread ends
   after ten seconds without a part). A part the pool has no thread for runs on the calling thread,
-  there and then: parts must not wait for each other. The readers of a `$batch` are whole requests
-  and get threads of their own (`par::spawn_thread`).
+  there and then: parts must not wait for each other.
+* What waits for other nodes (the shards of a transaction, the leases of cubes owned elsewhere,
+  questions to several nodes) is done with `par::together`, on threads of another pool, which take
+  no processor. The reads of a `$batch` are whole requests: `par::requests_together`, on a third
+  pool (four times the processors, at least 32). In both the caller does its own share, and
+  whatever no thread has begun: nobody waits for a thread to begin, which takes 50 ms and more
+  where the processors are all taken, nor for one that another work holds.
+* The threads that answer the other nodes, and those that compress large responses, are kept too
+  (`server/src/thread_pool.rs`).
+
+## Threads that are used again
+
+Every thread above does one work after another, of one user and then of another. What a work has
+in a thread-local must be gone when it ends, also by a panic:
+
+* Set it for a scope (`Scoped`, `ScopedRef`), never with a plain set and a reset after.
+* Enter it in the list of its crate (`core/src/kept_threads.rs`, `core/src/rules/mod.rs`,
+  `ti/src/run/extensions.rs`, `server/src/kept_threads.rs`), with how it is told that it is as on
+  a new thread, and give it a row in that list's tests. In a build with assertions every kind of
+  kept thread looks through the lists when a work is done, and stops the program where something
+  was left. A thread-local that stands in no list and is not said to be harmless, with the reason
+  (`server/src/kept_threads/tests.rs`), fails a test.
+* If the parts of a work need it, it goes with `context::Carried`.
+* What a thread keeps on purpose from one work to the next is kept by all it depends on: a cube by
+  its own number (not its name or address), its data by the version read **and** its dimensions, a
+  model by its generation. A model that is being staged has a generation of its own at every
+  change (`stage::stage`); it shares none with the model it was copied from.
+
+`tests/thread_leaks` of the engine and of the server ask the same of whole requests: one after
+another on one thread, and many at once on few, each answer against the one given alone.
 
 ## Thread-locals
 

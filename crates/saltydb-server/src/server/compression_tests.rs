@@ -107,6 +107,50 @@ fn a_streamed_body_that_fails_ends_in_an_error() {
     }
 }
 
+/// One large body after another is compressed on the threads the first ones
+/// made: each is its own whole, also after one that broke off amid its
+/// writing, and one whose reader went away.
+#[test]
+fn large_bodies_are_compressed_on_threads_used_again() {
+    let body = |n: usize| -> Vec<u8> { (0..300_000).flat_map(|i| format!("{n}:{i};").into_bytes()).collect() };
+    let streamed = |n: usize, breaks_off: bool| {
+        let bytes = body(n);
+        Reply::new(
+            200,
+            crate::rest::Body::Stream(Arc::new(move |w: &mut dyn std::io::Write| {
+                let some = if breaks_off { bytes.len() / 2 } else { bytes.len() };
+                bytes[..some].chunks(7000).try_for_each(|c| w.write_all(c))?;
+                if breaks_off {
+                    Err(std::io::Error::other("broken off"))
+                } else {
+                    Ok(())
+                }
+            })),
+        )
+    };
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let before = COMPRESSORS.started();
+    for n in 0..24 {
+        let coding = [Coding::Gzip, Coding::Brotli(1)][n % 2];
+        match n % 4 {
+            1 => {
+                let resp = response_with(streamed(n, true), Some(coding));
+                assert!(rt.block_on(async { resp.into_body().collect().await }).is_err(), "{n}: taken for whole");
+            }
+            2 => drop(response_with(streamed(n, false), Some(coding))),
+            _ => {
+                let (encoding, bytes) = body_of(response_with(streamed(n, false), Some(coding)));
+                assert_eq!(encoding.as_deref(), Some(coding.name()));
+                assert!(unpacked(&bytes, coding.name()) == body(n), "{n}: not the body written");
+            }
+        }
+    }
+    // (No more at once than half the processors: see `BESIDE`.)
+    let limit = (std::thread::available_parallelism().map_or(4, |n| n.get()) / 2).max(1);
+    let made = COMPRESSORS.started() - before;
+    assert!((1..=limit).contains(&made), "{made} threads for 24 bodies");
+}
+
 /// A streamed body is written on one of the runtime's threads for work
 /// that blocks, which are bounded, not on a thread made for it (one
 /// more thread per request, and nothing bounded them: architecture

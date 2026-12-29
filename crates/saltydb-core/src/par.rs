@@ -65,6 +65,15 @@ impl Pool {
         POOL.get_or_init(|| Pool::new(256))
     }
 
+    /// The threads that read whole requests (see [`requests_together`]), no
+    /// scan's either: a request starts scans and waits for them. As many as
+    /// some batches at once are read by; past it each batch is read by its
+    /// caller and the threads it has.
+    fn readers() -> &'static Pool {
+        static POOL: std::sync::OnceLock<Pool> = std::sync::OnceLock::new();
+        POOL.get_or_init(|| Pool::new((crate::numa::cores() * 4).max(32)))
+    }
+
     /// The pool of the process: twice the processors at most, which is
     /// where `cube::take_threads` stops giving a work more than one.
     fn shared() -> &'static Pool {
@@ -271,17 +280,49 @@ where
 /// itself, threads that are kept do the others, and the caller does whatever
 /// none of them has begun once it is done with its own.
 ///
+/// A part is not left until the caller's own is over: a thread is asked for
+/// for each of the others, and whichever begins, or is done with one, takes the
+/// next. So no part begins later than on a thread of its own, also where the
+/// first ones wait out a long time for nodes that are gone (unless as many
+/// threads as there may be wait already).
+///
 /// No thread is waited for to begin. On a machine whose processors are all
 /// taken a new one begins only after 50 ms and more, where one that waits is
 /// woken at once: with a thread made for each shard, a transaction over two
 /// took 100 ms for 3 for as long as something else was busy there.
 pub fn together<T: Send, R: Send>(work: Vec<T>, f: impl Fn(T) -> R + Sync) -> Vec<std::thread::Result<R>> {
-    together_in(Pool::waiting(), work, f)
+    together_in(Pool::waiting(), usize::MAX, work, f)
+}
+
+/// [`together`], no more than `most` of them at a time.
+///
+/// (As one ends the next begins, whichever is slow: a part that waits out its
+/// time for a node that is gone holds up no other.)
+pub fn together_at_most<T: Send, R: Send>(
+    most: usize,
+    work: Vec<T>,
+    f: impl Fn(T) -> R + Sync,
+) -> Vec<std::thread::Result<R>> {
+    together_in(Pool::waiting(), most, work, f)
+}
+
+/// [`together_at_most`] for whole requests (the reads of a batch), which work
+/// and may start parts and work done together of their own: on threads that
+/// are kept for them alone. Where all of those have work the caller does its
+/// own by itself, one after another, so none waits for a thread that another
+/// one's work holds.
+pub fn requests_together<T: Send, R: Send>(
+    most: usize,
+    work: Vec<T>,
+    f: impl Fn(T) -> R + Sync,
+) -> Vec<std::thread::Result<R>> {
+    together_in(Pool::readers(), most, work, f)
 }
 
 /// [`together`] on the threads of `pool`.
 pub(crate) fn together_in<T: Send, R: Send>(
     pool: &'static Pool,
+    most: usize,
     work: Vec<T>,
     f: impl Fn(T) -> R + Sync,
 ) -> Vec<std::thread::Result<R>> {
@@ -326,7 +367,7 @@ pub(crate) fn together_in<T: Send, R: Send>(
         // what `rest` borrows is let go of, also where the caller unwinds. A
         // thread that begins later touches nothing but `helpers`, its own.
         let rest_of_others = unsafe { std::mem::transmute::<&(dyn Fn() + Sync), &'static (dyn Fn() + Sync)>(rest) };
-        for _ in 1..of {
+        for _ in 1..of.min(most) {
             let (helpers, carried) = (helpers.clone(), crate::context::Carried::capture());
             let job = Box::new(move || {
                 {
@@ -354,42 +395,6 @@ pub(crate) fn together_in<T: Send, R: Send>(
         rest();
     }
     results.into_inner().into_iter().map(|r| r.expect("every part is done")).collect()
-}
-
-/// A part started with [`spawn_thread`].
-pub enum Threaded<'scope, T> {
-    Spawned(std::thread::ScopedJoinHandle<'scope, T>),
-    Done(T),
-}
-
-impl<T> Threaded<'_, T> {
-    pub fn join(self) -> std::thread::Result<T> {
-        match self {
-            Threaded::Spawned(h) => h.join(),
-            Threaded::Done(t) => Ok(t),
-        }
-    }
-}
-
-/// Runs `f` on a thread of its own in `scope`, or here, now, when the
-/// system gives none: for parts that are whole requests (the readers of a
-/// batch), which would keep the pool's threads from the scans they start.
-pub fn spawn_thread<'scope, 'env, T, F>(scope: &'scope std::thread::Scope<'scope, 'env>, f: F) -> Threaded<'scope, T>
-where
-    T: Send + 'scope,
-    F: FnOnce() -> T + Send + 'scope,
-{
-    let carried = crate::context::Carried::capture();
-    let spawned = spawn_or_return(f, |theirs| {
-        std::thread::Builder::new().spawn_scoped(scope, move || {
-            let f = theirs.lock().take().expect("the part's work, taken once");
-            carried.run(f)
-        })
-    });
-    match spawned {
-        Ok(h) => Threaded::Spawned(h),
-        Err(f) => Threaded::Done(f()),
-    }
 }
 
 /// Starts a thread with `spawn`, `work` handed to it through a slot (a
@@ -507,7 +512,7 @@ mod tests {
         let late = pool.late.lock();
         let (tell, told) = std::sync::mpsc::channel();
         let caller = std::thread::spawn(move || {
-            let done = together_in(pool, vec![1, 2, 3], |n| (n * 2, std::thread::current().id()));
+            let done = together_in(pool, usize::MAX, vec![1, 2, 3], |n| (n * 2, std::thread::current().id()));
             tell.send(done.into_iter().map(|r| r.unwrap()).collect::<Vec<_>>()).unwrap();
         });
         let done = told.recv_timeout(Duration::from_secs(60)).expect("a thread that has not begun was waited for");
@@ -522,7 +527,7 @@ mod tests {
         // With threads that wait: three at once, each of which waits for the
         // others, on the caller's thread and those two.
         let all = std::sync::Barrier::new(3);
-        let on = together_in(pool, vec![(); 3], |()| {
+        let on = together_in(pool, usize::MAX, vec![(); 3], |()| {
             all.wait();
             std::thread::current().id()
         });
@@ -536,11 +541,59 @@ mod tests {
     #[test]
     fn a_panic_of_work_done_together_is_that_parts_result() {
         for most in [0, 4] {
-            let done = together_in(pool(most), (0..4).collect(), |n| if n % 2 == 0 { panic!("part {n}") } else { n });
+            let done =
+                together_in(
+                    pool(most),
+                    usize::MAX,
+                    (0..4).collect(),
+                    |n| if n % 2 == 0 { panic!("part {n}") } else { n },
+                );
             let done: Vec<Option<i32>> = done.into_iter().map(|r| r.ok()).collect();
             assert_eq!(done, [None, Some(1), None, Some(3)], "{most} threads");
         }
-        assert!(together_in(pool(1), Vec::<u32>::new(), |n| n).is_empty());
+        assert!(together_in(pool(1), usize::MAX, Vec::<u32>::new(), |n| n).is_empty());
+    }
+
+    /// No more at once than asked for, and none waits for a slow one beside it
+    /// but those there is no place for: with the first held until the others
+    /// are done, on one thread beside the caller's.
+    #[test]
+    fn work_done_together_is_bounded_and_goes_on_beside_a_slow_part() {
+        let pool = pool(8);
+        let (now, high, done) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
+        let parts = together_in(pool, 2, (0..12).collect(), |n| {
+            high.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            let until = std::time::Instant::now() + Duration::from_secs(60);
+            while n == 0 && done.load(Ordering::SeqCst) < 11 && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            now.fetch_sub(1, Ordering::SeqCst);
+            (n, done.fetch_add(1, Ordering::SeqCst))
+        });
+        let parts: Vec<(usize, usize)> = parts.into_iter().map(|p| p.unwrap()).collect();
+        assert_eq!(parts[0], (0, 11), "the others waited for the first: {parts:?}");
+        assert!(parts.iter().enumerate().all(|(i, p)| p.0 == i), "{parts:?}");
+        assert_eq!((high.into_inner(), pool.threads()), (2, 1));
+    }
+
+    /// Whole requests that do work together of their own, on the threads that
+    /// are all taken by them: each ends, done by its caller. One batch after
+    /// another is read on the threads the first one made.
+    #[test]
+    fn requests_within_requests_wait_for_no_thread() {
+        let pool = pool(3);
+        for _ in 0..20 {
+            let sums = together_in(pool, 8, (1..=8u64).collect(), |n| {
+                let inner = together_in(pool, 4, vec![n; 4], |m| {
+                    let parts =
+                        scope_in(pool, |s| [spawn(s, move || m), spawn(s, move || m)].map(|p| p.join().unwrap()));
+                    parts.iter().sum::<u64>()
+                });
+                inner.into_iter().map(|r| r.unwrap()).sum::<u64>()
+            });
+            assert_eq!(sums.into_iter().map(|r| r.unwrap()).collect::<Vec<_>>(), [8, 16, 24, 32, 40, 48, 56, 64]);
+        }
+        assert!(pool.threads() <= 3, "{}", pool.threads());
     }
 
     /// A part's panic reaches whoever waits for it, and the scope when

@@ -555,16 +555,13 @@ impl Cluster {
     fn ask_for_copies(&self, m: &ClusterMembership) -> Told {
         let leaving = self.leaving();
         let nodes: BTreeSet<NodeId> = m.nodes.iter().chain(&leaving).map(|n| n.id).chain([self.me()]).collect();
-        std::thread::scope(|s| {
-            let asked: Vec<_> =
-                nodes.into_iter().map(|n| s.spawn(move || (n, self.ask_node(n, Msg::CopiesLeft, TELL)))).collect();
-            let answers = asked.into_iter().filter_map(|a| a.join().ok());
-            let told = answers.filter_map(|(n, told)| match told {
-                Ok(Msg::CopiesAre(told)) => Some((n, self.named_as_here(*told))),
-                _ => None,
-            });
-            told.collect()
-        })
+        let ask = |n| (n, self.ask_node(n, Msg::CopiesLeft, TELL));
+        let answers = saltydb_core::par::together(nodes.into_iter().collect(), ask).into_iter().flatten();
+        let told = answers.filter_map(|(n, told)| match told {
+            Ok(Msg::CopiesAre(told)) => Some((n, self.named_as_here(*told))),
+            _ => None,
+        });
+        told.collect()
     }
 
     pub(super) fn named_as_here(&self, mut told: Copies) -> Copies {
@@ -597,12 +594,9 @@ impl Cluster {
             addresses: addresses.clone(),
             for_ms: most.as_millis() as u64,
         };
-        let looked: Vec<(NodeId, Result<Msg>)> = std::thread::scope(|s| {
-            let asks = told.keys().map(|n| (*n, msg()));
-            let asked: Vec<_> = asks.map(|(n, msg)| s.spawn(move || (n, self.ask_node(n, msg, most + TELL)))).collect();
-            asked.into_iter().filter_map(|a| a.join().ok()).collect()
-        });
-        for (node, found) in looked {
+        let ask = |n| (n, self.ask_node(n, msg(), most + TELL));
+        let looked = saltydb_core::par::together(told.keys().copied().collect(), ask);
+        for (node, found) in looked.into_iter().flatten() {
             let by = self.spoken_of(node);
             let why = match found {
                 Ok(Msg::Looked(None)) => continue,

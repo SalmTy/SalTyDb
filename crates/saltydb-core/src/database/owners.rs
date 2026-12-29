@@ -471,31 +471,32 @@ impl Database {
     /// transactions own at the leaders of their shards, and those taken in
     /// this node's copy of a shard another node leads by now.
     pub(super) fn renew_leases(&self) {
-        let lease = self.config.engine.lock_lease();
         let mut owned = self.owned_elsewhere.lock().clone();
         let here = self.owned_here.lock().clone();
         let Some(r) = self.remote.read().clone().filter(|_| !owned.is_empty() || !here.is_empty()) else { return };
         owned.extend(here.into_iter().filter(|(_, _, shard)| !r.leads_shard(self.name(), *shard)));
+        self.renew_each(&r, owned);
+    }
+
+    /// Renews each of these (transaction, cube, shard) at its shard's leader.
+    pub(super) fn renew_each(&self, r: &Arc<dyn super::Remote>, owned: Vec<(u64, String, u32)>) {
+        let lease = self.config.engine.lock_lease();
         // (Another owner by now, or no leader: nothing to renew.) A few at
         // a time: each renewal is a round trip to the cube's leader, and a
         // transaction over many cubes of other nodes must have them all
         // renewed well within a lease.
-        for some in owned.chunks(8) {
-            std::thread::scope(|s| {
-                for (tx, cube, shard) in some {
-                    let r = &r;
-                    // (Not taken again where the leader has no owner for it:
-                    // its lease ran out, or a new leader was not told of it.
-                    // Another writer may have had the cube meanwhile, and the
-                    // transaction's write on what it read before is refused;
-                    // see [`Database::prepare_shard`]. Taken again, the
-                    // write was taken, and the other writer's lost.)
-                    s.spawn(move || {
-                        let _ = r.renew_cube(self.name(), *shard, cube, *tx, lease);
-                    });
-                }
-            });
-        }
+        // (On threads that are kept: a new one for each began late on a machine
+        // with more to do than processors, and eight at a time, each eight
+        // once the last of those before it was answered, the later ones waited
+        // for the leader that did not answer.)
+        crate::par::together_at_most(8, owned, |(tx, cube, shard)| {
+            // (Not taken again where the leader has no owner for it: its lease
+            // ran out, or a new leader was not told of it. Another writer may
+            // have had the cube meanwhile, and the transaction's write on what
+            // it read before is refused; see [`Database::prepare_shard`]. Taken
+            // again, the write was taken, and the other writer's lost.)
+            let _ = r.renew_cube(self.name(), shard, &cube, tx, lease);
+        });
     }
 
     /// Makes transaction `holder` (on another node) the owner of a cube here,

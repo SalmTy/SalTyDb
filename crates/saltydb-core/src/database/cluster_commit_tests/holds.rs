@@ -463,3 +463,52 @@ fn a_write_waits_for_an_owners_on_its_way() {
         node.execute_as("D", Some(0), vec![prepare], &holder).unwrap();
     }
 }
+
+/// The leases of a transaction over many cubes of other nodes are renewed a
+/// few at a time, and one whose leader does not answer holds up no other: each
+/// eight waited for the last of the eight before them. (Seven here never
+/// answer until every other cube was renewed.)
+#[test]
+fn a_lease_whose_leader_does_not_answer_holds_up_no_other() {
+    struct Silent {
+        led: Arc<Led>,
+        renewed: parking_lot::Mutex<std::collections::BTreeSet<String>>,
+        now: std::sync::atomic::AtomicUsize,
+        most: std::sync::atomic::AtomicUsize,
+    }
+    impl Remote for Silent {
+        fn execute_as(&self, d: &str, s: Option<u32>, ops: Vec<Op>, h: &Holder) -> Result<RemoteExecuted> {
+            self.led.execute_as(d, s, ops, h)
+        }
+        fn renew_cube(&self, _: &str, _: u32, cube: &str, _: u64, _: Duration) -> Result<bool> {
+            self.most.fetch_max(self.now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            let until = std::time::Instant::now() + Duration::from_secs(20);
+            while cube.starts_with("silent") && self.renewed.lock().len() < 33 && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            if !cube.starts_with("silent") {
+                self.renewed.lock().insert(cube.to_string());
+            }
+            self.now.fetch_sub(1, Ordering::SeqCst);
+            Ok(true)
+        }
+        fn serves_reads(&self, _: &str, _: u32) -> bool {
+            true
+        }
+        forward!(led: lock_cube unlock_cube cube_cells cube_cell_count shard_applied_everywhere read_cells leader_committed leaf_cells);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let db = region_with(dir.path(), true, |_| ());
+    let silent = Arc::new(Silent {
+        led: Led::of(&db, true),
+        renewed: Default::default(),
+        now: Default::default(),
+        most: Default::default(),
+    });
+    let cube = |i: usize| if i < 7 { format!("silent{i}") } else { format!("c{i}") };
+    let remote: Arc<dyn Remote> = silent.clone();
+    let began = std::time::Instant::now();
+    db.renew_each(&remote, (0..40).map(|i| (1, cube(i), 0)).collect());
+    assert!(began.elapsed() < Duration::from_secs(15), "the silent ones held up the others");
+    assert_eq!((silent.renewed.lock().len(), silent.most.load(Ordering::SeqCst) <= 8), (33, true));
+}

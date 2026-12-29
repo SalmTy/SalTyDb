@@ -1614,7 +1614,7 @@ fn dispatch_secured(db: &mut dyn Backend, svc: &Services, req: &Request) -> Repl
     let _written = saltydb_core::Scoped::set(&COMPACT_WRITTEN, false);
     let answer = || {
         #[cfg(feature = "test-support")]
-        crate::testkit::may_panic(req.path);
+        crate::testkit::on_request(req.path);
         dispatch_if(db, svc, req)
     };
     let mut reply = match with_compact(compact, || with_plain(metadata_none || compact, answer)) {

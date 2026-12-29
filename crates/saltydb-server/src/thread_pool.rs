@@ -59,6 +59,12 @@ impl Threads {
         std::thread::Builder::new().name(self.name.into()).spawn(move || this.work()).map(drop)
     }
 
+    /// Threads started so far.
+    #[cfg(test)]
+    pub(crate) fn started(&self) -> usize {
+        self.state.lock().started
+    }
+
     fn work(&self) {
         while let Some(job) = self.next() {
             job();

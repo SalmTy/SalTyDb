@@ -85,6 +85,26 @@ fn requests_of_every_kind_by_chance_on_three_threads() {
     }
 }
 
+/// One batch after another: their reads run on the thread of the batch and on
+/// threads kept for them, not on new ones for each.
+#[test]
+fn the_reads_of_batches_are_made_on_the_same_threads() {
+    let s = start(RequestThreads::Kept(1));
+    let get = |i: usize| json!({ "id": i.to_string(), "method": "GET", "url": "Cubes('Counted')" });
+    let body = json!({ "requests": (0..8).map(get).collect::<Vec<_>>() });
+    saltydb_server::testkit::note_threads("Counted");
+    for _ in 0..40 {
+        s.ok_by("north", "a1", "POST", "$batch", body.clone());
+    }
+    let ran = saltydb_server::testkit::threads_noted();
+    let threads: std::collections::HashSet<_> = ran.iter().collect();
+    assert_eq!(ran.len(), 320);
+    // (Those of other tests' batches at the time are among them: as many as
+    // there may be, and the batch's own.)
+    let most = (saltydb_core::numa::cores() * 4).max(32) + 1;
+    assert!(threads.len() <= most, "{} threads for {} reads", threads.len(), ran.len());
+}
+
 /// Batches of different users at the same time: the threads their parts are
 /// read on are shared.
 #[test]

@@ -91,8 +91,26 @@ pub fn panic_at(text: &str) {
     *PANIC_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(text.to_string());
 }
 
-/// Asked by each request once all it has on its thread is there.
-pub(crate) fn may_panic(path: &str) {
+/// The threads requests ran on whose path holds the text, once noted.
+static RAN_ON: std::sync::Mutex<Option<(String, Vec<std::thread::ThreadId>)>> = std::sync::Mutex::new(None);
+
+/// Notes the threads of the requests whose path holds `text` from here on.
+pub fn note_threads(text: &str) {
+    *RAN_ON.lock().unwrap_or_else(|e| e.into_inner()) = Some((text.to_string(), Vec::new()));
+}
+
+/// The thread of each request noted, in the order they began.
+pub fn threads_noted() -> Vec<std::thread::ThreadId> {
+    RAN_ON.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|r| r.1.clone()).unwrap_or_default()
+}
+
+/// Told by each request once all it has on its thread is there.
+pub(crate) fn on_request(path: &str) {
+    if let Some((text, ran_on)) = RAN_ON.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        if path.contains(text.as_str()) {
+            ran_on.push(std::thread::current().id());
+        }
+    }
     let asked = PANIC_AT.lock().unwrap_or_else(|e| e.into_inner()).as_deref().is_some_and(|text| path.contains(text));
     if asked {
         panic!("a test asks for a panic at {path}");
