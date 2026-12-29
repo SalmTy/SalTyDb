@@ -966,11 +966,12 @@ fn stage_user_objects(model: &mut Model, op: &Op) -> Result<()> {
         }
         Op::CreateSandbox { owner, name } => {
             validate_name("Sandbox", name)?;
-            let key = (NameKey::new(owner), NameKey::new(name));
+            let (key, made) = ((NameKey::new(owner), NameKey::new(name)), model.catalog_entry);
             if model.sandboxes.contains_key(&key) {
                 return Err(Error::exists("Sandbox", name.clone()));
             }
-            Arc::make_mut(&mut model.sandboxes).insert(key, Arc::new(crate::sandbox::Sandbox::new(owner, name)));
+            Arc::make_mut(&mut model.sandboxes)
+                .insert(key, Arc::new(crate::sandbox::Sandbox::new(owner, name).made_by(made)));
         }
         Op::DeleteSandbox { owner, name } => {
             Arc::make_mut(&mut model.sandboxes)
@@ -1016,13 +1017,13 @@ fn stage_user_objects(model: &mut Model, op: &Op) -> Result<()> {
                 .get(&(NameKey::new(owner), NameKey::new(name)))
                 .ok_or_else(|| Error::not_found("Sandbox", name.clone()))?
                 .clone();
-            let key = (NameKey::new(to_owner), NameKey::new(to_name));
+            let (key, made) = ((NameKey::new(to_owner), NameKey::new(to_name)), model.catalog_entry);
             if model.sandboxes.contains_key(&key) {
                 return Err(Error::exists("Sandbox", to_name.clone()));
             }
             let held = crate::sandbox::held_cells(model, to_owner);
             crate::sandbox::check_share(model, to_owner, held, source.changed_cells())?;
-            Arc::make_mut(&mut model.sandboxes).insert(key, Arc::new(source.copy_for(to_owner, to_name)));
+            Arc::make_mut(&mut model.sandboxes).insert(key, Arc::new(source.copy_for(to_owner, to_name).made_by(made)));
         }
         Op::CreatePrivateView { user, cube, view } => {
             let c = model.cube(cube)?.clone();

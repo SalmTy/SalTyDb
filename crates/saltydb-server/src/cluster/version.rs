@@ -33,7 +33,10 @@ use super::*;
 ///   answered `CellsToldAt`), and a cell at totals made for a query
 ///   (`ReadTotal`, answered `CellsAt`, or `CellsToldAt` where it is read
 ///   for a right), both with the sandbox they are read through, as
-///   `ReadCells` had it, and so the leaves beneath a cell (`LeafCells`).
+///   `ReadCells` had it, and so the leaves beneath a cell (`LeafCells`); a
+///   sandbox with an entry of the catalog as of which it was there; and a
+///   query with whether its cells' rule flags and picklists are wanted, its
+///   cellset with whether they were left out.
 ///
 ///   Not a message, but a reason of its own to keep the nodes of releases
 ///   before it out: what a new cube of attributes gives the groups is worked

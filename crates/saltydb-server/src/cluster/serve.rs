@@ -692,18 +692,24 @@ pub(super) fn serve(
 }
 
 /// The model as a sandbox shows it on this node, once the node has applied
-/// the changes the asking node saw (the sandbox's revision).
-pub(crate) fn sandbox_view(
-    db: &Arc<Database>,
-    (owner, name, revision): (String, String, u64),
-) -> Result<Arc<saltydb_core::Model>> {
+/// the changes the asking node saw (the sandbox's revision). (Asked for once
+/// this node's catalog is as far as the asking node's: a sandbox that is not
+/// there has been deleted since, and one made anew under the name is another.)
+pub(crate) fn sandbox_view(db: &Arc<Database>, at: &SandboxAt) -> Result<Arc<saltydb_core::Model>> {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let model = db.model();
-        match model.sandbox(&owner, &name) {
-            Some(s) if s.revision() >= revision => return Ok(db.through(&model, s)),
+        match model.sandbox(&at.owner, &at.name).filter(|s| !s.made_after(at)) {
+            // (Not one that asking again may mend.)
+            None => {
+                return Err(Error::Remote(format!(
+                    "sandbox '{}' was deleted, or made anew, while a request was reading through it",
+                    at.name
+                )));
+            }
+            Some(s) if s.revision() >= at.revision => return Ok(db.through(&model, s)),
             _ if Instant::now() >= deadline => {
-                return Err(io_err(format!("sandbox '{name}' is not up to date on this node")));
+                return Err(io_err(format!("sandbox '{}' is not up to date on this node", at.name)));
             }
             _ => std::thread::sleep(Duration::from_millis(2)),
         }
@@ -716,9 +722,9 @@ pub(crate) fn sandbox_view(
 fn seen_model(
     db: &Arc<Database>,
     model: Arc<saltydb_core::Model>,
-    sandbox: Option<(String, String, u64)>,
+    sandbox: Option<SandboxAt>,
 ) -> Result<Arc<saltydb_core::Model>> {
-    sandbox.map_or(Ok(model), |sandbox| sandbox_view(db, sandbox))
+    sandbox.map_or(Ok(model), |sandbox| sandbox_view(db, &sandbox))
 }
 
 /// The node whose vote a consensus message carries.
@@ -1069,7 +1075,7 @@ pub(super) fn answer(cluster: &Cluster, msg: Msg, to: NodeId) -> Result<Msg> {
             let leaves = LeafCells::of(&leaves, c.dimensions().len())?;
             Msg::LeavesAt { leaves, positions: db.positions_read(&pin) }
         }
-        Msg::ExecuteMdx { db, mdx: text, strict_names, identity, sandbox, session_subsets, catalog } => {
+        Msg::ExecuteMdx { db, mdx: text, strict_names, cell_flags, identity, sandbox, session_subsets, catalog } => {
             let identity = identity.map_or_else(crate::auth::Identity::system, |(user, groups, admin)| {
                 crate::auth::Identity { user, groups, admin, given: Vec::new() }
             });
@@ -1089,6 +1095,7 @@ pub(super) fn answer(cluster: &Cluster, msg: Msg, to: NodeId) -> Result<Msg> {
             let cube = model.cube(&query.cube.cube)?.clone();
             let opts = MdxOptions {
                 strict_names,
+                cell_flags,
                 conceal_unknown_members: crate::config::security(&db).hide_unknown_members,
                 ..Default::default()
             };

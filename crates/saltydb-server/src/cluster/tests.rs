@@ -154,7 +154,7 @@ fn places_of_cells_go_as_one_block() {
 enum Listed {
     CellsAt { cells: Vec<CellValue>, positions: Vec<(u32, u64)> },
     LeavesAt { leaves: ListedLeaves, positions: Vec<(u32, u64)> },
-    ReadCells { db: String, cube: String, coords: ListedPlaces, sandbox: Option<(String, String, u64)>, catalog: u64 },
+    ReadCells { db: String, cube: String, coords: ListedPlaces, sandbox: Option<SandboxAt>, catalog: u64 },
     CellPage(Vec<(Vec<ElementId>, ciborium::Value)>),
 }
 
@@ -2139,7 +2139,7 @@ fn the_messages_of_wire_version_4_are_told_apart() {
     let (db, cube) = (|| "P".to_string(), || "C".to_string());
     let coords = || Places::of(&[vec![0 as ElementId, 1]]).unwrap();
     let totals = || vec![Some(saltydb_core::rules::Total::met(&[2, 3], &[(0, 1.0), (1, -2.0)]).parts()), None];
-    let through = || Some(("u".to_string(), "Plan".to_string(), 3));
+    let through = || Some(SandboxAt { owner: "u".into(), name: "Plan".into(), revision: 3, there_at: 2 });
     let total = |telling| Msg::ReadTotal {
         db: db(),
         cube: cube(),

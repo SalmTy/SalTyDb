@@ -57,6 +57,7 @@ impl Database {
         // the entry was proposed: every node applies it, whatever its own
         // setting says. See `sandbox::check_shares`.)
         model.sandbox_cells_per_user = 0;
+        model.catalog_entry = lsn;
         let mut effects = Vec::new();
         // Logged as staged: a transaction's operation sent with what its
         // ids meant, with its addresses followed (see `Op::Addressed`).

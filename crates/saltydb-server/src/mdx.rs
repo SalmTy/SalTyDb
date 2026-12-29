@@ -316,11 +316,10 @@ fn execute_query(
     // cluster this request is itself that first reader: it asks other nodes
     // for all the cells together, and says so where one does not answer.)
     let clustered = db.settings_of().is_some_and(saltydb_core::Database::is_clustered);
-    let opts_mdx = saltydb_core::mdx::MdxOptions {
-        cell_flags: database.is_some()
-            || !clustered && cells_expanded && Cellset::selects_lazy(shown, &own) != crate::cellset::Need::NOTHING,
-        ..svc.mdx
-    };
+    let shows_flags =
+        database.is_some() || cells_expanded && Cellset::selects_lazy(shown, &own) != crate::cellset::Need::NOTHING;
+    let opts_mdx =
+        saltydb_core::mdx::MdxOptions { cell_flags: shows_flags && (database.is_some() || !clustered), ..svc.mdx };
     let cube = model.cube(&query.cube.cube).map_err(mdx_error)?.clone();
     // (Nor of a cube over a dimension hidden from the user, whether or not
     // the query names it, as on the reference server.)
@@ -345,15 +344,17 @@ fn execute_query(
             let t = asks.expect("a database to ask");
             // (The request's sandbox and session subsets are its own
             // database's: another database's cube is read without them,
-            // as where this node reads it.)
-            let sandbox = db.sandbox().filter(|_| database.is_none()).and_then(|(owner, name)| {
-                let revision = t.model().sandbox(&owner, &name)?.revision();
-                Some((owner, name, revision))
-            });
+            // as where this node reads it. The sandbox as the request sees
+            // it: not one made anew under its name since.)
+            let sandbox = model.seen_through();
             let session_subsets = if database.is_none() { db.session_subsets() } else { Default::default() };
             marked = true;
+            // (That node has the cells the flags go by: it works them out where
+            // this request shows them. Asked for always, a picklist that goes by
+            // a third node that does not answer refused a query of values too.)
+            let opts = saltydb_core::mdx::MdxOptions { cell_flags: shows_flags, ..opts_mdx };
             t.refuse_if_unfinished(cube.shard()).and_then(|()| {
-                cluster.execute_mdx(t.name(), cube.shard(), text, opts_mdx, &model, identity, sandbox, session_subsets)
+                cluster.execute_mdx(t.name(), cube.shard(), text, opts, &model, identity, sandbox, session_subsets)
             })
         }
         // Materialize the cellset on the shard owning the cube, next to

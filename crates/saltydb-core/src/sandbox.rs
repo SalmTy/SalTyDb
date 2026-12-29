@@ -52,7 +52,7 @@ use rustc_hash::FxBuildHasher;
 
 use crate::cube::{CellKind, Cube};
 use crate::dimension::{Dimension, ElementId};
-use crate::model::Model;
+use crate::model::{Model, SandboxAt};
 use crate::name::NameKey;
 use crate::ops::CellWrite;
 use crate::store::{CellStore, Overlay};
@@ -81,6 +81,10 @@ pub struct Sandbox {
     /// deleted and made again under its name is another (see
     /// `Sandbox::instance`).
     instance: u64,
+    /// The entry of the catalog that made it is after the first of these and
+    /// no later than the second: known where this process applied it, else
+    /// as of the image it was read from. (Not stored.)
+    made: (u64, u64),
 }
 
 /// The next sandbox's `instance`.
@@ -111,6 +115,7 @@ impl Clone for Sandbox {
             state: parking_lot::Mutex::new(state),
             seen: Arc::default(),
             instance: self.instance,
+            made: self.made,
         }
     }
 }
@@ -207,6 +212,34 @@ impl Sandbox {
     /// sandbox wrote into the one made again under its name.)
     pub fn instance(&self) -> u64 {
         self.instance
+    }
+
+    /// The sandbox, made by entry `lsn` of the catalog.
+    pub(crate) fn made_by(mut self, lsn: u64) -> Sandbox {
+        self.made = (lsn.saturating_sub(1), lsn);
+        self
+    }
+
+    /// The sandbox, read from an image of the catalog as of entry `lsn`.
+    pub(crate) fn there_at(mut self, lsn: u64) -> Sandbox {
+        self.made = (0, lsn);
+        self
+    }
+
+    /// The sandbox as another node is told it.
+    pub fn at(&self) -> SandboxAt {
+        self.at_revision(self.revision())
+    }
+
+    fn at_revision(&self, revision: u64) -> SandboxAt {
+        SandboxAt { owner: self.owner.clone(), name: self.name.clone(), revision, there_at: self.made.1 }
+    }
+
+    /// Whether it was made after another node saw the sandbox of its name
+    /// that it tells of: the two are not the same. (Where this node read it
+    /// from an image that is not known, and it is taken for the same.)
+    pub fn made_after(&self, seen: &SandboxAt) -> bool {
+        seen.there_at > 0 && self.made.0 >= seen.there_at
     }
 
     /// Whether `user` may read and write the sandbox.
@@ -492,7 +525,7 @@ impl Sandbox {
         m.sandboxes = Arc::default();
         // (Its rules may read cubes of other nodes: those read them through
         // the sandbox too.)
-        m.through = Some(Arc::new((self.owner.clone(), self.name.clone(), revision)));
+        m.through = Some(Arc::new(self.at_revision(revision)));
         let m = Arc::new(m);
         *seen = Some(Seen { base_generation: model.generation, overlays: stamp, behind: late, model: m.clone() });
         m
@@ -614,18 +647,18 @@ pub(crate) fn check_shares(model: &Model, ops: &[crate::ops::Op]) -> crate::Resu
 /// longer fits (an element gone or a total, a rule calculates it); the
 /// value it is written as otherwise (as a write of it would be: an element
 /// that changed between number and text takes the value as such a write
-/// takes it). `always`: a rule calculates it only where it does whatever
-/// the data (the cells a sandbox drops for good: what a rule's condition
-/// says depends on the data as it is at the moment asked, which a node that
-/// replays the change, or another replica, can see otherwise; such a cell
-/// is kept, and a read through the sandbox gives the rule's value while the
-/// condition holds).
+/// takes it). A rule calculates it only where it does whatever the data: what
+/// a rule's condition says depends on the data as it is at the moment asked,
+/// which a node that replays the change, or another replica, can see
+/// otherwise; such a cell is kept, and a read through the sandbox gives the
+/// rule's value while the condition holds. (A view for reads asked the
+/// conditions where a lock was held anywhere: a cell at a time, of other nodes
+/// too, and the cell was left out for as long as the view was kept where one
+/// did not answer.)
 fn fit(
-    model: &Model,
     cube: &Cube,
     dims: &[Arc<Dimension>],
     rules: Option<&crate::rules::Compiled>,
-    always: bool,
     coords: &[ElementId],
     value: &CellValue,
 ) -> Option<Option<CellValue>> {
@@ -641,22 +674,15 @@ fn fit(
         }
         (CellKind::String, CellValue::Number(n)) => Some(CellValue::String(crate::scalar::number_text(*n))),
     };
-    if let Some(rules) = rules {
-        let takes = match always {
-            true => crate::rules::always_applies(cube, rules, dims, coords),
-            false => crate::rules::applies(model, cube, rules, dims, coords).unwrap_or(true),
-        };
-        if takes {
-            return None;
-        }
+    if rules.is_some_and(|rules| crate::rules::always_applies(cube, rules, dims, coords)) {
+        return None;
     }
     Some(as_written)
 }
 
 /// The cells of `cells` that fit `cube` as `model` has it (see [`fit`];
-/// `locks`: and that no lock holds, the rules asked of the data as it is,
-/// for a read; the cells kept otherwise): `None` where every one does as
-/// it is.
+/// `locks`: and that no lock holds, for a read; the cells kept otherwise):
+/// `None` where every one does as it is.
 fn fitted(model: &Model, cube: &Cube, cells: &Overlay, locks: bool) -> Option<Overlay> {
     let Ok(dims) = model.cube_dims(cube) else { return Some(Overlay::default()) };
     let compiled = model.compiled_rules(cube);
@@ -673,7 +699,7 @@ fn fitted(model: &Model, cube: &Cube, cells: &Overlay, locks: bool) -> Option<Ov
         if locked.iter().any(|&(i, e)| k.get(i) == Some(&e)) {
             return None;
         }
-        fit(model, cube, &dims, rules, !locks, k, v)
+        fit(cube, &dims, rules, k, v)
     };
     let all = || {
         let texts = cells.texts().map(|(k, s)| (k, CellValue::String(s.to_string())));

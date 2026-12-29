@@ -11,7 +11,7 @@ impl Database {
     /// cube is not read, by this view, also once it has. (Read then, it was the
     /// cells of before that were shown, with no error.)
     pub fn through(&self, model: &Arc<Model>, sandbox: &crate::sandbox::Sandbox) -> Arc<Model> {
-        self.routed(|| sandbox.view_over(model, |cube| !self.serves_reads(cube)))
+        sandbox.view_over(model, |cube| !self.serves_reads(cube))
     }
 
     /// Cells for a right, read where the cube's reads are served; `through` a

@@ -179,15 +179,15 @@ mod tests {
             _: &str,
             _: u32,
             cube: &str,
-            at: Places,
-            (owner, name, _): (String, String, u64),
+            places: Places,
+            at: saltydb_core::SandboxAt,
         ) -> saltydb_core::Result<Vec<CellValue>> {
             self.asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let db = self.db.upgrade().unwrap();
             assert!(self.late.lock().is_none(), "the leader's cells are asked for before the test has them");
             let model = db.model();
-            let seen = model.sandbox(&owner, &name).unwrap().view(&model);
-            seen.read_many(seen.cube(cube)?, &at.refs())
+            let seen = model.sandbox(&at.owner, &at.name).unwrap().view(&model);
+            seen.read_many(seen.cube(cube)?, &places.refs())
         }
         fn serves_reads(&self, _: &str, _: u32) -> bool {
             false
@@ -334,10 +334,78 @@ mod tests {
         // As it is for a request another node asks this one, which leads the
         // cube whose rule reads the other.
         let node = behind(Comes::ByHand);
-        let model = crate::cluster::sandbox_view(&node.db, ("ann".into(), "Plan".into(), 0)).unwrap();
+        let base = node.db.model();
+        let model = crate::cluster::sandbox_view(&node.db, &base.sandbox("ann", "Plan").unwrap().at()).unwrap();
         come(&node.db, &node.remote.late);
         let ruled = node.db.routed(|| model.read_cell(model.cube("Berth").unwrap(), &node.b)).unwrap();
         assert_eq!(ruled, CellValue::Number(90.0));
+    }
+
+    /// A node asked for cells through a sandbox that has been deleted since the
+    /// asking node saw it, or made anew under its name, says so, and at once: it
+    /// read the new one in the place of the old, and waited five seconds for one
+    /// that was gone. (The sandbox as it goes on is the same.)
+    #[test]
+    fn a_sandbox_made_anew_is_not_read_for_the_one_before() {
+        let node = behind(Comes::ByHand);
+        come(&node.db, &node.remote.late);
+        let run = |op: Op| Database::execute(&node.db, vec![op]).unwrap();
+        let (owner, name) = (|| "ann".to_string(), || "Plan".to_string());
+        let write = |v: f64| {
+            let cells = vec![CellWrite { coords: node.a.clone(), value: CellValue::Number(v) }];
+            run(Op::SandboxWrite { owner: owner(), name: name(), cube: "Pier".into(), cells })
+        };
+        let seen = node.db.model().sandbox("ann", "Plan").unwrap().at();
+        let read = |at: &saltydb_core::SandboxAt| {
+            let model = crate::cluster::sandbox_view(&node.db, at).map_err(|e| e.to_string())?;
+            Ok::<_, String>(model.read_cell(model.cube("Pier").unwrap(), &node.a).unwrap())
+        };
+        write(6.0);
+        run(Op::DiscardSandbox { owner: owner(), name: name(), at_revision: None });
+        write(6.0);
+        assert_eq!(read(&seen), Ok(CellValue::Number(6.0)));
+        run(Op::DeleteSandbox { owner: owner(), name: name() });
+        let begun = std::time::Instant::now();
+        assert!(read(&seen).unwrap_err().contains("was deleted, or made anew"));
+        run(Op::CreateSandbox { owner: owner(), name: name() });
+        assert!(read(&seen).is_err());
+        (0..4).for_each(|_| _ = write(7.0));
+        assert!(read(&seen).unwrap_err().contains("was deleted, or made anew"));
+        assert!(begun.elapsed() < Duration::from_secs(4), "nothing is waited for");
+        let now = node.db.model().sandbox("ann", "Plan").unwrap().at();
+        assert_eq!(read(&now), Ok(CellValue::Number(7.0)));
+    }
+
+    /// A sandbox read from an image (a node started again) is the one another
+    /// node saw made, and one made since the image is told from it.
+    #[test]
+    fn a_sandbox_of_an_image_is_the_one_seen_before() {
+        let node = behind(Comes::ByHand);
+        let sandbox = |db: &Database| db.model().sandbox("ann", "Plan").unwrap().clone();
+        let made = sandbox(&node.db).at();
+        node.db.checkpoint().unwrap();
+        let config = node.db.config().clone();
+        let Node { db, remote, dir, .. } = node;
+        drop((db, remote));
+        let db = Database::open(config).unwrap();
+        let back = sandbox(&db);
+        assert!(!back.made_after(&made));
+        assert!(back.at().there_at >= made.there_at);
+        let mut next = db.last_lsn();
+        let mut apply = |op: Op| {
+            next += 1;
+            db.apply_catalog_entry(next, 1, &[op]).unwrap().unwrap()
+        };
+        apply(Op::DeleteSandbox { owner: "ann".into(), name: "Plan".into() });
+        apply(Op::CreateSandbox { owner: "ann".into(), name: "Plan".into() });
+        assert!(sandbox(&db).made_after(&made) && sandbox(&db).made_after(&back.at()));
+        assert!(!sandbox(&db).made_after(&sandbox(&db).at()));
+        // (Started again without another image: as its log has it.)
+        let config = db.config().clone();
+        drop(db);
+        let db = Database::open(config).unwrap();
+        assert!(sandbox(&db).made_after(&made) && sandbox(&db).made_after(&back.at()));
+        drop((db, dir));
     }
 
     /// A process run in a sandbox sees a write made a moment before in a cube

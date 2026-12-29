@@ -48,6 +48,83 @@ fn values_spread_beside_cells_of_rules_are_a_single_servers() {
     assert!(by_rules >= 5, "{by_rules}");
 }
 
+/// What a change set has discarded of a sandbox, or deleted with it, it reads as
+/// the base has it at every node, also once it has written another cube in the
+/// sandbox: a node without a copy of the cube asked for it through the sandbox
+/// as it was before the change set, and showed (and spread by) what had been
+/// discarded, with no error.
+#[test]
+fn what_a_change_set_discards_of_a_sandbox_it_does_not_read_again() {
+    let within = |path: &str| format!("{path}{}!sandbox=Plan", if path.contains('?') { "&" } else { "?" });
+    let post = |path: &str, body: Value| ("POST".to_string(), path.to_string(), body);
+    let discard = vec![post(&format!("Sandboxes('Plan')/{SCHEMA_ALIAS}.DiscardChanges"), json!({}))];
+    let anew = vec![
+        ("DELETE".to_string(), "Sandboxes('Plan')".to_string(), Value::Null),
+        post("Sandboxes", json!({ "Name": "Plan" })),
+    ];
+    let spread = json!({ "Updates": [{ "Tuple": ["Tot", "v"], "Value": "P160" }] });
+    let leaves = "[R].[R].[r1], [R].[R].[r2], [R].[R].[r3]";
+    let shown = |cube: &str, total: &str| {
+        let mdx = format!("SELECT {{{total}{leaves}}} ON 0 FROM [{cube}] WHERE ({V})");
+        post("ExecuteMDX?$expand=Cells($select=Value,RuleDerived)", json!({ "MDX": mdx }))
+    };
+    for replicas in [1, 2] {
+        let cl = Cluster::start(replicas);
+        let single = Cluster::beside(&IDS[..1], 1);
+        for c in [&cl, &single] {
+            harbor(c);
+            c.make("Sandboxes", json!({ "Name": "Plan" }));
+        }
+        let (mut wrong, mut right, mut refused) = (Vec::new(), 0, 0);
+        for gone in [&discard, &anew] {
+            for write in [update("Gate", &[("r3", "v", 6)]), update("Pier", &[("r2", "v", 9)])] {
+                let spread = post(&format!("Cubes('Pier')/{SCHEMA_ALIAS}.UpdateCells"), spread.clone());
+                for (name, reads) in [
+                    ("cells", vec![shown("Pier", "[R].[R].[Tot], ")]),
+                    ("cells rules give", vec![shown("Quay", "[R].[R].[Tot], ")]),
+                    ("values spread", vec![spread, shown("Pier", "")]),
+                ] {
+                    let run = |c: &Cluster, n: usize| {
+                        c.nodes[0].call(ADMIN, "DELETE", "Sandboxes('Plan')", &Value::Null);
+                        c.make("Sandboxes", json!({ "Name": "Plan" }));
+                        for (_, path, body) in
+                            [update("Pier", &[("r1", "v", 40), ("r3", "v", 0)]), update("Gate", &[("r2", "v", 5)])]
+                        {
+                            c.nodes[0].ok("POST", &within(&path), body);
+                        }
+                        c.settle();
+                        let all = [gone.clone(), vec![write.clone()], reads.clone()].concat();
+                        sent(&c.nodes[n], Sent::Together, ADMIN, "Plan", &all).split_off(gone.len() + 1)
+                    };
+                    let want = run(&single, 0);
+                    assert!(want.iter().all(|(s, _)| *s < 300), "{name}: {}", brief(&want));
+                    for n in 0..3 {
+                        let got = run(&cl, n);
+                        // (Refused: what it reads the change set has changed, and
+                        // the node has no copy of it.)
+                        if got == want {
+                            right += 1;
+                        } else if got
+                            .iter()
+                            .any(|(s, v)| *s == 503 && v.to_string().contains("(saltydb.ClusterStatus says which)"))
+                            && (write.1.contains("Pier") || name == "cells rules give")
+                            && (0..3).any(|s| !cl.db(n).holds_shard(s))
+                        {
+                            refused += 1;
+                        } else {
+                            let what = format!("{replicas}, {} {}, {name} at {}", gone.len(), write.1, IDS[n]);
+                            wrong.push(format!("{what}: {}, not {}", brief(&got), brief(&want)));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        // (Of Pier nothing is refused after a write of another cube.)
+        assert!(right >= refused, "{right} right, {refused} refused");
+    }
+}
+
 fn spread_as_a_single_server(replicas: u32) {
     let cl = Cluster::start(replicas);
     let single = Cluster::beside(&IDS[..1], 1);
@@ -264,4 +341,13 @@ fn a_query_whose_picklists_another_node_does_not_tell_is_refused() {
         let (status, v) = ask(node, grid);
         assert!(status >= 500, "{grid}: {status} {v}");
     }
+    // One that shows only values rests on none of them: it is answered, and what
+    // it left out is refused to who asks for it.
+    let mdx = "SELECT {[R].[R].[r1], [R].[R].[r2]} ON 0 FROM [Mole] WHERE ([M].[M].[v])";
+    let (status, v) =
+        node.call(ADMIN, "POST", "ExecuteMDX?$expand=Cells($select=Value,Ordinal)", &json!({ "MDX": mdx }));
+    assert_eq!((status, v["Cells"].as_array().map(Vec::len)), (201, Some(2)), "{v}");
+    let lists = format!("Cellsets('{}')/Cells?$select=HasPicklist", v["ID"].as_str().unwrap());
+    let (status, v) = node.call(ADMIN, "GET", &lists, &Value::Null);
+    assert!(status >= 500, "{status} {v}");
 }

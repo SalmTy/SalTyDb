@@ -38,7 +38,7 @@ use parking_lot::{Mutex, RwLock};
 use saltydb_core::mdx::{self, AxisMember, AxisResult, CellsetResult, MdxOptions};
 use saltydb_core::{
     CellValue, ClusterMembership, Database, ElementId, Error, LostNode, MemberNode, Model, Op, Remote, RemoteExecuted,
-    Result,
+    Result, SandboxAt,
 };
 use serde::{Deserialize, Serialize};
 
@@ -209,7 +209,7 @@ enum Msg {
         db: String,
         cube: String,
         coords: Places,
-        sandbox: Option<(String, String, u64)>,
+        sandbox: Option<SandboxAt>,
         /// The catalog position of the node asking: the node answering
         /// waits until its own catalog has reached it (0: not given).
         catalog: u64,
@@ -224,7 +224,7 @@ enum Msg {
         totals: Vec<Option<saltydb_core::rules::TotalParts>>,
         telling: bool,
         /// As in `ReadCells`.
-        sandbox: Option<(String, String, u64)>,
+        sandbox: Option<SandboxAt>,
         /// The catalog position of the node asking: the node answering
         /// waits until its own catalog has reached it (0: not given).
         catalog: u64,
@@ -239,7 +239,7 @@ enum Msg {
         db: String,
         cube: String,
         coords: Places,
-        sandbox: Option<(String, String, u64)>,
+        sandbox: Option<SandboxAt>,
         catalog: u64,
     },
     /// `undefined`: the places (in order) of the cells that rest on one
@@ -256,7 +256,7 @@ enum Msg {
         cube: String,
         under: Vec<ElementId>,
         /// As in `ReadCells`.
-        sandbox: Option<(String, String, u64)>,
+        sandbox: Option<SandboxAt>,
         /// The catalog position of the node asking: the node answering
         /// waits until its own catalog has reached it (0: not given).
         catalog: u64,
@@ -269,10 +269,14 @@ enum Msg {
         db: String,
         mdx: String,
         strict_names: bool,
+        /// Whether the cells' rule flags and picklists are worked out with
+        /// them (`MdxOptions::cell_flags`): not for a request that shows
+        /// none, which they could refuse.
+        cell_flags: bool,
         identity: Option<(String, Vec<String>, bool)>,
         /// The sandbox the query reads through: owner, name and the
         /// revision the asking node saw.
-        sandbox: Option<(String, String, u64)>,
+        sandbox: Option<SandboxAt>,
         /// The subsets of the asking session.
         session_subsets: crate::session_subsets::Entries,
         /// The catalog position of the node asking: the node answering
@@ -848,7 +852,7 @@ impl Cluster {
         shard: u32,
         cube: &str,
         coords: Places,
-        sandbox: Option<(String, String, u64)>,
+        sandbox: Option<SandboxAt>,
     ) -> Result<Vec<CellValue>> {
         let catalog = self.catalog_seen(database);
         let msg = || Msg::ReadCells {
@@ -2095,7 +2099,7 @@ impl Cluster {
         opts: MdxOptions,
         model: &Model,
         identity: &crate::auth::Identity,
-        sandbox: Option<(String, String, u64)>,
+        sandbox: Option<SandboxAt>,
         session_subsets: crate::session_subsets::Entries,
     ) -> Result<CellsetResult> {
         let catalog = self.catalog_seen(db);
@@ -2103,6 +2107,7 @@ impl Cluster {
             db: db.into(),
             mdx: text.into(),
             strict_names: opts.strict_names,
+            cell_flags: opts.cell_flags,
             identity: Some((identity.user.clone(), identity.groups.clone(), identity.admin)),
             sandbox: sandbox.clone(),
             session_subsets: session_subsets.clone(),

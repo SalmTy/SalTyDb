@@ -38,6 +38,7 @@ pub(super) struct WireCellset {
     /// a cell put together on either side.
     pub(super) cells: mdx::Cells,
     pub(super) cell_properties: Option<Vec<String>>,
+    pub(super) flags_pending: bool,
     /// The positions of the shards it was read of (see `Msg::ReadCells`).
     pub(super) positions: Vec<(u32, u64)>,
 }
@@ -47,6 +48,7 @@ impl From<CellsetResult> for WireCellset {
         WireCellset {
             positions: Vec::new(),
             cell_properties: r.cell_properties,
+            flags_pending: r.flags_pending,
             database: r.database,
             cube: r.cube,
             axes: r
@@ -112,7 +114,7 @@ impl WireCellset {
             axes.push(AxisResult { hierarchies, tuples });
         }
         Ok(CellsetResult {
-            flags_pending: false,
+            flags_pending: self.flags_pending,
             database: self.database,
             cube: self.cube,
             axes,

@@ -436,3 +436,67 @@ fn a_query_without_a_source_reads_by_the_threads_router() {
     assert_ne!(now[0], was[0], "the copy was read as it was before it came up");
     assert_eq!(now, cells(&Router::of(&[])));
 }
+
+/// Other nodes that do not answer, counted.
+struct Away(std::sync::atomic::AtomicUsize);
+
+impl CellRouter for Away {
+    fn read(&self, model: &Model, cube: &Cube, coords: &[ElementId]) -> Result<CellValue> {
+        if self.local(cube) {
+            return model.read_cell(cube, coords);
+        }
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Err(saltydb_core::Error::Cluster { sent: false, message: "no leader".into() })
+    }
+
+    fn read_total(&self, model: &Model, cube: &Cube, at: &[ElementId], totals: &rules::Totals) -> Result<CellValue> {
+        rules::read_total(model, cube, at, totals)
+    }
+
+    fn local(&self, cube: &Cube) -> bool {
+        cube.name() != "Rates"
+    }
+}
+
+/// A sandbox is looked through without asking the conditions of rules, also
+/// where a lock is held on anything: each changed cell was a request to the node
+/// its condition reads, and one not answered took the cell out of the sandbox for
+/// as long as the view was kept, also once the node was back. The rule is asked
+/// as the cell is read, and then says that it could not be.
+#[test]
+fn a_sandbox_beside_a_lock_is_looked_through_without_asking_other_nodes() {
+    let (_dir, db) = build();
+    let model = db.model();
+    let at = |a: &str| model.resolve(model.cube("Big").unwrap(), &[a.into(), "e0".into(), "Twice".into()]).unwrap();
+    let rate = |a: &str, v: f64| {
+        let rates = model.cube("Rates").unwrap();
+        let coords = model.resolve(rates, &[a.into(), "e0".into()]).unwrap();
+        Op::WriteCells { cube: "Rates".into(), cells: vec![CellWrite { coords, value: CellValue::Number(v) }] }
+    };
+    let (own, plan) = (|| "ann".to_string(), || "Plan".to_string());
+    let cells = ["e1", "e2"].map(|a| CellWrite { coords: at(a), value: CellValue::Number(5.0) }).to_vec();
+    let rules = "['Twice'] = N: IF(DB('Rates', !A, !B) = -1, 7, STET);";
+    db.execute(vec![rate("e1", 0.0), rate("e2", 0.0)]).unwrap();
+    db.execute(vec![Op::SetRules { cube: "Big".into(), rules: Some(rules.into()) }]).unwrap();
+    db.execute(vec![Op::CreateSandbox { owner: own(), name: plan() }]).unwrap();
+    db.execute(vec![Op::SandboxWrite { owner: own(), name: plan(), cube: "Big".into(), cells }]).unwrap();
+    let target = saltydb_core::ops::LockTarget::Cube("Factor".into());
+    db.execute(vec![Op::SetLock { target, owner: Some("bo".into()) }]).unwrap();
+    db.execute(vec![rate("e2", -1.0)]).unwrap();
+    let now = db.model();
+    let view = || now.sandbox("ann", "Plan").unwrap().view(&now);
+    let away = Away(Default::default());
+    let asked = || away.0.load(std::sync::atomic::Ordering::Relaxed);
+    rules::with_router(&away, || {
+        let seen = view();
+        assert_eq!(asked(), 0);
+        assert!(seen.read_cell(seen.cube("Big").unwrap(), &at("e1")).is_err());
+    });
+    // (The node is back.)
+    let router = Router::of(&["Rates"]);
+    rules::with_router(&router, || {
+        let seen = view();
+        let read = |a: &str| seen.read_cell(seen.cube("Big").unwrap(), &at(a)).unwrap();
+        assert_eq!((read("e1"), read("e2")), (CellValue::Number(5.0), CellValue::Number(7.0)));
+    });
+}

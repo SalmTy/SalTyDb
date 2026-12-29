@@ -42,7 +42,7 @@ impl Remote for Cluster {
         shard: u32,
         cube: &str,
         (coords, totals): (&[ElementId], &saltydb_core::rules::Totals),
-        through: Option<(String, String, u64)>,
+        through: Option<SandboxAt>,
     ) -> Result<CellValue> {
         let catalog = self.catalog_seen(database);
         let msg = || Msg::ReadTotal {
@@ -69,7 +69,7 @@ impl Remote for Cluster {
         shard: u32,
         cube: &str,
         (coords, totals): (&[ElementId], &saltydb_core::rules::Totals),
-        through: Option<(String, String, u64)>,
+        through: Option<SandboxAt>,
     ) -> Result<(CellValue, bool)> {
         let catalog = self.catalog_seen(database);
         let msg = || Msg::ReadTotal {
@@ -96,7 +96,7 @@ impl Remote for Cluster {
         shard: u32,
         cube: &str,
         coords: Places,
-        through: Option<(String, String, u64)>,
+        through: Option<SandboxAt>,
     ) -> Result<Vec<(CellValue, bool)>> {
         let catalog = self.catalog_seen(database);
         let msg = || Msg::ReadCellsTelling {
@@ -125,7 +125,7 @@ impl Remote for Cluster {
         shard: u32,
         cube: &str,
         coords: Places,
-        sandbox: (String, String, u64),
+        sandbox: SandboxAt,
     ) -> Result<Vec<CellValue>> {
         self.read_cells_from(database, shard, cube, coords, Some(sandbox))
     }
@@ -316,7 +316,7 @@ impl Remote for Cluster {
         shard: u32,
         cube: &str,
         under: Vec<ElementId>,
-        sandbox: (String, String, u64),
+        sandbox: SandboxAt,
     ) -> Result<LeafCells> {
         self.leaves_from(database, shard, cube, under, Some(sandbox))
     }
@@ -329,7 +329,7 @@ impl Cluster {
         shard: u32,
         cube: &str,
         under: Vec<ElementId>,
-        sandbox: Option<(String, String, u64)>,
+        sandbox: Option<SandboxAt>,
     ) -> Result<LeafCells> {
         let catalog = self.catalog_seen(database);
         let msg = || Msg::LeafCells {

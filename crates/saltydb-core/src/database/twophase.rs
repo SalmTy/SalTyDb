@@ -1019,7 +1019,7 @@ mod tests {
             _: u32,
             _: &str,
             _: Places,
-            _: (String, String, u64),
+            _: crate::SandboxAt,
         ) -> Result<Vec<CellValue>> {
             Ok(Vec::new())
         }
@@ -1339,7 +1339,7 @@ mod tests {
         assert!(!db.serves_reads(cube), "the leader read before the commit was made");
         assert!(db.read_cells(&model, cube, Places::one(&[0, 0])).is_err());
         let mut seen = (*model).clone();
-        seen.through = Some(Arc::new(("u".into(), "s".into(), 0)));
+        seen.through = Some(Arc::new(crate::sandbox::Sandbox::new("u", "s").at()));
         let e = db.read_cells(&seen, cube, Places::one(&[0, 0])).unwrap_err().to_string();
         assert!(e.contains("not yet finished"), "{e}");
         assert_eq!(commits(), 4, "the commit was not sent again by each of the three");

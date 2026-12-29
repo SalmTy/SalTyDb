@@ -995,6 +995,7 @@ fn a_database_not_served_yet_is_not_read_through_another() {
             db: "P".into(),
             mdx: mdx.into(),
             strict_names: false,
+            cell_flags: true,
             identity: None,
             sandbox: None,
             session_subsets: Default::default(),

@@ -717,7 +717,8 @@ SalTyDB extensions (TM1 rejects these, OData 4.01 defines them):
   of every shard (`Replicas` no fewer than the nodes) nothing is refused so. Read through a sandbox,
   a cube the sandbox had changed before the group, and that the group has changed nothing of, is
   read as any other the group has not changed: cells whose rules read cubes of other nodes go by the
-  sandbox there too. A sandbox lies over the group's own writes to the data beneath it.
+  sandbox there too. A sandbox lies over the group's own writes to the data beneath it. What the
+  group has discarded of a sandbox, or deleted with it, it reads as the base has it.
 
   What a cellset leaves for its first reader (`RuleDerived`, `Updateable`, the picklists) is not
   kept where it could not be worked out: a group refused for it, or a `503` or `500` because another
@@ -928,7 +929,9 @@ asking node saw it. Single cell reads through a sandbox are answered from any no
 node without the cube's cells asks the node that has them, which answers through its copy of
 the sandbox. So are values spread inside a sandbox, by every method: the cells the sandbox shows
 are what they are spread by, at every node. Where a node's own copy of a cube has not come up to
-its leader in half a second, a request through a sandbox reads that cube from the leader.
+its leader in half a second, a request through a sandbox reads that cube from the leader. A sandbox
+that is deleted, or made anew under its name, while a request reads through it is not read on from
+other nodes: the request is refused (`500`, in a group `503`).
 
 **Processes inside a sandbox.** A process executed or debugged (`tm1.Debug`) with `!sandbox=<name>` (or the sandbox
 header) works in that sandbox: `CellGetN`/`CellGetS` and a view data source read the data as

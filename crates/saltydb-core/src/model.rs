@@ -92,6 +92,9 @@ pub struct Model {
     /// The position in a shard's log of the entry being applied (of the last
     /// one, in between).
     pub(crate) shard_entry: u64,
+    /// The entry of the catalog being applied (of the last one that made
+    /// something, in between).
+    pub(crate) catalog_entry: u64,
     /// The most changed cells one user's sandboxes hold together (the
     /// database's `DatabaseConfig::max_sandbox_cells_per_user`, set when it
     /// publishes a model); 0: no limit.
@@ -114,13 +117,21 @@ pub struct Model {
     pub(crate) through: Option<Arc<SandboxAt>>,
 }
 
-/// A sandbox as another node is told it: its owner, its name, and the
-/// revision seen here.
-pub type SandboxAt = (String, String, u64);
+/// A sandbox as another node is told it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SandboxAt {
+    pub owner: String,
+    pub name: String,
+    /// Its revision seen here.
+    pub revision: u64,
+    /// An entry of the catalog as of which it was there (see
+    /// [`crate::sandbox::Sandbox::made_after`]).
+    pub there_at: u64,
+}
 
 impl Model {
     /// The sandbox the model is seen through, for another node.
-    pub(crate) fn seen_through(&self) -> Option<SandboxAt> {
+    pub fn seen_through(&self) -> Option<SandboxAt> {
         self.through.as_deref().cloned()
     }
 

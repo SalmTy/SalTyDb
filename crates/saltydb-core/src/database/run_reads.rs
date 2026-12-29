@@ -86,19 +86,28 @@ impl<D: std::ops::Deref<Target = Database> + Sync> RunReads<D> {
     /// `Some`: with the sandbox to read it through there, if any (the run may
     /// have written into it, but into none of those cubes).
     fn as_others_see_it(&self, model: &Model, cube: &Cube) -> Option<Option<SandboxAt>> {
-        let base = self.of.base.read().clone();
-        // (As the sandbox was before the run.)
-        let base = match model.seen_through().and_then(|(owner, name, _)| base.sandbox(&owner, &name)) {
-            Some(sandbox) => sandbox.view(&base),
-            None => base,
-        };
-        let through = base.seen_through();
-        let same = !cube.is_private() || base.cube(cube.name()).is_ok_and(|then| cube.same_overlay(then));
-        if !same || self.reshaped(model, cube) || self.other_rules(model, cube) {
+        if self.reshaped(model, cube) || self.other_rules(model, cube) {
             return None;
         }
+        let base = self.of.base.read().clone();
+        // (As the sandbox was before the run; or without it: what the run has
+        // discarded, or deleted with the sandbox, is the base's again.)
+        let sandbox = model.seen_through().and_then(|s| base.sandbox(&s.owner, &s.name)).map(|s| s.view(&base));
+        let as_was = sandbox.iter().chain([&base]).find(|then| self.same_in(then, model, cube))?;
+        Some(as_was.seen_through())
+    }
+
+    /// Whether `cube` is in `base` as in the run's model, and what its rules
+    /// read (see [`Self::as_others_see_it`]).
+    fn same_in(&self, base: &Model, model: &Model, cube: &Cube) -> bool {
+        // (One that is not private is as it was committed: not what a sandbox
+        // had made of it.)
+        let same = |then: &Cube| if cube.is_private() { cube.same_overlay(then) } else { !then.is_private() };
+        if !base.cube(cube.name()).is_ok_and(|then| same(then)) {
+            return false;
+        }
         if model.cube_rules(cube).is_none() {
-            return Some(through);
+            return true;
         }
         let untouched = |name: &str| match (model.cube(name), base.cube(name)) {
             (Ok(now), Ok(then)) => (Arc::ptr_eq(now, then) || now.same_overlay(then)) && !self.other_rules(model, now),
@@ -111,13 +120,12 @@ impl<D: std::ops::Deref<Target = Database> + Sync> RunReads<D> {
             _ => false,
         };
         let shaped = |name: &str| model.cube(name).map_or(true, |c| c.dimensions().iter().all(|d| unchanged(d)));
-        let all = match crate::rules::cubes_and_dimensions_reached(model, cube) {
+        match crate::rules::cubes_and_dimensions_reached(model, cube) {
             Some((cubes, dims)) => {
                 cubes.iter().all(|name| untouched(name) && shaped(name)) && dims.iter().all(|d| unchanged(d))
             }
             None => model.cubes().all(|c| untouched(c.name())) && model.dimensions().all(|d| unchanged(d.name())),
-        };
-        all.then_some(through)
+        }
     }
 
     /// Whether the run has set the cube's rules.

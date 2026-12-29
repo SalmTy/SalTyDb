@@ -15,6 +15,7 @@ pub(super) fn replay_record(
     let ts = record.timestamp_us / 1000;
     let mut staged = std::mem::take(model);
     staged.shard_entry = record.lsn;
+    staged.catalog_entry = record.lsn;
     let mut effects: Vec<Effect> = Vec::new();
     let lsn = record.lsn;
     let failed = |e: Error| Error::Log(format!("replay of LSN {lsn} failed: {e}"));

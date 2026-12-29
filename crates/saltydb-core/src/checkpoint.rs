@@ -1917,7 +1917,7 @@ impl Assembling {
             Piece::Annotations(annotations) => self.data.annotations.extend(annotations.into_owned()),
             Piece::Sandbox { name, owner, shared_with, revision } => {
                 self.close_sandbox();
-                let mut sandbox = crate::sandbox::Sandbox::new(&owner, &name);
+                let mut sandbox = crate::sandbox::Sandbox::new(&owner, &name).there_at(self.data.lsn);
                 sandbox.shared_with = shared_with.into_owned();
                 self.sandbox = Some((sandbox, revision));
             }
