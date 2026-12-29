@@ -25,7 +25,7 @@ pub struct Unreached(Arc<Slot>);
 struct Slot {
     /// (Asked after every statement of a process: no lock where there is none.)
     any: AtomicBool,
-    first: parking_lot::Mutex<Option<String>>,
+    first: parking_lot::Mutex<Option<Error>>,
 }
 
 thread_local! {
@@ -35,7 +35,7 @@ thread_local! {
 impl Unreached {
     /// The error, as it is told, once there was one.
     pub fn told(&self) -> Option<String> {
-        self.0.any.load(Ordering::Acquire).then(|| self.0.first.lock().clone()).flatten()
+        self.0.any.load(Ordering::Acquire).then(|| self.0.first.lock().as_ref().map(Error::to_string)).flatten()
     }
 
     /// Has the errors of the cluster met on this thread, and in work handed
@@ -70,13 +70,48 @@ pub fn noted<T>(answer: Result<T>) -> Result<T> {
     answer
 }
 
+/// Runs `f` and tells the first error of the cluster it met, whatever `f`
+/// made of it: for work whose outcome is kept. (Written down where this
+/// thread's are as well.)
+pub fn heard<R>(f: impl FnOnce() -> R) -> (R, Option<Error>) {
+    let work = Unreached::default();
+    let made = {
+        let _installed = work.installed();
+        f()
+    };
+    let first = work.0.first.lock().take();
+    if let Some(e) = &first {
+        note(e);
+    }
+    (made, first)
+}
+
+/// Whether the work of this thread has met one already: what is left of work
+/// that comes to nothing then need not ask, and wait, for each cell in turn.
+pub fn met() -> bool {
+    CURRENT.with(|c| c.borrow().as_ref().is_some_and(|u| u.0.any.load(Ordering::Acquire)))
+}
+
+/// An error of the cluster once more (see [`Error::of_the_cluster`]).
+pub(crate) fn same(e: &Error) -> Option<Error> {
+    match e {
+        Error::Cluster { sent, message } => Some(Error::Cluster { sent: *sent, message: message.clone() }),
+        Error::Remote(why) => Some(Error::Remote(why.clone())),
+        _ => None,
+    }
+}
+
 fn note(e: &Error) {
     if !e.of_the_cluster() {
         return;
     }
     CURRENT.with(|c| {
         if let Some(Unreached(slot)) = &*c.borrow() {
-            slot.first.lock().get_or_insert_with(|| e.to_string());
+            let mut first = slot.first.lock();
+            if first.is_none() {
+                *first = same(e);
+            }
+            drop(first);
             slot.any.store(true, Ordering::Release);
         }
     })

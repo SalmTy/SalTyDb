@@ -1462,7 +1462,10 @@ impl<'a> FilterNode<'a> {
         match self.cells {
             Some((held, cells)) if std::ptr::eq(held, cs) => cell_filter_val(self.model, cs, cells, i, name),
             _ => {
-                cs.complete_flags(self.model, crate::cellset::Need::of(name));
+                if let Err(e) = cs.complete_flags(self.model, crate::cellset::Need::of(name)) {
+                    super::not_read(e);
+                    return None;
+                }
                 cell_filter_val(self.model, cs, &cs.cells.read(), i, name)
             }
         }

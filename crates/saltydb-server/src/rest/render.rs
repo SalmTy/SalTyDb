@@ -258,7 +258,7 @@ pub(crate) fn render_entity(model: &Model, node: &Node, opts: &QueryOptions) -> 
     }
     if let Node::Cell(cs, _) = node {
         // (What the query left out of its cells, where it is shown.)
-        cs.complete_flags(model, crate::cellset::Cellset::selects_lazy(opts.select.as_deref(), &cs.cell_properties));
+        cs.complete_flags(model, crate::cellset::Cellset::selects_lazy(opts.select.as_deref(), &cs.cell_properties))?;
     }
     // (A cell without a selection shows the cellset's own properties.)
     let own: Option<Vec<String>> = match (node, &opts.select) {
@@ -699,6 +699,7 @@ pub(super) const DIRECT_ELEMENTS: usize = 2_000;
 
 /// A large collection's response, written entity by entity as it is sent.
 pub(super) fn stream_items(model: &Arc<Model>, items: Vec<Node>, opts: &QueryOptions, head: Value) -> R<Reply> {
+    super::cells::complete_listed(model, &items, opts)?;
     if compact_format() {
         return stream_compact_items(model, items, opts, head);
     }
@@ -1277,7 +1278,7 @@ pub(super) fn pick_items(
     let cellset = match items.peek() {
         Some(Node::Cell(cs, _)) if opts.filter.is_some() || !opts.orderby.is_empty() => {
             let cs = cs.clone();
-            cs.complete_flags(model, cell_needs(opts));
+            cs.complete_flags(model, cell_needs(opts))?;
             Some(cs)
         }
         _ => None,

@@ -312,10 +312,13 @@ fn execute_query(
     let own = crate::cellset::rest_cell_properties(query.cell_properties.as_deref());
     let cells_expanded = opts.expand.iter().any(|e| e.property.eq_ignore_ascii_case("Cells") || e.property == "*");
     // (Not for another database's cube: a later reader has the model of
-    // its own database, not the cube's, so they are worked out here.)
+    // its own database, not the cube's, so they are worked out here. On a
+    // cluster this request is itself that first reader: it asks other nodes
+    // for all the cells together, and says so where one does not answer.)
+    let clustered = db.settings_of().is_some_and(saltydb_core::Database::is_clustered);
     let opts_mdx = saltydb_core::mdx::MdxOptions {
         cell_flags: database.is_some()
-            || cells_expanded && Cellset::selects_lazy(shown, &own) != crate::cellset::Need::NOTHING,
+            || !clustered && cells_expanded && Cellset::selects_lazy(shown, &own) != crate::cellset::Need::NOTHING,
         ..svc.mdx
     };
     let cube = model.cube(&query.cube.cube).map_err(mdx_error)?.clone();

@@ -456,6 +456,7 @@ impl Sandbox {
             overlays.push((key.clone(), cube));
         }
         // (Let go of before a writer may want the cells alone.)
+        let revision = state.revision;
         drop(state);
         let mut seen = self.seen.lock();
         if let Some(s) = seen.as_ref() {
@@ -472,6 +473,9 @@ impl Sandbox {
         // one read held itself, and stayed with its cells and a whole model
         // once it was discarded, published or deleted.)
         m.sandboxes = Arc::default();
+        // (Its rules may read cubes of other nodes: those read them through
+        // the sandbox too.)
+        m.through = Some(Arc::new((self.owner.clone(), self.name.clone(), revision)));
         let m = Arc::new(m);
         *seen = Some(Seen { base_generation: model.generation, overlays: stamp, model: m.clone() });
         m

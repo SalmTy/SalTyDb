@@ -1338,19 +1338,20 @@ mod tests {
         // Still not answered: no read of the shard here, nor from another node.
         assert!(!db.serves_reads(cube), "the leader read before the commit was made");
         assert!(db.read_cells(&model, cube, Places::one(&[0, 0])).is_err());
-        let sandbox = crate::sandbox::Sandbox::new("u", "s");
-        let e = db.read_remote_in_sandbox(cube, Places::one(&[0, 0]), &sandbox).unwrap_err().to_string();
+        let mut seen = (*model).clone();
+        seen.through = Some(Arc::new(("u".into(), "s".into(), 0)));
+        let e = db.read_cells(&seen, cube, Places::one(&[0, 0])).unwrap_err().to_string();
         assert!(e.contains("not yet finished"), "{e}");
-        assert_eq!(commits(), 3, "the commit was not sent again");
+        assert_eq!(commits(), 4, "the commit was not sent again by each of the three");
         // Answered: made, then read.
         *remote.shard_lsns.1.lock() = Some(1000);
         assert!(db.serves_reads(cube));
-        assert_eq!(commits(), 4);
+        assert_eq!(commits(), 5);
         assert!(db.shards.unfinished.lock().is_empty());
         assert_eq!(db.seen_lsn(shard), 1000);
         // (Once: nothing is sent again after.)
         assert!(db.serves_reads(cube));
-        assert_eq!(commits(), 4);
+        assert_eq!(commits(), 5);
     }
 
     /// Reads of a shard made together while a commit of this node's there

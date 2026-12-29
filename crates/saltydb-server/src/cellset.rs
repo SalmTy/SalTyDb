@@ -100,6 +100,8 @@ pub struct Cellset {
     /// them, as every cell keeps what its first reader worked out. Changed
     /// only with the cells' lock held for writing.
     picklists_paged: Mutex<Vec<u64>>,
+    /// Held by the reader who works out what the query left out.
+    working: Mutex<()>,
     /// The generation of the model the owner's holds were last looked up
     /// in (`u64::MAX`: never), and the holds the cells were marked with,
     /// with the versions of the cube's dimensions then (see
@@ -217,15 +219,19 @@ impl Cellset {
     /// the picklists' sources as they are when its first reader comes (a
     /// reader of the rules alone works no picklist out: those of a million
     /// cells took half a second and 80 MB).
-    pub fn complete_flags(&self, model: &saltydb_core::Model, need: Need) {
+    ///
+    /// An error where another node did not answer what it goes by: nothing is
+    /// kept of it then, and the next reader works it out. (Kept as they came
+    /// out, the cells were given by no rule, and had no picklist, for good.)
+    pub fn complete_flags(&self, model: &saltydb_core::Model, need: Need) -> saltydb_core::Result<()> {
         // (A rule that leaves some cells as stored, and a picklist's subset,
         // may go by cubes of other nodes.)
-        crate::rest::principal().routed(|| self.complete_flags_here(model, need));
+        crate::rest::principal().routed(|| self.complete_flags_here(model, need))
     }
 
-    fn complete_flags_here(&self, model: &saltydb_core::Model, need: Need) {
+    fn complete_flags_here(&self, model: &saltydb_core::Model, mut need: Need) -> saltydb_core::Result<()> {
         if need != Need::NOTHING {
-            self.complete_writes(model);
+            self.complete_writes(model)?;
         }
         if need.holds {
             self.refresh_holds(model);
@@ -240,25 +246,37 @@ impl Cellset {
             sandbox: false,
         };
         if pending(need) == Need::NOTHING {
-            return;
+            return Ok(());
         }
-        let mut cells = self.cells.write();
+        let Ok(cube) = model.cube(&self.cube) else { return Ok(()) };
+        // (One reader at a time: the others wait for what it works out.)
+        let _working = self.working.lock();
+        // (A cell a rule gives shows no picklist. Where other nodes are asked
+        // which those are, they are asked of all the cells together.)
+        need.rules |= need.picklists && self.unknown_rules(model, cube).is_some_and(|r| r.elsewhere());
         let need = pending(need);
-        if need == Need::NOTHING {
-            return;
-        }
-        let Ok(cube) = model.cube(&self.cube) else { return };
         let address = self.addressing(model, cube);
-        let before = cells.bytes();
         if need.rules {
             if let Ok(rules) = saltydb_core::mdx::RuleFlags::new(model, cube) {
-                if let Some(rules) = rules.filter(|_| address.any()) {
-                    cells.fill_rule_derived(|coords| address.holds(coords) && rules.at(coords).unwrap_or(false));
+                let rules = rules.filter(|_| address.any());
+                // (Values are read meanwhile.)
+                let ruled = rules.as_ref().map(|rules| self.ruled(rules, &address)).transpose()?;
+                let mut cells = self.cells.write();
+                let before = cells.bytes();
+                if let Some((rules, ruled)) = rules.zip(ruled) {
+                    cells.set_ruled(&ruled);
                     cells.mark_rule_derived_where(|coords| address.holds(coords) && rules.covers(coords));
                 }
+                self.bytes.fetch_add(cells.bytes().saturating_sub(before), Ordering::Relaxed);
                 self.rules_pending.store(false, Ordering::Release);
             }
         }
+        if !need.picklists {
+            return Ok(());
+        }
+        let mut cells = self.cells.write();
+        let before = cells.bytes();
+        let mut met = None;
         if need.picklists {
             // (The picklists the reader may see: a list of a dimension or a
             // subset is of the elements the reader may read.)
@@ -270,23 +288,53 @@ impl Cellset {
             {
                 let rules = self.unknown_rules(model, cube);
                 let list = |coords: &[saltydb_core::ElementId]| {
-                    if address.holds(coords) {
+                    if address.holds(coords) && !saltydb_core::unreached::met() {
                         listed(&sources, rules.as_ref(), coords)
                     } else {
                         None
                     }
                 };
-                if paged.is_empty() {
-                    cells.fill_picklists(list);
-                } else {
-                    let n = cells.len();
-                    cells.fill_picklists_of((0..n).filter(|&i| !bit(&paged, i)), list);
-                }
+                ((), met) = saltydb_core::unreached::heard(|| {
+                    if paged.is_empty() {
+                        cells.fill_picklists(list);
+                    } else {
+                        let n = cells.len();
+                        cells.fill_picklists_of((0..n).filter(|&i| !bit(&paged, i)), list);
+                    }
+                });
             }
-            self.picklists_pending.store(false, Ordering::Release);
+            match met {
+                None => self.picklists_pending.store(false, Ordering::Release),
+                Some(_) => *self.picklists_paged.lock() = paged,
+            }
         }
         let after = cells.bytes();
         self.bytes.fetch_add(after.saturating_sub(before), Ordering::Relaxed);
+        met.map_or(Ok(()), Err)
+    }
+
+    /// Whether a rule gives each cell; an error where that could not be asked
+    /// (a node that does not answer, the request cancelled). A rule that
+    /// cannot be worked out for the cell gives none.
+    fn ruled(
+        &self,
+        rules: &saltydb_core::mdx::RuleFlags<'_>,
+        address: &Address<'_>,
+    ) -> saltydb_core::Result<Vec<bool>> {
+        let (ruled, met) = saltydb_core::unreached::heard(|| {
+            self.cells.read().ruled(|coords| {
+                let there: Vec<&[saltydb_core::ElementId]> =
+                    coords.iter().copied().filter(|k| address.holds(k)).collect();
+                let mut told = rules.many(&there).into_iter();
+                let told = coords.iter().map(|k| match address.holds(k).then(|| told.next()).flatten() {
+                    Some(Err(e)) if e.of_the_cluster() || matches!(e, saltydb_core::Error::Cancelled) => Err(e),
+                    Some(ruled) => Ok(ruled.unwrap_or(false)),
+                    None => Ok(false),
+                });
+                told.collect()
+            })
+        });
+        met.map_or(ruled, Err)
     }
 
     /// [`Cellset::complete_flags`] for a reader that shows only `cells` (a
@@ -300,8 +348,8 @@ impl Cellset {
         model: &saltydb_core::Model,
         need: Need,
         cells: impl ExactSizeIterator<Item = usize>,
-    ) {
-        crate::rest::principal().routed(|| self.complete_flags_of_here(model, need, cells));
+    ) -> saltydb_core::Result<()> {
+        crate::rest::principal().routed(|| self.complete_flags_of_here(model, need, cells))
     }
 
     fn complete_flags_of_here(
@@ -309,20 +357,21 @@ impl Cellset {
         model: &saltydb_core::Model,
         need: Need,
         cells: impl ExactSizeIterator<Item = usize>,
-    ) {
+    ) -> saltydb_core::Result<()> {
         if need != Need::NOTHING {
-            self.complete_writes(model);
+            self.complete_writes(model)?;
         }
         let all = self.cells.read().len();
         if !need.picklists || !self.picklists_pending.load(Ordering::Acquire) || cells.len().saturating_mul(16) >= all {
             return self.complete_flags(model, need);
         }
-        self.complete_flags(model, Need { picklists: false, ..need });
+        self.complete_flags(model, Need { picklists: false, ..need })?;
+        let _working = self.working.lock();
         let mut held = self.cells.write();
         if !self.picklists_pending.load(Ordering::Acquire) {
-            return;
+            return Ok(());
         }
-        let Ok(cube) = model.cube(&self.cube) else { return };
+        let Ok(cube) = model.cube(&self.cube) else { return Ok(()) };
         // (Each cell's once: a page read again shows what it showed.)
         let mut paged = self.picklists_paged.lock();
         let n = held.len();
@@ -332,7 +381,7 @@ impl Cellset {
         }
         let todo: Vec<usize> = cells.filter(|&i| i < n && !bit(&paged, i)).collect();
         if todo.is_empty() {
-            return;
+            return Ok(());
         }
         for &i in &todo {
             paged[i / 64] |= 1 << (i % 64);
@@ -342,18 +391,41 @@ impl Cellset {
         let principal = crate::rest::principal();
         let filter = saltydb_core::security::ElementFilter::new(model, &principal);
         let address = self.addressing(model, cube);
+        let mut met = None;
         if let Some(sources) = saltydb_core::picklist::Sources::new(model, cube, &filter).filter(|_| address.any()) {
             let rules = self.unknown_rules(model, cube);
-            held.fill_picklists_of(todo, |coords| {
-                if address.holds(coords) {
-                    listed(&sources, rules.as_ref(), coords)
-                } else {
-                    None
+            ((), met) = saltydb_core::unreached::heard(|| {
+                let mut fill = || {
+                    // (What the rules read of other nodes for these cells is
+                    // asked for together first, and remembered.)
+                    if let Some(rules) = rules.as_ref().filter(|r| r.elsewhere()) {
+                        let coords = todo.iter().filter_map(|&i| held.coords(i)).filter(|k| address.holds(k));
+                        let _ = rules.many(&coords.collect::<Vec<_>>());
+                    }
+                    held.fill_picklists_of(todo.iter().copied(), |coords| {
+                        if address.holds(coords) && !saltydb_core::unreached::met() {
+                            listed(&sources, rules.as_ref(), coords)
+                        } else {
+                            None
+                        }
+                    });
+                };
+                match rules.as_ref().is_some_and(|r| r.elsewhere()) {
+                    true => saltydb_core::rules::with_remote_memo(fill),
+                    false => fill(),
                 }
             });
         }
+        if met.is_some() {
+            // (Still to be worked out.)
+            let mut paged = self.picklists_paged.lock();
+            for &i in &todo {
+                paged[i / 64] &= !(1 << (i % 64));
+            }
+        }
         let after = held.bytes();
         self.bytes.fetch_add(after.saturating_sub(before), Ordering::Relaxed);
+        met.map_or(Ok(()), Err)
     }
 }
 
@@ -365,22 +437,34 @@ impl Cellset {
     /// with the rights as they are then. (Element security asked the
     /// rights of every element of every cell of every query, of requests
     /// that showed values alone.)
-    pub fn complete_writes(&self, model: &saltydb_core::Model) {
+    /// An error where a right could not be asked of another node: worked out
+    /// again by the next reader (see `complete_flags`).
+    pub fn complete_writes(&self, model: &saltydb_core::Model) -> saltydb_core::Result<()> {
         if !self.writes_pending.load(Ordering::Acquire) {
-            return;
+            return Ok(());
         }
         let mut cells = self.cells.write();
         if !self.writes_pending.load(Ordering::Acquire) {
-            return;
+            return Ok(());
         }
         // (No cube of its name any more: nothing is worked out, as of its
         // rules and picklists.)
         if let Ok(cube) = model.cube(&self.cube) {
             let address = self.addressing(model, cube);
             let principal = crate::rest::principal();
-            crate::mdx::restrict_writes(model, cube, &mut cells, &principal, |coords| address.holds(coords));
+            let marks = saltydb_core::rules::is_routed().then(|| cells.marks());
+            let ((), met) = saltydb_core::unreached::heard(|| {
+                crate::mdx::restrict_writes(model, cube, &mut cells, &principal, |coords| {
+                    address.holds(coords) && !saltydb_core::unreached::met()
+                });
+            });
+            if let Some(e) = met {
+                cells.set_marks(marks.unwrap_or_default());
+                return Err(e);
+            }
         }
         self.writes_pending.store(false, Ordering::Release);
+        Ok(())
     }
 
     /// Marks the cells changed in the sandbox the query read (`Updateable`
@@ -645,6 +729,7 @@ impl CellsetStore {
             writes_pending: std::sync::atomic::AtomicBool::new(writes_pending),
             sandbox: Mutex::new(sandbox),
             picklists_paged: Mutex::new(Vec::new()),
+            working: Mutex::new(()),
             holds_at: AtomicU64::new(u64::MAX),
             holds_marked: Mutex::new((None, Vec::new())),
             database,
@@ -933,32 +1018,32 @@ mod tests {
         crate::rest::with_principal(admin, || {
             let one = lazy(&store);
             let bytes = one.bytes();
-            one.complete_flags(&model, Need::RULES);
+            one.complete_flags(&model, Need::RULES).unwrap();
             let now = parts(&one.cells.read());
             assert!(now.iter().zip(&eager).all(|(n, e)| n.as_ref().unwrap().0 == e.as_ref().unwrap().0));
             assert!(now.iter().all(|n| n.as_ref().unwrap().1.is_none()));
             assert_eq!(one.bytes(), bytes, "the rules take no more memory");
-            one.complete_flags(&model, Need::PICKLISTS);
+            one.complete_flags(&model, Need::PICKLISTS).unwrap();
             assert_eq!(parts(&one.cells.read()), eager);
             shared(&one.cells.read());
             assert!(one.bytes() > bytes);
             // A part worked out is not worked out again.
             let done = one.bytes();
-            one.complete_flags(&model, Need::ALL);
+            one.complete_flags(&model, Need::ALL).unwrap();
             assert_eq!((parts(&one.cells.read()), one.bytes()), (eager.clone(), done));
             let both = lazy(&store);
-            both.complete_flags(&model, Need::ALL);
+            both.complete_flags(&model, Need::ALL).unwrap();
             assert_eq!((parts(&both.cells.read()), both.bytes()), (eager.clone(), done));
             // The picklists alone leave the rules.
             let lists = lazy(&store);
-            lists.complete_flags(&model, Need::PICKLISTS);
+            lists.complete_flags(&model, Need::PICKLISTS).unwrap();
             let now = parts(&lists.cells.read());
             assert!(now.iter().zip(&eager).all(|(n, e)| n.as_ref().unwrap().1 == e.as_ref().unwrap().1));
             assert!(now.iter().all(|n| !n.as_ref().unwrap().0));
             // A page (under a sixteenth of the cells) works out its own
             // cells' picklists alone, and the cellset's are still to do.
             let page = lazy(&store);
-            page.complete_flags_of(&model, Need::PICKLISTS, [0, 15].into_iter());
+            page.complete_flags_of(&model, Need::PICKLISTS, [0, 15].into_iter()).unwrap();
             let now = parts(&page.cells.read());
             for (i, (n, e)) in now.iter().zip(&eager).enumerate() {
                 let listed = &n.as_ref().unwrap().1;
@@ -969,7 +1054,7 @@ mod tests {
                     assert!(listed.is_none(), "{i}");
                 }
             }
-            page.complete_flags_of(&model, Need::PICKLISTS, 0..50);
+            page.complete_flags_of(&model, Need::PICKLISTS, 0..50).unwrap();
             assert_eq!(
                 parts(&page.cells.read()).iter().map(|n| n.as_ref().unwrap().1.clone()).collect::<Vec<_>>(),
                 eager.iter().map(|e| e.as_ref().unwrap().1.clone()).collect::<Vec<_>>()

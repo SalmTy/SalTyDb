@@ -710,6 +710,17 @@ pub(super) fn sandbox_view(
     }
 }
 
+/// The model a request of another node reads: as its sandbox shows it, if it
+/// names one. (Asked for once the node is known to serve the cube's reads: a
+/// sandbox lies over the cells as they are when it is looked through.)
+fn seen_model(
+    db: &Arc<Database>,
+    model: Arc<saltydb_core::Model>,
+    sandbox: Option<(String, String, u64)>,
+) -> Result<Arc<saltydb_core::Model>> {
+    sandbox.map_or(Ok(model), |sandbox| db.routed(|| sandbox_view(db, sandbox)))
+}
+
 /// The node whose vote a consensus message carries.
 fn voter(msg: &Msg) -> Option<NodeId> {
     let vote = match msg {
@@ -985,20 +996,14 @@ pub(super) fn answer(cluster: &Cluster, msg: Msg, to: NodeId) -> Result<Msg> {
             }
             // (Routed: the cells' rules may read cubes led by other nodes.)
             let cells = pin.run(|| {
-                db.routed(|| match sandbox {
-                    None => model.read_many(c, &refs),
-                    Some(sandbox) => {
-                        let view = sandbox_view(&db, sandbox)?;
-                        let c = view.cube(&cube)?;
-                        // (Together, as outside a sandbox: totals of one
-                        // request are summed as a slice, not each alone.)
-                        view.read_many(c, &refs)
-                    }
-                })
+                let seen = seen_model(&db, model.clone(), sandbox)?;
+                // (Together, also in a sandbox: totals of one request are
+                // summed as a slice, not each alone.)
+                db.routed(|| seen.read_many(seen.cube(&cube)?, &refs))
             })?;
             Msg::CellsAt { cells, positions: db.positions_read(&pin) }
         }
-        Msg::ReadTotal { db, cube, coords, totals, telling, catalog } => {
+        Msg::ReadTotal { db, cube, coords, totals, telling, sandbox, catalog } => {
             let db = cluster.database(&db)?;
             db.await_catalog(catalog)?;
             let pin = saltydb_core::ReadPin::default();
@@ -1007,6 +1012,8 @@ pub(super) fn answer(cluster: &Cluster, msg: Msg, to: NodeId) -> Result<Msg> {
             if !db.leads(c) || !pin.run(|| db.serves_reads(c)) {
                 return Ok(cluster.not_led(db.name(), c.shard()));
             }
+            let model = pin.run(|| seen_model(&db, model.clone(), sandbox))?;
+            let c = model.cube(&cube)?;
             let dims = model.cube_dimensions(c)?;
             if coords.len() != dims.len() || totals.len() != dims.len() {
                 return Err(Error::WrongArity { expected: dims.len(), got: coords.len().min(totals.len()) });
@@ -1031,7 +1038,7 @@ pub(super) fn answer(cluster: &Cluster, msg: Msg, to: NodeId) -> Result<Msg> {
             let cell = pin.run(|| db.routed(|| saltydb_core::rules::read_total(&model, c, &coords, &totals)))?;
             Msg::CellsAt { cells: vec![cell], positions: db.positions_read(&pin) }
         }
-        Msg::ReadCellsTelling { db, cube, coords, catalog } => {
+        Msg::ReadCellsTelling { db, cube, coords, sandbox, catalog } => {
             let db = cluster.database(&db)?;
             db.await_catalog(catalog)?;
             let pin = saltydb_core::ReadPin::default();
@@ -1040,6 +1047,8 @@ pub(super) fn answer(cluster: &Cluster, msg: Msg, to: NodeId) -> Result<Msg> {
             if !db.leads(c) || !pin.run(|| db.serves_reads(c)) {
                 return Ok(cluster.not_led(db.name(), c.shard()));
             }
+            let model = pin.run(|| seen_model(&db, model.clone(), sandbox))?;
+            let c = model.cube(&cube)?;
             let told = pin.run(|| db.routed(|| saltydb_core::rules::read_telling(&model, c, &coords.refs())))?;
             let undefined = told.iter().enumerate().filter(|(_, (_, none))| *none).map(|(i, _)| i as u32).collect();
             let cells = told.into_iter().map(|(v, _)| v).collect();
@@ -1064,19 +1073,18 @@ pub(super) fn answer(cluster: &Cluster, msg: Msg, to: NodeId) -> Result<Msg> {
             });
             let db = cluster.database(&db)?;
             db.await_catalog(catalog)?;
-            let mut model = match sandbox {
-                Some(sandbox) => sandbox_view(&db, sandbox)?,
-                None => db.model(),
-            };
+            let query = mdx::parse_query(&text)?;
+            let mut model = db.model();
+            let pin = saltydb_core::ReadPin::default();
+            let cube = model.cube(&query.cube.cube)?;
+            if !db.leads(cube) || !pin.run(|| db.serves_reads(cube)) {
+                return Ok(cluster.not_led(db.name(), cube.shard()));
+            }
+            model = pin.run(|| seen_model(&db, model.clone(), sandbox))?;
             if !session_subsets.is_empty() {
                 model = Arc::new(model.with_session_subsets(&session_subsets));
             }
-            let query = mdx::parse_query(&text)?;
             let cube = model.cube(&query.cube.cube)?.clone();
-            let pin = saltydb_core::ReadPin::default();
-            if !db.leads(&cube) || !pin.run(|| db.serves_reads(&cube)) {
-                return Ok(cluster.not_led(db.name(), cube.shard()));
-            }
             let opts = MdxOptions {
                 strict_names,
                 conceal_unknown_members: crate::config::security(&db).hide_unknown_members,

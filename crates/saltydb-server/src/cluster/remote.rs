@@ -41,8 +41,8 @@ impl Remote for Cluster {
         database: &str,
         shard: u32,
         cube: &str,
-        coords: &[ElementId],
-        totals: &saltydb_core::rules::Totals,
+        (coords, totals): (&[ElementId], &saltydb_core::rules::Totals),
+        through: Option<(String, String, u64)>,
     ) -> Result<CellValue> {
         let catalog = self.catalog_seen(database);
         let msg = || Msg::ReadTotal {
@@ -51,6 +51,7 @@ impl Remote for Cluster {
             coords: coords.to_vec(),
             totals: totals.iter().map(|t| t.as_ref().map(|t| t.parts())).collect(),
             telling: false,
+            sandbox: through.clone(),
             catalog,
         };
         self.route(database, Some(shard), true, &msg(), msg, |m| match m {
@@ -67,8 +68,8 @@ impl Remote for Cluster {
         database: &str,
         shard: u32,
         cube: &str,
-        coords: &[ElementId],
-        totals: &saltydb_core::rules::Totals,
+        (coords, totals): (&[ElementId], &saltydb_core::rules::Totals),
+        through: Option<(String, String, u64)>,
     ) -> Result<(CellValue, bool)> {
         let catalog = self.catalog_seen(database);
         let msg = || Msg::ReadTotal {
@@ -77,6 +78,7 @@ impl Remote for Cluster {
             coords: coords.to_vec(),
             totals: totals.iter().map(|t| t.as_ref().map(|t| t.parts())).collect(),
             telling: true,
+            sandbox: through.clone(),
             catalog,
         };
         self.route(database, Some(shard), true, &msg(), msg, |m| match m {
@@ -94,9 +96,16 @@ impl Remote for Cluster {
         shard: u32,
         cube: &str,
         coords: Places,
+        through: Option<(String, String, u64)>,
     ) -> Result<Vec<(CellValue, bool)>> {
         let catalog = self.catalog_seen(database);
-        let msg = || Msg::ReadCellsTelling { db: database.into(), cube: cube.into(), coords: coords.clone(), catalog };
+        let msg = || Msg::ReadCellsTelling {
+            db: database.into(),
+            cube: cube.into(),
+            coords: coords.clone(),
+            sandbox: through.clone(),
+            catalog,
+        };
         self.route(database, Some(shard), true, &msg(), msg, |m| match m {
             Msg::CellsToldAt { cells, undefined, positions } => {
                 self.saw_positions(database, &positions);

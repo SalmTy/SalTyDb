@@ -2100,6 +2100,7 @@ fn an_answer_holds_no_more_cells_than_were_asked_for() {
         coords: vec![0, 1],
         totals: vec![Some(saltydb_core::rules::Total::met(&[2, 3], &[(0, 1.0), (1, -2.0)]).parts()), None],
         telling: false,
+        sandbox: None,
         catalog: 0,
     };
     assert_eq!(total.most_cells(), 1);
@@ -2138,17 +2139,26 @@ fn the_messages_of_wire_version_4_are_told_apart() {
     let (db, cube) = (|| "P".to_string(), || "C".to_string());
     let coords = || Places::of(&[vec![0 as ElementId, 1]]).unwrap();
     let totals = || vec![Some(saltydb_core::rules::Total::met(&[2, 3], &[(0, 1.0), (1, -2.0)]).parts()), None];
-    let total =
-        |telling| Msg::ReadTotal { db: db(), cube: cube(), coords: vec![0, 1], totals: totals(), telling, catalog: 7 };
+    let through = || Some(("u".to_string(), "Plan".to_string(), 3));
+    let total = |telling| Msg::ReadTotal {
+        db: db(),
+        cube: cube(),
+        coords: vec![0, 1],
+        totals: totals(),
+        telling,
+        sandbox: through(),
+        catalog: 7,
+    };
     let cells = || vec![CellValue::Number(1.5)];
+    let told = Msg::ReadCellsTelling { db: db(), cube: cube(), coords: coords(), sandbox: through(), catalog: 7 };
     let messages = [
         (
             Msg::ReadCells { db: db(), cube: cube(), coords: coords(), sandbox: None, catalog: 7 },
             "db cube coords sandbox catalog",
         ),
-        (Msg::ReadCellsTelling { db: db(), cube: cube(), coords: coords(), catalog: 7 }, "db cube coords catalog"),
-        (total(false), "db cube coords totals telling catalog"),
-        (total(true), "db cube coords totals telling catalog"),
+        (told, "db cube coords sandbox catalog"),
+        (total(false), "db cube coords totals telling sandbox catalog"),
+        (total(true), "db cube coords totals telling sandbox catalog"),
         (Msg::CellsAt { cells: cells(), positions: vec![(1, 2)] }, "cells positions"),
         (Msg::CellsToldAt { cells: cells(), undefined: vec![0], positions: vec![(1, 2)] }, "cells undefined positions"),
     ];

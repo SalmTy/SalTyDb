@@ -1949,7 +1949,24 @@ impl Cube {
         // (The version is published under the cells' lock: it is the
         // version of the cells copied.)
         let b = base.store.read();
-        (Arc::new(b.store.clone()), base.data_version())
+        let Some(under) = &base.base else { return (Arc::new(b.store.clone()), base.data_version()) };
+        // A transaction's copy: its own writes over the cube's cells. (Its
+        // store is empty: read through a sandbox, a cube a change set had
+        // written had no cells but the sandbox's.)
+        let mut store = under.store.read().store.clone();
+        store.mark_written();
+        for (k, n) in b.overlay.numbers() {
+            store.set_number(k, n);
+        }
+        for (k, text) in b.overlay.texts() {
+            store.set_text(k, text);
+        }
+        (Arc::new(store), base.data_version())
+    }
+
+    /// The transaction's copy a sandbox's overlay lies over, if any.
+    fn copy_beneath(&self) -> Option<&Arc<Cube>> {
+        self.sandbox_state.as_ref().and(self.base.as_ref()).filter(|c| c.is_private())
     }
 
     /// A sandbox's overlay: a private copy of `base` that reads `cells`
@@ -1975,6 +1992,15 @@ impl Cube {
     /// any other cube): held by a reader who may ask later.
     pub fn sandbox_state(&self) -> Option<&crate::sandbox::ChangesAsOf> {
         self.sandbox_state.as_ref()
+    }
+
+    /// Whether both are a sandbox's overlays of the same cube that show the
+    /// same changed cells (of the sandbox, or of a copy it has gone on in).
+    pub(crate) fn same_overlay(&self, other: &Cube) -> bool {
+        let base = |c: &Cube| c.sandbox_state.as_ref().and(c.base.clone());
+        std::ptr::eq(self, other)
+            || base(self).zip(base(other)).is_some_and(|(a, b)| Arc::ptr_eq(&a, &b))
+                && Arc::ptr_eq(&self.overlay_cells(), &other.overlay_cells())
     }
 
     /// The cells written over the base, of a transaction's or a sandbox's
@@ -2007,14 +2033,15 @@ impl Cube {
     }
 
     /// Whether it is a private copy whose transaction cleared the cube: all its cells
-    /// are the transaction's.
+    /// are the transaction's. (This and the next two of a sandbox's overlay
+    /// over such a copy: as of the copy.)
     pub(crate) fn is_cleared(&self) -> bool {
-        self.cleared
+        self.cleared || self.copy_beneath().is_some_and(|c| c.is_cleared())
     }
 
     /// Whether it is one whose transaction added to cells of the cube.
     pub(crate) fn adds(&self) -> bool {
-        self.adds.load(Ordering::Relaxed)
+        self.adds.load(Ordering::Relaxed) || self.copy_beneath().is_some_and(|c| c.adds())
     }
 
     /// What the transaction has written to a cell of its copy.
@@ -2024,6 +2051,7 @@ impl Cube {
             Some(n) => Some(CellValue::Number(n)),
             None => cells.overlay.text(coords).map(|t| CellValue::String(t.to_string())),
         }
+        .or_else(|| self.copy_beneath()?.written(coords))
     }
 
     /// A cube with no cells of `of`'s name, dimensions, attribute

@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use super::eval::{CellResult, Coords};
 use super::format::format_number;
-use crate::{CellValue, ElementId};
+use crate::{CellValue, ElementId, Result};
 
 /// The bits of a cell's flags (see `Cells::raw_columns`).
 pub const NULL: u8 = 1;
@@ -596,19 +596,47 @@ impl Cells {
         self.set_format_id(i, id);
     }
 
-    /// Sets, for every cell with coordinates that no calculated member is
-    /// part of, whether a rule gives it, as `rule` says.
-    pub fn fill_rule_derived(&mut self, mut rule: impl FnMut(&[ElementId]) -> bool) {
-        for i in 0..self.len() {
-            if self.flags[i] & CALCULATED != 0 {
+    /// Whether a rule gives each cell, as `rule` says of blocks of those with
+    /// coordinates that no calculated member is part of (no, of the others).
+    pub fn ruled(&self, mut rule: impl FnMut(&[&[ElementId]]) -> Result<Vec<bool>>) -> Result<Vec<bool>> {
+        const BLOCK: usize = 1 << 16;
+        let mut ruled = vec![false; self.len()];
+        let mut from = 0;
+        while from < self.len() {
+            let to = self.len().min(from + BLOCK);
+            let asked = |i: &usize| self.flags[*i] & CALCULATED == 0;
+            let (at, cells): (Vec<usize>, Vec<&[ElementId]>) =
+                (from..to).filter(asked).filter_map(|i| Some((i, self.coords(i)?))).unzip();
+            for (i, ruled_there) in at.into_iter().zip(rule(&cells)?) {
+                ruled[i] = ruled_there;
+            }
+            from = to;
+        }
+        Ok(ruled)
+    }
+
+    /// Takes in what [`Cells::ruled`] told.
+    pub fn set_ruled(&mut self, ruled: &[bool]) {
+        for i in 0..self.len().min(ruled.len()) {
+            if self.flags[i] & CALCULATED != 0 || self.coords(i).is_none() {
                 continue;
             }
-            let Some(coords) = self.coords(i) else { continue };
-            if rule(coords) {
-                self.flags[i] |= RULE_DERIVED;
-            } else {
-                self.flags[i] &= !RULE_DERIVED;
+            match ruled[i] {
+                true => self.flags[i] |= RULE_DERIVED,
+                false => self.flags[i] &= !RULE_DERIVED,
             }
+        }
+    }
+
+    /// The cells' marks (read-only, a rule's, ...), to go back to.
+    pub fn marks(&self) -> Vec<u8> {
+        self.flags.clone()
+    }
+
+    /// Goes back to marks taken of these cells.
+    pub fn set_marks(&mut self, marks: Vec<u8>) {
+        if marks.len() == self.flags.len() {
+            self.flags = marks;
         }
     }
 
@@ -1003,7 +1031,8 @@ mod tests {
         // rules.
         let lists: Vec<_> = (0..50).map(|i| cells.at(i).picklist).collect();
         assert!(lists.iter().any(Option::is_some));
-        cells.fill_rule_derived(|k| k[0] % 2 == 0);
+        let ruled = cells.ruled(|ks| Ok(ks.iter().map(|k| k[0] % 2 == 0).collect())).unwrap();
+        cells.set_ruled(&ruled);
         for i in 0..50 {
             let c = cells.at(i);
             assert_eq!(c.picklist, lists[i]);

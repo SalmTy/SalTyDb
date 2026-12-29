@@ -714,7 +714,14 @@ SalTyDB extensions (TM1 rejects these, OData 4.01 defines them):
   shard: send the group to a node that holds it (`saltydb.ClusterStatus`), or read after the group.
   A right that rests on such a cell is refused the same way, without the cube's name: no write is
   taken, and no cell shown or hidden, by a right that is not known. Where every node keeps a copy
-  of every shard (`Replicas` no fewer than the nodes) nothing is refused so. In a sandbox, on a
+  of every shard (`Replicas` no fewer than the nodes) nothing is refused so. Read through a sandbox,
+  a cube the sandbox had changed before the group, and that the group has changed nothing of, is
+  read as any other the group has not changed: cells whose rules read cubes of other nodes go by the
+  sandbox there too. A sandbox lies over the group's own writes to the data beneath it.
+
+  What a cellset leaves for its first reader (`RuleDerived`, `Updateable`, the picklists) is not
+  kept where it could not be worked out: a group refused for it, or a `503` or `500` because another
+  node did not answer, leaves it to the next reader. In a sandbox, on a
   node that keeps no copy, the `Updateable` mark of a cell changed in the sandbox (`0x10`) goes by an
   empty base, in a group and outside one.
 

@@ -561,6 +561,30 @@ pub(crate) fn total_without_rules(
     Ok(CellValue::Number(sum.value()))
 }
 
+/// [`total_without_rules`] of cells read elsewhere: those of the members asked
+/// for in blocks, not a round trip each.
+pub(crate) fn total_of_blocks(
+    dims: &[Arc<Dimension>],
+    coords: &[ElementId],
+    totals: &Totals,
+    read: impl Fn(&[&[ElementId]]) -> Result<Vec<CellValue>>,
+) -> Result<CellValue> {
+    // (Gone through twice: to note the cells, and to add them up.)
+    let mut places = crate::places::Places::with_capacity(dims.len(), 0);
+    total_without_rules(dims, coords, totals, |k| {
+        places.push(k)?;
+        Ok(CellValue::Number(0.0))
+    })?;
+    let mut values = Vec::with_capacity(places.len());
+    for block in places.refs().chunks(ELSEWHERE_BLOCK) {
+        values.extend(read(block)?);
+    }
+    let mut values = values.into_iter();
+    total_without_rules(dims, coords, totals, |_| {
+        values.next().ok_or_else(|| Error::Remote("remote read returned no value".into()))
+    })
+}
+
 /// A cell of the statement's own cube read from it: at the statement's
 /// totals (see [`read_total`]) but for the positions the reference
 /// `replaced`.

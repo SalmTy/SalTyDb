@@ -108,9 +108,22 @@ pub struct Model {
     /// (the database's `Security.AdminUser`, set when it publishes a
     /// model). A model of no database has none.
     pub(crate) admin_user: String,
+    /// The sandbox the model is seen through (see [`crate::sandbox::Sandbox::view`]):
+    /// what is read of it on another node is read through that sandbox there.
+    /// `None`: the cells are the database's own.
+    pub(crate) through: Option<Arc<SandboxAt>>,
 }
 
+/// A sandbox as another node is told it: its owner, its name, and the
+/// revision seen here.
+pub type SandboxAt = (String, String, u64);
+
 impl Model {
+    /// The sandbox the model is seen through, for another node.
+    pub(crate) fn seen_through(&self) -> Option<SandboxAt> {
+        self.through.as_deref().cloned()
+    }
+
     /// Takes the database's settings the engine reads from its model.
     pub(crate) fn set_engine(&mut self, config: &crate::config::DatabaseConfig) {
         let engine = &config.engine;
@@ -630,7 +643,7 @@ impl Model {
         let Some(compiled) = compiled else { return Ok(vec![false; cells.len()]) };
         let dims = self.cube_dims(cube)?;
         let c = compiled.as_ref().as_ref().expect("filtered to compiled rules");
-        cells.iter().map(|k| crate::rules::applies(self, cube, c, &dims, k)).collect()
+        crate::rules::applies_to_many(self, cube, c, &dims, cells).into_iter().collect()
     }
 
     /// A cell as it is stored, without the cube's rules: a total is the

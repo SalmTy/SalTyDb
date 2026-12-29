@@ -223,6 +223,8 @@ enum Msg {
         coords: Vec<ElementId>,
         totals: Vec<Option<saltydb_core::rules::TotalParts>>,
         telling: bool,
+        /// As in `ReadCells`.
+        sandbox: Option<(String, String, u64)>,
         /// The catalog position of the node asking: the node answering
         /// waits until its own catalog has reached it (0: not given).
         catalog: u64,
@@ -237,6 +239,7 @@ enum Msg {
         db: String,
         cube: String,
         coords: Places,
+        sandbox: Option<(String, String, u64)>,
         catalog: u64,
     },
     /// `undefined`: the places (in order) of the cells that rest on one

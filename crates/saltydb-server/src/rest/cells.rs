@@ -35,6 +35,8 @@ pub(crate) fn stream_cellset(
     }
     let (pick, total) = picked_cells(model, cs, &cell_opts)?;
     let total = total.unwrap_or(n);
+    let shown = pick.as_deref();
+    complete_ahead(model, cs, &cell_opts, page(&cell_opts, shown.map_or(n, <[usize]>::len)), shown.map(Pick::List))?;
     let rest = QueryOptions {
         expand: opts.expand.iter().filter(|e| !e.property.eq_ignore_ascii_case("Cells")).cloned().collect(),
         ..opts.clone()
@@ -199,6 +201,11 @@ pub(super) fn stream_cell_collection(
     // (A filter that cannot be worked out: the general form says why.)
     let (pick, total) = picked_cells(model, cs, opts).ok()?;
     let total = total.unwrap_or(n);
+    let shown = pick.as_deref();
+    let shows = page(opts, shown.map_or(n, <[usize]>::len));
+    if let Err(e) = complete_ahead(model, cs, opts, shows, shown.map(Pick::List)) {
+        return Some(e.into());
+    }
     let head = match wants_root_count(opts) {
         true => serde_json::to_vec(&json!({ "@odata.context": context, "@odata.count": total })).ok()?,
         false => serde_json::to_vec(&json!({ "@odata.context": context })).ok()?,
@@ -324,6 +331,7 @@ pub(super) fn partition(
         // Written straight from the cells.
         COMPACT_WRITTEN.with(|c| c.set(true));
     }
+    complete_ahead(model, cs, opts, (0, cells.len()), Some(Pick::Within(&cells)))?;
     let head = serde_json::to_vec(&json!({ "@odata.context": context }))
         .map_err(|e| Reply::error(500, "500", e.to_string()))?;
     let (cs, opts, model) = (cs.clone(), opts.clone(), model.clone());
@@ -401,10 +409,8 @@ pub(super) fn write_cells_picked(
         (None, _) => (0..CELL_PROPS.len()).filter(|i| cs.cell_properties.contains(&CELL_PROPS[*i])).collect(),
         _ => (0..CELL_PROPS.len()).collect(),
     };
-    // (What the query left out of its cells, where it is shown.)
-    let need =
-        chosen.iter().fold(crate::cellset::Need::NOTHING, |n, p| n.and(crate::cellset::Need::of(CELL_PROPS[*p])));
-    cs.complete_flags_of(model, need, (from..to).map(|k| pick.map_or(k, |p| p.at(k))));
+    // (Worked out before the answer began, but for a change since.)
+    complete_ahead(model, cs, opts, (from, to), pick).map_err(std::io::Error::other)?;
     // An entity whose key is not selected is identified by `@odata.id`.
     let with_id = !plain_metadata()
         && !compact
@@ -601,6 +607,40 @@ pub(super) fn write_cells_picked(
     Ok(())
 }
 
+/// Which cells of `n` a page shows.
+fn page(opts: &QueryOptions, n: usize) -> (usize, usize) {
+    let skip = opts.skip.unwrap_or(0);
+    let end = n.min(skip.saturating_add(opts.top.unwrap_or(usize::MAX)));
+    (skip.min(end), end)
+}
+
+/// Works out what the query left out of the cells `from..to` (of the picked
+/// ones) and `opts` shows: before an answer that is written as it is sent
+/// begins, so that what another node does not answer refuses it.
+fn complete_ahead(
+    model: &Model,
+    cs: &Cellset,
+    opts: &QueryOptions,
+    (from, to): (usize, usize),
+    pick: Option<Pick<'_>>,
+) -> saltydb_core::Result<()> {
+    let need = Cellset::selects_lazy(opts.select.as_deref(), &cs.cell_properties);
+    cs.complete_flags_of(model, need, (from..to).map(|k| pick.map_or(k, |p| p.at(k))))
+}
+
+/// [`complete_ahead`] of the cells a list of them shows; nothing to do for a
+/// list of anything else.
+pub(super) fn complete_listed(model: &Model, items: &[Node], opts: &QueryOptions) -> R<()> {
+    let Some(Node::Cell(cs, _)) = items.first() else { return Ok(()) };
+    let (from, to) = page(opts, items.len());
+    let at = |n: &Node| match n {
+        Node::Cell(_, i) => *i,
+        _ => usize::MAX,
+    };
+    let need = Cellset::selects_lazy(opts.select.as_deref(), &cs.cell_properties);
+    Ok(cs.complete_flags_of(model, need, items[from..to].iter().map(at))?)
+}
+
 /// Writes a cellset's cells (honoring `$skip` / `$top`), comma separated.
 fn write_cells(
     w: &mut dyn std::io::Write,
@@ -611,12 +651,11 @@ fn write_cells(
 ) -> std::io::Result<()> {
     let pick = pick.map(Pick::List);
     let n = pick.map_or_else(|| cs.cells.read().len(), Pick::len);
-    let skip = opts.skip.unwrap_or(0);
-    let end = n.min(skip.saturating_add(opts.top.unwrap_or(usize::MAX)));
+    let (skip, end) = page(opts, n);
     if opts.expand.is_empty() {
-        return write_cells_picked(w, model, cs, opts, skip.min(end), end, pick);
+        return write_cells_picked(w, model, cs, opts, skip, end, pick);
     }
-    for k in skip.min(end)..end {
+    for k in skip..end {
         if k > skip {
             w.write_all(b",")?;
         }

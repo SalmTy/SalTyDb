@@ -355,6 +355,20 @@ impl<'a> RuleFlags<'a> {
         Ok(Some(RuleFlags { model, cube, dims: model.cube_dimensions(cube)?, compiled }))
     }
 
+    /// Whether whether a rule gives a cell may be asked of other nodes.
+    pub fn elsewhere(&self) -> bool {
+        self.compiled.as_ref().as_ref().is_ok_and(|c| crate::rules::conditions_elsewhere(self.model, self.cube, c))
+    }
+
+    /// [`Self::at`] for many cells: what is asked of other nodes is asked for
+    /// together.
+    pub fn many(&self, cells: &[&[ElementId]]) -> Vec<Result<bool>> {
+        match self.compiled.as_ref() {
+            Ok(c) => crate::rules::applies_to_many(self.model, self.cube, c, &self.dims, cells),
+            Err(_) => cells.iter().map(|_| Ok(false)).collect(),
+        }
+    }
+
     /// Whether a rule gives the cell at `ids`.
     pub fn at(&self, ids: &[ElementId]) -> Result<bool> {
         match self.compiled.as_ref() {

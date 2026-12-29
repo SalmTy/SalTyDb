@@ -66,7 +66,7 @@ pub fn with_router<R>(router: &dyn CellRouter, f: impl FnOnce() -> R) -> R {
 }
 
 /// Whether a router serves this thread's `DB()` reads.
-pub(crate) fn is_routed() -> bool {
+pub fn is_routed() -> bool {
     ROUTER.with(|r| r.get()).is_some()
 }
 
@@ -224,10 +224,15 @@ pub(super) const PREFETCH_MIN_CELLS: usize = 4;
 /// uncacheable anyway), then the memo is filled and `f` runs again.
 /// Branches on remote values may still read a few cells one by one.
 pub(super) fn prefetch_remote<R>(r: &dyn CellRouter, model: &Model, f: impl Fn() -> R) -> R {
-    let outer = COLLECTING.with(|c| c.borrow().is_some());
-    if outer || REMOTE_MEMO.with(|m| m.borrow().is_none()) {
-        return f();
+    if !collecting() && remembering() {
+        read_ahead(r, model, &f);
     }
+    f()
+}
+
+/// The cells `f` reads of other nodes and that are not known yet, noted and
+/// fetched (see [`prefetch_remote`]): whether there were any and all came.
+fn read_ahead<R>(r: &dyn CellRouter, model: &Model, f: &impl Fn() -> R) -> bool {
     COLLECTING.with(|c| *c.borrow_mut() = Some(FxHashMap::default()));
     let _ = f();
     let wanted = COLLECTING.with(|c| c.borrow_mut().take()).unwrap_or_default();
@@ -266,6 +271,7 @@ pub(super) fn prefetch_remote<R>(r: &dyn CellRouter, model: &Model, f: impl Fn()
     } else {
         asks.iter().map(|(cube, coords)| ahead(cube, coords)).collect()
     };
+    let more = !answers.is_empty() && answers.iter().all(Option::is_some);
     REMOTE_MEMO.with(|m| {
         if let Some(m) = m.borrow_mut().as_mut() {
             for ((cube, coords), values) in asks.iter().zip(answers) {
@@ -276,7 +282,61 @@ pub(super) fn prefetch_remote<R>(r: &dyn CellRouter, model: &Model, f: impl Fn()
             }
         }
     });
-    f()
+    more
+}
+
+/// Cells of another node asked for in one request, at most.
+pub(super) const ELSEWHERE_BLOCK: usize = 1 << 16;
+
+/// How often what a block of conditions reads next is asked for together: one
+/// condition within another, each of a cell of another node, takes two.
+const CONDITIONS_DEEP: usize = 4;
+
+/// Whether what the rules of `cube` hold a cell by is asked of other nodes: a
+/// statement may leave a cell to what is stored, and the rules read a cube
+/// that is not here.
+pub(crate) fn conditions_elsewhere(model: &Model, cube: &Cube, compiled: &Compiled) -> bool {
+    is_routed()
+        && compiled.statements.iter().any(|s| s.passes)
+        && routed(|r| r.is_some_and(|r| reaches_remote(r, model, cube, compiled)))
+}
+
+/// [`applies`] for many cells of a cube: the cells of other nodes that the
+/// rules' conditions read are asked for together. (Each was a round trip.)
+pub(crate) fn applies_to_many(
+    model: &Model,
+    cube: &Cube,
+    compiled: &Compiled,
+    dims: &[Arc<Dimension>],
+    cells: &[&[ElementId]],
+) -> Vec<Result<bool>> {
+    // (Once a node did not answer, it is not waited for again for each cell
+    // that is left.)
+    let each = |cells: &[&[ElementId]]| -> Vec<Result<bool>> {
+        let mut gone: Option<Error> = None;
+        let one = |k: &&[ElementId]| match gone.as_ref().and_then(crate::unreached::same) {
+            Some(e) => Err(e),
+            None => applies(model, cube, compiled, dims, k).inspect_err(|e| gone = crate::unreached::same(e)),
+        };
+        cells.iter().map(one).collect()
+    };
+    if cells.len() < PREFETCH_MIN_CELLS || collecting() || !conditions_elsewhere(model, cube, compiled) {
+        return each(cells);
+    }
+    let block = |cells: &[&[ElementId]]| {
+        routed(|r| {
+            if let Some(r) = r {
+                // (What a condition reads may depend on what another one gave.)
+                let _ = (0..CONDITIONS_DEEP).all(|_| read_ahead(r, model, &|| each(cells)));
+            }
+        });
+        each(cells)
+    };
+    let all = || cells.chunks(ELSEWHERE_BLOCK).flat_map(block).collect();
+    match remembering() {
+        true => all(),
+        false => with_remote_memo(all),
+    }
 }
 
 /// Whether remote cells are being noted, not read (see `prefetch_remote`).

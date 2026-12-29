@@ -51,7 +51,7 @@ use crate::config::{DatabaseConfig, ExecutorMode, SyncMode};
 use crate::cube::{is_attribute_object_name, is_data_cube, CellKind, Cube, ATTRIBUTES_PREFIX};
 use crate::dimension::{AttrValue, AttributeKind, Dimension, ElementId, ElementType};
 use crate::executor::ShardExecutor;
-use crate::model::{ElementSpec, Model};
+use crate::model::{ElementSpec, Model, SandboxAt};
 use crate::name::{validate_name, NameKey};
 use crate::numa;
 use crate::ops::{CellWrite, LockTarget, Op};
@@ -154,15 +154,16 @@ pub trait Remote: Send + Sync {
     fn read_cells(&self, database: &str, shard: u32, cube: &str, coords: Places) -> Result<Vec<CellValue>>;
     /// Reads cells of a cube for a right, from the leader of its shard:
     /// each value, and whether it rests on a cell that has none (see
-    /// [`crate::rules::read_telling`]).
+    /// [`crate::rules::read_telling`]). `through`: as a sandbox shows them.
     fn read_cells_telling(
         &self,
         database: &str,
         shard: u32,
         cube: &str,
         coords: Places,
+        through: Option<SandboxAt>,
     ) -> Result<Vec<(CellValue, bool)>> {
-        let _ = (database, shard, coords);
+        let _ = (database, shard, coords, through);
         Err(Error::invalid(format!("cells of '{cube}' are read for a right on the node that leads the cube's shard")))
     }
     /// Reads cells of a cube as a sandbox (owner, name, and the revision
@@ -173,7 +174,7 @@ pub trait Remote: Send + Sync {
         shard: u32,
         cube: &str,
         coords: Places,
-        sandbox: (String, String, u64),
+        sandbox: SandboxAt,
     ) -> Result<Vec<CellValue>> {
         let _ = (database, shard, coords, sandbox);
         Err(Error::invalid(format!(
@@ -182,16 +183,16 @@ pub trait Remote: Send + Sync {
     }
     /// Reads a cell of a cube at totals made for a query (see
     /// `rules::read_total`) from the leader of its shard: the cube's rules
-    /// are applied where its cells are.
+    /// are applied where its cells are. `through`: as a sandbox shows it.
     fn read_total(
         &self,
         database: &str,
         shard: u32,
         cube: &str,
-        coords: &[ElementId],
-        totals: &crate::rules::Totals,
+        at: (&[ElementId], &crate::rules::Totals),
+        through: Option<SandboxAt>,
     ) -> Result<CellValue> {
-        let _ = (database, shard, coords, totals);
+        let _ = (database, shard, at, through);
         Err(Error::invalid(format!("a total of '{cube}' is read on the node that leads the cube's shard")))
     }
     /// As `read_total`, for a right: whether the cell rests on one that has
@@ -201,10 +202,10 @@ pub trait Remote: Send + Sync {
         database: &str,
         shard: u32,
         cube: &str,
-        coords: &[ElementId],
-        totals: &crate::rules::Totals,
+        at: (&[ElementId], &crate::rules::Totals),
+        through: Option<SandboxAt>,
     ) -> Result<(CellValue, bool)> {
-        let _ = (database, shard, coords, totals);
+        let _ = (database, shard, at, through);
         Err(Error::invalid(format!("a total of '{cube}' is read on the node that leads the cube's shard")))
     }
     /// Whether this node serves reads of a shard (it leads the shard group).
@@ -348,7 +349,7 @@ impl crate::mdx::CellSource for Database {
         coords: &[ElementId],
         totals: &crate::rules::Totals,
     ) -> Result<CellValue> {
-        self.routed(|| self.total_at(model, cube, coords, totals))
+        self.routed(|| self.total_at(model, cube, coords, totals, model.seen_through()))
     }
 
     fn read_cells_ref(&self, model: &Model, cube: &Cube, coords: &[&[ElementId]]) -> Result<Vec<CellValue>> {
@@ -1259,14 +1260,18 @@ impl Database {
         if self.serves_reads(cube) {
             return model.read_many(cube, &coords.refs());
         }
-        self.read_remote(cube, coords)
+        self.read_remote(cube, coords, model.seen_through())
     }
 
     /// Reads cells of a cube this node does not serve the reads of from the
-    /// node that does, one value per place.
-    fn read_remote(&self, cube: &Cube, coords: Places) -> Result<Vec<CellValue>> {
-        self.ask_remote(cube, coords, |remote, coords| {
-            remote.read_cells(self.name(), cube.shard(), cube.name(), coords)
+    /// node that does, one value per place; `through` a sandbox, as it shows
+    /// them there: the cube's own changed cells and those its rules read, on
+    /// whichever node they are. (Without it a cell whose rule read a cube the
+    /// sandbox had changed, on another node, was that of the base.)
+    fn read_remote(&self, cube: &Cube, coords: Places, through: Option<SandboxAt>) -> Result<Vec<CellValue>> {
+        self.ask_remote(cube, coords, |remote, coords| match through {
+            None => remote.read_cells(self.name(), cube.shard(), cube.name(), coords),
+            Some(sandbox) => remote.read_cells_in_sandbox(self.name(), cube.shard(), cube.name(), coords, sandbox),
         })
     }
 
@@ -1294,7 +1299,7 @@ impl Database {
     pub fn read_one(&self, model: &Model, cube: &Cube, coords: &[ElementId]) -> Result<CellValue> {
         let mut read = match self.serves_reads(cube) {
             true => model.read_many(cube, std::slice::from_ref(&coords))?,
-            false => self.read_remote(cube, Places::one(coords))?,
+            false => self.read_remote(cube, Places::one(coords), model.seen_through())?,
         };
         read.pop().ok_or_else(|| Error::Remote("remote read returned no value".into()))
     }
@@ -1307,11 +1312,14 @@ impl Database {
         cube: &Cube,
         coords: &[ElementId],
         totals: &crate::rules::Totals,
+        through: Option<SandboxAt>,
     ) -> Result<CellValue> {
         if self.serves_reads(cube) {
             return crate::rules::read_total(model, cube, coords, totals);
         }
-        self.remote_total(cube, |remote| remote.read_total(self.name(), cube.shard(), cube.name(), coords, totals))
+        self.remote_total(cube, |remote| {
+            remote.read_total(self.name(), cube.shard(), cube.name(), (coords, totals), through)
+        })
     }
 
     /// Reads a total from the node that serves the cube's reads.
@@ -1320,29 +1328,6 @@ impl Database {
         self.refuse_if_unfinished(cube.shard())?;
         self.remote_reads.fetch_add(1, Ordering::Relaxed);
         read(&*remote)
-    }
-
-    /// Reads cells of a cube this node does not serve as a sandbox shows
-    /// them: from the node that leads the cube's shard, which has the
-    /// cube's cells for the sandbox to lie over.
-    pub fn read_remote_in_sandbox(
-        &self,
-        cube: &Cube,
-        coords: Places,
-        sandbox: &crate::sandbox::Sandbox,
-    ) -> Result<Vec<CellValue>> {
-        let Some(remote) = self.remote.read().clone() else {
-            return Err(Error::invalid("no other node to read from"));
-        };
-        self.refuse_if_unfinished(cube.shard())?;
-        self.remote_reads.fetch_add(1, Ordering::Relaxed);
-        remote.read_cells_in_sandbox(
-            self.name(),
-            cube.shard(),
-            cube.name(),
-            coords,
-            (sandbox.owner.clone(), sandbox.name.clone(), sandbox.revision()),
-        )
     }
 
     /// Round trips this database has made to read cells from other nodes.

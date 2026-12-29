@@ -82,16 +82,26 @@ impl<D: std::ops::Deref<Target = Database> + Sync> RunReads<D> {
     /// nothing of it, nor of what its rules read: cubes, and dimensions their
     /// functions name (a rate kept as an attribute: a run that had set it was
     /// given the cell by the rate of before).
-    fn as_others_see_it(&self, model: &Model, cube: &Cube) -> bool {
-        if cube.is_private() || self.reshaped(model, cube) || self.other_rules(model, cube) {
-            return false;
+    ///
+    /// `Some`: with the sandbox to read it through there, if any (the run may
+    /// have written into it, but into none of those cubes).
+    fn as_others_see_it(&self, model: &Model, cube: &Cube) -> Option<Option<SandboxAt>> {
+        let base = self.of.base.read().clone();
+        // (As the sandbox was before the run.)
+        let base = match model.seen_through().and_then(|(owner, name, _)| base.sandbox(&owner, &name)) {
+            Some(sandbox) => sandbox.view(&base),
+            None => base,
+        };
+        let through = base.seen_through();
+        let same = !cube.is_private() || base.cube(cube.name()).is_ok_and(|then| cube.same_overlay(then));
+        if !same || self.reshaped(model, cube) || self.other_rules(model, cube) {
+            return None;
         }
         if model.cube_rules(cube).is_none() {
-            return true;
+            return Some(through);
         }
-        let base = self.of.base.read().clone();
         let untouched = |name: &str| match (model.cube(name), base.cube(name)) {
-            (Ok(now), Ok(then)) => Arc::ptr_eq(now, then) && !self.other_rules(model, now),
+            (Ok(now), Ok(then)) => (Arc::ptr_eq(now, then) || now.same_overlay(then)) && !self.other_rules(model, now),
             (Err(_), Err(_)) => true,
             _ => false,
         };
@@ -101,12 +111,13 @@ impl<D: std::ops::Deref<Target = Database> + Sync> RunReads<D> {
             _ => false,
         };
         let shaped = |name: &str| model.cube(name).map_or(true, |c| c.dimensions().iter().all(|d| unchanged(d)));
-        match crate::rules::cubes_and_dimensions_reached(model, cube) {
+        let all = match crate::rules::cubes_and_dimensions_reached(model, cube) {
             Some((cubes, dims)) => {
                 cubes.iter().all(|name| untouched(name) && shaped(name)) && dims.iter().all(|d| unchanged(d))
             }
             None => model.cubes().all(|c| untouched(c.name())) && model.dimensions().all(|d| unchanged(d.name())),
-        }
+        };
+        all.then_some(through)
     }
 
     /// Whether the run has set the cube's rules.
@@ -169,7 +180,7 @@ impl<D: std::ops::Deref<Target = Database> + Sync> RunReads<D> {
             });
         }
         if !asked.is_empty() {
-            for (i, v) in asked.into_iter().zip(self.db.read_remote(cube, places)?) {
+            for (i, v) in asked.into_iter().zip(self.db.read_remote(cube, places, None)?) {
                 read[i] = v;
             }
         }
@@ -188,8 +199,8 @@ impl<D: std::ops::Deref<Target = Database> + Sync> RunReads<D> {
         if self.here(cube) {
             return model.read_many(cube, coords);
         }
-        if self.as_others_see_it(model, cube) {
-            return self.db.read_remote(cube, Places::of(coords)?);
+        if let Some(through) = self.as_others_see_it(model, cube) {
+            return self.db.read_remote(cube, Places::of(coords)?, through);
         }
         if self.db.shards.is_local(cube.shard()) {
             self.catch_up(cube)?;
@@ -202,8 +213,8 @@ impl<D: std::ops::Deref<Target = Database> + Sync> RunReads<D> {
     /// one that has no value (see `rules::read_telling`).
     fn telling(&self, model: &Model, cube: &Cube, coords: Places) -> Result<Vec<(CellValue, bool)>> {
         if !self.here(cube) {
-            if self.as_others_see_it(model, cube) {
-                return crate::rules::CellRouter::read_telling(&*self.db, model, cube, coords);
+            if let Some(through) = self.as_others_see_it(model, cube) {
+                return self.db.cells_telling(model, cube, coords, through);
             }
             if !self.db.shards.is_local(cube.shard()) {
                 // (Stored cells: they rest on nothing.)
@@ -225,15 +236,15 @@ impl<D: std::ops::Deref<Target = Database> + Sync> RunReads<D> {
         totals: &crate::rules::Totals,
     ) -> Result<CellValue> {
         if !self.here(cube) {
-            if self.as_others_see_it(model, cube) {
-                return self.db.total_at(model, cube, coords, totals);
+            if let Some(through) = self.as_others_see_it(model, cube) {
+                return self.db.total_at(model, cube, coords, totals, through);
             }
             if !self.db.shards.is_local(cube.shard()) {
                 // (The members' cells put together, each as `cell` does.)
                 return match model.cube_rules(cube) {
                     None => {
                         let dims = model.cube_dims(cube)?;
-                        crate::rules::total_without_rules(&dims, coords, totals, |k| self.cell(model, cube, k))
+                        crate::rules::total_of_blocks(&dims, coords, totals, |ks| self.many(model, cube, ks))
                     }
                     Some(_) => Err(self.elsewhere(cube)),
                 };
@@ -252,8 +263,8 @@ impl<D: std::ops::Deref<Target = Database> + Sync> RunReads<D> {
         totals: &crate::rules::Totals,
     ) -> Result<(CellValue, bool)> {
         if !self.here(cube) {
-            if self.as_others_see_it(model, cube) {
-                return crate::rules::CellRouter::read_total_telling(&*self.db, model, cube, coords, totals);
+            if let Some(through) = self.as_others_see_it(model, cube) {
+                return self.db.total_telling(model, cube, coords, totals, through);
             }
             if !self.db.shards.is_local(cube.shard()) {
                 // (The sum of stored cells: it rests on nothing.)
@@ -262,6 +273,28 @@ impl<D: std::ops::Deref<Target = Database> + Sync> RunReads<D> {
             self.catch_up(cube)?;
         }
         crate::rules::read_total_telling(model, cube, coords, totals)
+    }
+
+    /// The model as `sandbox` shows it, for the run. A sandbox's overlays
+    /// read the cells beneath them as they are when they are made: this node's
+    /// copies of those come up to their leaders before. (Made first, they went
+    /// on showing what the copies had been, also once those had come up: a
+    /// write acknowledged through this node a moment before was not there.)
+    pub fn through(&self, model: &Arc<Model>, sandbox: &crate::sandbox::Sandbox) -> Arc<Model> {
+        let cubes = sandbox.cubes();
+        // (A copy that does not come up in time is an error of the cluster,
+        // written down: it ends the run or the change set.)
+        let up = |base: &Cube| {
+            self.db.config.sharding.role.is_some()
+                && self.db.shards.is_local(base.shard())
+                && (self.here(base) || self.catch_up(base).is_ok())
+        };
+        let up: Vec<&String> = cubes.iter().filter(|name| model.cube(name).is_ok_and(|c| up(c))).collect();
+        let seen = sandbox.view(model);
+        let mut caught_up = self.of.caught_up.lock();
+        caught_up.extend(up.iter().filter_map(|n| seen.cube(n).ok()).filter(|c| c.is_private()).map(|c| c.instance()));
+        drop(caught_up);
+        seen
     }
 
     /// Makes sure that every cell of `cube` can be read here: this node
@@ -314,7 +347,7 @@ impl<D: std::ops::Deref<Target = Database> + Sync> RunReads<D> {
     fn catch_up_within(&self, cube: &Cube, limit: Duration) -> Result<()> {
         let (db, shard) = (&*self.db, cube.shard());
         // (No cell is asked for, but how far the leader is.)
-        db.read_remote(cube, Places::with_capacity(cube.dimensions().len(), 0))?;
+        db.read_remote(cube, Places::with_capacity(cube.dimensions().len(), 0), None)?;
         let _waiting = crate::cancel::waiting_for(|| format!("this node's copy of shard {shard} to catch up"));
         let deadline = std::time::Instant::now() + limit;
         while db.visible_lsn(shard) < db.seen_lsn(shard) {
@@ -384,7 +417,7 @@ impl<D: std::ops::Deref<Target = Database> + Sync> crate::rules::CellRouter for 
             }
             // (One that others read as the run does is asked of its leader
             // where the copy here takes longer.)
-            if !self.as_others_see_it(model, cube) {
+            if self.as_others_see_it(model, cube).is_none() {
                 self.catch_up(cube)?;
             } else if let Err(e) = crate::unreached::apart(|| self.catch_up_within(cube, SHORT_WAIT)) {
                 if matches!(e, Error::Cancelled) {

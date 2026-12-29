@@ -73,28 +73,29 @@ impl Remote for Noted {
         shard: u32,
         cube: &str,
         coords: Places,
+        through: Option<SandboxAt>,
     ) -> Result<Vec<(CellValue, bool)>> {
-        noted(self.0.read_cells_telling(database, shard, cube, coords))
+        noted(self.0.read_cells_telling(database, shard, cube, coords, through))
     }
     fn read_total(
         &self,
         database: &str,
         shard: u32,
         cube: &str,
-        coords: &[ElementId],
-        totals: &crate::rules::Totals,
+        at: (&[ElementId], &crate::rules::Totals),
+        through: Option<SandboxAt>,
     ) -> Result<CellValue> {
-        noted(self.0.read_total(database, shard, cube, coords, totals))
+        noted(self.0.read_total(database, shard, cube, at, through))
     }
     fn read_total_telling(
         &self,
         database: &str,
         shard: u32,
         cube: &str,
-        coords: &[ElementId],
-        totals: &crate::rules::Totals,
+        at: (&[ElementId], &crate::rules::Totals),
+        through: Option<SandboxAt>,
     ) -> Result<(CellValue, bool)> {
-        noted(self.0.read_total_telling(database, shard, cube, coords, totals))
+        noted(self.0.read_total_telling(database, shard, cube, at, through))
     }
     fn read_cells_in_sandbox(
         &self,
@@ -102,7 +103,7 @@ impl Remote for Noted {
         shard: u32,
         cube: &str,
         coords: Places,
-        sandbox: (String, String, u64),
+        sandbox: SandboxAt,
     ) -> Result<Vec<CellValue>> {
         noted(self.0.read_cells_in_sandbox(database, shard, cube, coords, sandbox))
     }
