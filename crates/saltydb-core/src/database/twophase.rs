@@ -478,21 +478,11 @@ impl Database {
         let cubes: BTreeMap<u32, Vec<NameKey>> = shards.iter().map(|(s, writes)| (*s, cubes_of(writes))).collect();
         let mut answers: Vec<(u32, Result<RemoteExecuted>)> = Vec::with_capacity(shards.len());
         if together {
-            std::thread::scope(|s| {
-                let sent: Vec<_> = shards
-                    .into_iter()
-                    .map(|(shard, writes)| {
-                        let carried = crate::context::Carried::capture();
-                        let prepare = &prepare;
-                        (shard, s.spawn(move || carried.run(|| prepare(shard, writes))))
-                    })
-                    .collect();
-                for (shard, handle) in sent {
-                    let answer =
-                        handle.join().unwrap_or_else(|_| Err(Error::invalid("a shard's prepare ended in a panic")));
-                    answers.push((shard, answer));
-                }
-            });
+            let sent = crate::par::together(shards.into_iter().collect(), |(shard, writes)| prepare(shard, writes));
+            for (shard, answer) in cubes.keys().zip(sent) {
+                let ended = || Err(Error::invalid("a shard's prepare ended in a panic"));
+                answers.push((*shard, answer.unwrap_or_else(|_| ended())));
+            }
         } else {
             for (shard, writes) in shards {
                 let answer = prepare(shard, writes);
@@ -576,15 +566,8 @@ impl Database {
             }
         };
         let written: Vec<Option<(u32, u64)>> = if together {
-            std::thread::scope(|s| {
-                let sent = prepared.into_iter().map(|shard| {
-                    let carried = crate::context::Carried::capture();
-                    let commit = &commit;
-                    s.spawn(move || carried.run(|| commit(shard)))
-                });
-                let sent: Vec<_> = sent.collect();
-                sent.into_iter().map(|c| c.join().unwrap_or_else(|why| std::panic::resume_unwind(why))).collect()
-            })
+            let sent = crate::par::together(prepared, commit);
+            sent.into_iter().map(|c| c.unwrap_or_else(|why| std::panic::resume_unwind(why))).collect()
         } else {
             prepared.into_iter().map(commit).collect()
         };
@@ -945,6 +928,8 @@ mod tests {
         abort_lost: bool,
         /// The transactions the shards' writes were sent for.
         holders: Mutex<Vec<u64>>,
+        /// The threads the shards' prepares and commits were sent from.
+        threads: Mutex<Vec<(String, std::thread::ThreadId)>>,
     }
 
     /// Database `name` in `dir`, which does not sync its logs.
@@ -967,6 +952,7 @@ mod tests {
                 lost: Vec::new(),
                 abort_lost: false,
                 holders: Mutex::new(Vec::new()),
+                threads: Mutex::new(Vec::new()),
                 commit_takes: Duration::ZERO,
             }
         }
@@ -994,6 +980,9 @@ mod tests {
                 return Err(Error::LockTimeout("Sales".into()));
             }
             self.seen.lock().push(what.to_string());
+            if shard.is_some() {
+                self.threads.lock().push((what.into(), std::thread::current().id()));
+            }
             if what == "commit" {
                 std::thread::sleep(self.commit_takes);
             }
@@ -1101,6 +1090,32 @@ mod tests {
         let seen = remote.seen.lock().clone();
         assert_eq!(seen.iter().filter(|s| *s == "abort shard").count(), 2, "{seen:?}");
         assert!(!seen.iter().any(|s| s == "commit"), "{seen:?}");
+    }
+
+    /// A transaction over two shards makes no thread for each: whoever commits
+    /// it sends a prepare and a commit itself, and the others go from threads
+    /// that are kept. (Each of its four requests had a thread made for it. On a
+    /// machine whose processors were taken by something else a new thread began
+    /// after 50 ms, and such transactions went at 20 a second for 600 for as
+    /// long as that went on.)
+    #[test]
+    fn a_transaction_over_two_shards_makes_no_thread_for_each() {
+        const OF: usize = 100;
+        let (_dir, db, remote) = with_answers_lost("Threads", true);
+        for _ in 0..OF {
+            db.run_two_phase(Vec::new(), BTreeMap::from([(0u32, Vec::new()), (1u32, Vec::new())])).unwrap();
+        }
+        let sent = remote.threads.lock().clone();
+        for what in ["prepare", "commit"] {
+            let from: Vec<_> = sent.iter().filter(|(w, _)| w == what).map(|(_, id)| *id).collect();
+            let here = from.iter().filter(|id| **id == std::thread::current().id()).count();
+            assert_eq!(from.len(), OF * 2);
+            assert!(here >= OF, "{here} of {OF} transactions sent a {what} themselves");
+            // (Not none: a kept thread that has yet to come back to the pool
+            // is not there for the next.)
+            let threads = from.iter().collect::<std::collections::HashSet<_>>().len();
+            assert!(threads <= OF / 2, "{threads} threads for the {what}s of {OF} transactions");
+        }
     }
 
     /// The shards of a two-phase transaction prepare for the transaction

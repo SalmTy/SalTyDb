@@ -32,6 +32,10 @@ pub struct Pool {
     work: Condvar,
     /// Threads at most.
     most: usize,
+    /// While held, no new thread begins (tests: a machine whose processors
+    /// are all taken).
+    #[cfg(test)]
+    late: Mutex<()>,
 }
 
 #[derive(Default)]
@@ -45,7 +49,20 @@ struct State {
 
 impl Pool {
     pub(crate) fn new(most: usize) -> Pool {
-        Pool { state: Mutex::new(State::default()), work: Condvar::new(), most }
+        Pool {
+            state: Mutex::new(State::default()),
+            work: Condvar::new(),
+            most,
+            #[cfg(test)]
+            late: Mutex::new(()),
+        }
+    }
+
+    /// The threads that wait for other nodes (see [`together`]): none a scan
+    /// could have, as they do nothing but wait.
+    fn waiting() -> &'static Pool {
+        static POOL: std::sync::OnceLock<Pool> = std::sync::OnceLock::new();
+        POOL.get_or_init(|| Pool::new(256))
     }
 
     /// The pool of the process: twice the processors at most, which is
@@ -78,6 +95,8 @@ impl Pool {
         drop(state);
         let spawned = spawn_or_return(job, |theirs| {
             std::thread::Builder::new().name("saltydb-part".into()).spawn(move || {
+                #[cfg(test)]
+                drop(self.late.lock());
                 let first = theirs.lock().take().expect("the thread's first part, taken once");
                 drop(theirs);
                 self.serve(first)
@@ -235,6 +254,96 @@ where
     Part(slot, PhantomData)
 }
 
+/// Does each of `work` with `f`, at the same time: requests to other nodes,
+/// which are waited for and take no processor. The caller does the first
+/// itself, threads that are kept do the others, and the caller does whatever
+/// none of them has begun once it is done with its own.
+///
+/// No thread is waited for to begin. On a machine whose processors are all
+/// taken a new one begins only after 50 ms and more, where one that waits is
+/// woken at once: with a thread made for each shard, a transaction over two
+/// took 100 ms for 3 for as long as something else was busy there.
+pub fn together<T: Send, R: Send>(work: Vec<T>, f: impl Fn(T) -> R + Sync) -> Vec<std::thread::Result<R>> {
+    together_in(Pool::waiting(), work, f)
+}
+
+/// [`together`] on the threads of `pool`.
+pub(crate) fn together_in<T: Send, R: Send>(
+    pool: &'static Pool,
+    work: Vec<T>,
+    f: impl Fn(T) -> R + Sync,
+) -> Vec<std::thread::Result<R>> {
+    /// The threads at the work now, and whether it is over: none begins then.
+    #[derive(Default)]
+    struct Helpers {
+        state: Mutex<(usize, bool)>,
+        none: Condvar,
+    }
+    /// Ends the work: waits for the threads at it, however the caller leaves.
+    struct Over<'a>(&'a Helpers);
+    impl Drop for Over<'_> {
+        fn drop(&mut self) {
+            let mut state = self.0.state.lock();
+            state.1 = true;
+            while state.0 > 0 {
+                self.0.none.wait(&mut state);
+            }
+        }
+    }
+    let of = work.len();
+    let results: Mutex<Vec<Option<std::thread::Result<R>>>> = Mutex::new((0..of).map(|_| None).collect());
+    let left = Mutex::new(work.into_iter().enumerate());
+    let next = || left.lock().next();
+    let one = |(i, part): (usize, T)| {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(part)));
+        results.lock()[i] = Some(result);
+    };
+    let rest = || {
+        while let Some(part) = next() {
+            one(part);
+        }
+    };
+    let first = next();
+    let helpers = Arc::new(Helpers::default());
+    {
+        let _over = Over(&helpers);
+        let rest: &(dyn Fn() + Sync) = &rest;
+        // SAFETY: a thread calls `rest` only between counting itself in, which
+        // it does only while the work is not over, and counting itself out.
+        // `_over` says that it is over and waits until none is counted before
+        // what `rest` borrows is let go of, also where the caller unwinds. A
+        // thread that begins later touches nothing but `helpers`, its own.
+        let rest_of_others = unsafe { std::mem::transmute::<&(dyn Fn() + Sync), &'static (dyn Fn() + Sync)>(rest) };
+        for _ in 1..of {
+            let (helpers, carried) = (helpers.clone(), crate::context::Carried::capture());
+            let job = Box::new(move || {
+                {
+                    let mut state = helpers.state.lock();
+                    if state.1 {
+                        return;
+                    }
+                    state.0 += 1;
+                }
+                // (No panic comes out of it: each part's is its result.)
+                carried.run(rest_of_others);
+                let mut state = helpers.state.lock();
+                state.0 -= 1;
+                if state.0 == 0 {
+                    helpers.none.notify_all();
+                }
+            });
+            if pool.submit(job).is_err() {
+                break;
+            }
+        }
+        if let Some(first) = first {
+            one(first);
+        }
+        rest();
+    }
+    results.into_inner().into_iter().map(|r| r.expect("every part is done")).collect()
+}
+
 /// A part started with [`spawn_thread`].
 pub enum Threaded<'scope, T> {
     Spawned(std::thread::ScopedJoinHandle<'scope, T>),
@@ -373,6 +482,53 @@ mod tests {
         // (The third part at least: a thread may be free again for a later one.)
         assert!(on.contains(&here));
         assert_eq!(inner, [6; 5]);
+    }
+
+    /// Requests to several nodes at once wait for no thread to begin: the
+    /// caller does those that none has, each once, and a thread that begins
+    /// later does none. (Each had a thread made for it that was waited for:
+    /// with the processors taken by something else a transaction over two
+    /// shards took 100 ms for 3.)
+    #[test]
+    fn work_done_together_waits_for_no_thread_to_begin() {
+        let pool = pool(8);
+        let late = pool.late.lock();
+        let (tell, told) = std::sync::mpsc::channel();
+        let caller = std::thread::spawn(move || {
+            let done = together_in(pool, vec![1, 2, 3], |n| (n * 2, std::thread::current().id()));
+            tell.send(done.into_iter().map(|r| r.unwrap()).collect::<Vec<_>>()).unwrap();
+        });
+        let done = told.recv_timeout(Duration::from_secs(60)).expect("a thread that has not begun was waited for");
+        let id = caller.thread().id();
+        assert_eq!(done, [(2, id), (4, id), (6, id)]);
+        caller.join().unwrap();
+        assert_eq!(pool.threads(), 2);
+        drop(late);
+        while pool.state.lock().idle < 2 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // With threads that wait: three at once, each of which waits for the
+        // others, on the caller's thread and those two.
+        let all = std::sync::Barrier::new(3);
+        let on = together_in(pool, vec![(); 3], |()| {
+            all.wait();
+            std::thread::current().id()
+        });
+        let on: std::collections::HashSet<_> = on.into_iter().map(|r| r.unwrap()).collect();
+        assert!(on.contains(&std::thread::current().id()));
+        assert_eq!((on.len(), pool.threads()), (3, 2));
+    }
+
+    /// The panic of one part is that part's result, on whichever thread, and
+    /// the others are done; nothing to do is nothing done.
+    #[test]
+    fn a_panic_of_work_done_together_is_that_parts_result() {
+        for most in [0, 4] {
+            let done = together_in(pool(most), (0..4).collect(), |n| if n % 2 == 0 { panic!("part {n}") } else { n });
+            let done: Vec<Option<i32>> = done.into_iter().map(|r| r.ok()).collect();
+            assert_eq!(done, [None, Some(1), None, Some(3)], "{most} threads");
+        }
+        assert!(together_in(pool(1), Vec::<u32>::new(), |n| n).is_empty());
     }
 
     /// A part's panic reaches whoever waits for it, and the scope when

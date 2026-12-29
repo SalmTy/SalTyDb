@@ -133,16 +133,8 @@ pub(super) fn prefetch_remote<R>(r: &dyn CellRouter, model: &Model, f: impl Fn()
     // block whose rules read three cubes of other nodes waited for three
     // round trips one after the other.)
     let answers: Vec<Option<Vec<CellValue>>> = if asks.len() > 1 {
-        std::thread::scope(|s| {
-            let sent: Vec<_> = asks
-                .iter()
-                .map(|(cube, coords)| {
-                    let carried = crate::context::Carried::capture();
-                    s.spawn(move || carried.run(|| ahead(cube, coords)))
-                })
-                .collect();
-            sent.into_iter().map(|h| h.join().ok().flatten()).collect()
-        })
+        let answers = crate::par::together(asks.iter().collect(), |(cube, coords)| ahead(cube, coords));
+        answers.into_iter().map(|a| a.ok().flatten()).collect()
     } else {
         asks.iter().map(|(cube, coords)| ahead(cube, coords)).collect()
     };
@@ -270,4 +262,59 @@ pub(super) static UNCACHEABLE: std::sync::atomic::AtomicU64 = std::sync::atomic:
 /// the data of other nodes changes unseen, and what the clock gives).
 pub(crate) fn cacheable(stamp: u64) -> bool {
     stamp < 1 << 62
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Database, DatabaseConfig, Op};
+
+    /// The cubes of other nodes, each asked for by the thread it is noted with.
+    struct Asked(parking_lot::Mutex<Vec<std::thread::ThreadId>>);
+
+    impl CellRouter for Asked {
+        fn read(&self, _: &Model, _: &Cube, _: &[ElementId]) -> Result<CellValue> {
+            self.0.lock().push(std::thread::current().id());
+            Ok(CellValue::Number(7.0))
+        }
+        fn local(&self, _: &Cube) -> bool {
+            false
+        }
+    }
+
+    /// Cells read ahead from two cubes of other nodes make no thread for each
+    /// cube: whoever reads asks for one itself, and a thread that is kept for
+    /// the other. (A thread made for each began after 50 ms and more on a
+    /// machine whose processors were taken.)
+    #[test]
+    fn cubes_read_ahead_make_no_thread_for_each() {
+        const OF: usize = 100;
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(DatabaseConfig::in_dir("Ahead", dir.path())).unwrap();
+        let mut ops: Vec<Op> = ["D", "M"].map(|d| Op::CreateDimension { name: d.into() }).into();
+        ops.extend(["A", "B"].map(|c| Op::CreateCube { name: c.into(), dimensions: vec!["D".into(), "M".into()] }));
+        db.execute(ops).unwrap();
+        let (model, router) = (db.model(), Asked(Default::default()));
+        let reads = || {
+            COLLECTING.with(|c| {
+                let mut wanted = c.borrow_mut();
+                let Some(wanted) = wanted.as_mut() else { return false };
+                ["A", "B"].iter().for_each(|cube| wanted.entry(cube.to_string()).or_default().push(vec![0, 0]));
+                true
+            })
+        };
+        for _ in 0..OF {
+            let known = with_remote_memo(|| {
+                assert!(!prefetch_remote(&router, &model, reads), "not run again once the cells are there");
+                REMOTE_MEMO.with(|m| m.borrow().as_ref().map(|m| m.values().cloned().collect::<Vec<_>>()))
+            });
+            assert_eq!(known, Some(vec![CellValue::Number(7.0); 2]));
+        }
+        let from = router.0.into_inner();
+        assert_eq!(from.len(), OF * 2);
+        let here = from.iter().filter(|id| **id == std::thread::current().id()).count();
+        assert!(here >= OF, "{here} of {OF} asked for a cube themselves");
+        let threads = from.iter().collect::<std::collections::HashSet<_>>().len();
+        assert!(threads <= OF / 2, "{threads} threads for {OF} reads");
+    }
 }
