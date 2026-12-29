@@ -255,6 +255,8 @@ enum Msg {
         db: String,
         cube: String,
         under: Vec<ElementId>,
+        /// As in `ReadCells`.
+        sandbox: Option<(String, String, u64)>,
         /// The catalog position of the node asking: the node answering
         /// waits until its own catalog has reached it (0: not given).
         catalog: u64,
@@ -400,6 +402,8 @@ pub use net::{Net, NetFactory};
 pub(crate) use number::check_folders;
 pub use number::Numbered;
 use number::{keep_one, refuse_data, NumberTold, Place, NO_NUMBER};
+#[cfg(test)]
+pub(crate) use serve::sandbox_view;
 pub use serve::start;
 use serve::*;
 #[cfg(feature = "test-support")]

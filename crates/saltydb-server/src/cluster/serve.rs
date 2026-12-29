@@ -693,7 +693,7 @@ pub(super) fn serve(
 
 /// The model as a sandbox shows it on this node, once the node has applied
 /// the changes the asking node saw (the sandbox's revision).
-pub(super) fn sandbox_view(
+pub(crate) fn sandbox_view(
     db: &Arc<Database>,
     (owner, name, revision): (String, String, u64),
 ) -> Result<Arc<saltydb_core::Model>> {
@@ -701,7 +701,7 @@ pub(super) fn sandbox_view(
     loop {
         let model = db.model();
         match model.sandbox(&owner, &name) {
-            Some(s) if s.revision() >= revision => return Ok(s.view(&model)),
+            Some(s) if s.revision() >= revision => return Ok(db.through(&model, s)),
             _ if Instant::now() >= deadline => {
                 return Err(io_err(format!("sandbox '{name}' is not up to date on this node")));
             }
@@ -718,7 +718,7 @@ fn seen_model(
     model: Arc<saltydb_core::Model>,
     sandbox: Option<(String, String, u64)>,
 ) -> Result<Arc<saltydb_core::Model>> {
-    sandbox.map_or(Ok(model), |sandbox| db.routed(|| sandbox_view(db, sandbox)))
+    sandbox.map_or(Ok(model), |sandbox| sandbox_view(db, sandbox))
 }
 
 /// The node whose vote a consensus message carries.
@@ -1054,7 +1054,7 @@ pub(super) fn answer(cluster: &Cluster, msg: Msg, to: NodeId) -> Result<Msg> {
             let cells = told.into_iter().map(|(v, _)| v).collect();
             Msg::CellsToldAt { cells, undefined, positions: db.positions_read(&pin) }
         }
-        Msg::LeafCells { db, cube, under, catalog } => {
+        Msg::LeafCells { db, cube, under, sandbox, catalog } => {
             let db = cluster.database(&db)?;
             db.await_catalog(catalog)?;
             let pin = saltydb_core::ReadPin::default();
@@ -1063,6 +1063,8 @@ pub(super) fn answer(cluster: &Cluster, msg: Msg, to: NodeId) -> Result<Msg> {
             if !db.leads(c) || !pin.run(|| db.serves_reads(c)) {
                 return Ok(cluster.not_led(db.name(), c.shard()));
             }
+            let model = pin.run(|| seen_model(&db, model.clone(), sandbox))?;
+            let c = model.cube(&cube)?;
             let leaves = pin.run(|| saltydb_core::spread::stored_leaves(&model, c, &under))?;
             let leaves = LeafCells::of(&leaves, c.dimensions().len())?;
             Msg::LeavesAt { leaves, positions: db.positions_read(&pin) }
@@ -1135,6 +1137,12 @@ pub(super) fn answer(cluster: &Cluster, msg: Msg, to: NodeId) -> Result<Msg> {
                 (Err(_), Some(why)) => return Ok(Msg::NotServed(why.clone())),
                 (result, _) => result?,
             };
+            // (Which of its cells the sandbox changed is known here, where the
+            // cells beneath it are.)
+            let mut result = result;
+            if let Some(changes) = model.cube(&result.cube)?.sandbox_state() {
+                changes.mark(&model.cube_dimensions(model.cube(&result.cube)?)?, &mut result.cells);
+            }
             Msg::Cellset(Box::new(WireCellset { positions: db.positions_read(&read), ..result.into() }))
         }
         Msg::LookFor { number, name, addresses, for_ms } => {

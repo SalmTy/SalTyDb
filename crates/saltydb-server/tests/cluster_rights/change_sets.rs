@@ -6,6 +6,9 @@
 
 use super::*;
 
+#[path = "sandboxes.rs"]
+mod sandboxes;
+
 /// What a change set changes before it reads.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum First {
@@ -302,8 +305,8 @@ fn sent(
     v["responses"].as_array().unwrap().iter().map(|r| (r["status"].as_u64().unwrap(), plain(&r["body"]))).collect()
 }
 
-/// The answers without the mark of a cell changed in the sandbox: it is of the
-/// base cells on the node, where it has none.
+/// The answers without the mark of a cell changed in the sandbox: after a
+/// change in a change set it is of the base cells on the node, where it has none.
 fn unmarked(mut answers: Vec<(u64, Value)>) -> Vec<(u64, Value)> {
     fn cells(v: &mut Value) {
         match v {
@@ -373,14 +376,21 @@ fn as_a_single_server(replicas: u32, how: Sent, sandbox: &str, changes: &[First]
             let mut all = first.requests();
             let before = all.len();
             all.extend(requests);
-            let want = unmarked(sent(&single.nodes[0], how, ADMIN, sandbox, &all).split_off(before));
+            let want = sent(&single.nodes[0], how, ADMIN, sandbox, &all).split_off(before);
             fresh(&single, first);
             if name.starts_with("Quay: cells") {
                 let lists = want[0].1["Cells"].as_array().unwrap().iter().filter(|c| c["HasPicklist"] == true).count();
                 assert_eq!(lists, 1, "a picklist is read: {}", brief(&want));
             }
             for (n, node) in cl.nodes.iter().enumerate() {
-                let got = unmarked(sent(node, how, ADMIN, sandbox, &all).split_off(before));
+                let mut got = sent(node, how, ADMIN, sandbox, &all).split_off(before);
+                let mut want = want.clone();
+                if how == Sent::Together
+                    && first != First::Nothing
+                    && rests.iter().any(|c| !cl.db(n).holds_shard(cl.shard(c)))
+                {
+                    (got, want) = (unmarked(got), unmarked(want));
+                }
                 if !got.iter().any(|(s, _)| *s == 503) {
                     fresh(&cl, first);
                 }
@@ -872,8 +882,10 @@ fn what_many_cells_rest_on_is_asked_for_together() {
         let cells = ("GET".to_string(), "$q/Cells?$select=RuleDerived".to_string(), Value::Null);
         let v = asked("a cellset read again", &[query("$select=ID"), cells.clone()], Sent::Apart);
         assert_eq!(ruled(&v["value"]), MANY / 2);
-        // (The query itself reads the inner conditions one by one.)
         let (_, path, body) = made("Nest", set);
+        let values = ("POST".to_string(), "ExecuteMDX?$expand=Cells($select=Value)".to_string(), body.clone());
+        let v = asked("the values of cells by one condition within another", &[values], Sent::Apart);
+        assert_eq!(v["Cells"].as_array().unwrap().iter().filter(|c| c["Value"] == 7).count(), MANY / 2);
         let id = node.call(ADMIN, "POST", &path, &body).1["ID"].as_str().unwrap().to_string();
         let again = [(cells.0, format!("Cellsets('{id}')/Cells?$select=RuleDerived"), cells.2)];
         let v = asked("one condition within another", &again, Sent::Apart);

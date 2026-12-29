@@ -31,6 +31,7 @@ use crate::dimension::{AttrValue, Dimension, ElementId};
 use crate::mdx::MemberFilter;
 use crate::model::Model;
 use crate::value::CellValue;
+use crate::Result;
 
 const ATTRIBUTE: &str = "Picklist";
 
@@ -61,8 +62,8 @@ pub fn has_sources(model: &Model, cube: &Cube) -> bool {
 
 /// The picklist values of a cell, if it has a picklist, as the user
 /// `filter` answers for may see them.
-pub fn picklist(model: &Model, cube: &Cube, coords: &[ElementId], filter: &dyn MemberFilter) -> Option<List> {
-    Sources::new(model, cube, filter)?.at(coords)
+pub fn picklist(model: &Model, cube: &Cube, coords: &[ElementId], filter: &dyn MemberFilter) -> Result<Option<List>> {
+    Sources::new(model, cube, filter).map_or(Ok(None), |s| s.at(coords))
 }
 
 /// Where the picklists of a cube's cells come from, found once for the
@@ -128,8 +129,20 @@ impl<'a> Sources<'a> {
         })
     }
 
-    /// The picklist values of the cell at `coords`, if it has a picklist.
-    pub fn at(&self, coords: &[ElementId]) -> Option<List> {
+    /// The picklist values of the cell at `coords`, if it has a picklist. An
+    /// error where what it goes by is on another node that did not answer:
+    /// the cell may have one. (It was shown as one without.)
+    pub fn at(&self, coords: &[ElementId]) -> Result<Option<List>> {
+        if !crate::rules::is_routed() {
+            return Ok(self.list_at(coords));
+        }
+        match crate::unreached::heard(|| self.list_at(coords)) {
+            (list, None) => Ok(list),
+            (_, Some(e)) => Err(e),
+        }
+    }
+
+    fn list_at(&self, coords: &[ElementId]) -> Option<List> {
         if let Some((pc, value)) = self.control {
             let mut k = Vec::with_capacity(coords.len() + 1);
             k.extend_from_slice(coords);
@@ -202,7 +215,7 @@ pub fn refuses(model: &Model, cube: &Cube, coords: &[ElementId], value: &CellVal
     if number == Some(0.0) || number.is_none() && text.is_empty() {
         return false;
     }
-    let list = Sources::of(model, cube, filter, false).and_then(|s| s.at(coords));
+    let list = Sources::of(model, cube, filter, false).and_then(|s| s.list_at(coords));
     list.is_some_and(|list| {
         !list.iter().any(|v| match number {
             Some(n) => v.trim().parse() == Ok(n),

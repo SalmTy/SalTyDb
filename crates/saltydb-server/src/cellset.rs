@@ -628,7 +628,8 @@ fn listed(
     rules: Option<&saltydb_core::mdx::RuleFlags<'_>>,
     coords: &[saltydb_core::ElementId],
 ) -> Option<saltydb_core::picklist::List> {
-    sources.at(coords).filter(|_| rules.is_none_or(|r| !r.at(coords).unwrap_or(false)))
+    // (What another node did not answer is heard of by who asks.)
+    sources.at(coords).ok().flatten().filter(|_| rules.is_none_or(|r| !r.at(coords).unwrap_or(false)))
 }
 
 /// Whether bit `i` of `bits` is set.

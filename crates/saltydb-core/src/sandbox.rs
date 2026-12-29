@@ -119,6 +119,9 @@ impl Clone for Sandbox {
 struct Seen {
     base_generation: u64,
     overlays: u64,
+    /// The cubes whose overlays are read at their leaders (see
+    /// [`Sandbox::view_over`]).
+    behind: Vec<NameKey>,
     /// (It holds no sandbox: the sandbox it is kept in would hold itself.)
     model: Arc<Model>,
 }
@@ -441,6 +444,15 @@ impl Sandbox {
     /// (and stay in the sandbox). The model given has no sandboxes: who
     /// looks one up asks the model read through.
     pub fn view(&self, model: &Arc<Model>) -> Arc<Model> {
+        self.view_over(model, |_| false)
+    }
+
+    /// [`Self::view`] on a node of a cluster: `behind` says of a cube, before
+    /// its cells are looked at, that this node has not all of them. What is
+    /// read of its overlay is then read at the cube's leader for as long as
+    /// the view is used, also once the copy here has come up: the overlay
+    /// lies over what the copy was.
+    pub(crate) fn view_over(&self, model: &Arc<Model>, behind: impl Fn(&Cube) -> bool) -> Arc<Model> {
         // (The overlays are brought up to date without the sandbox's lock:
         // its writers do not wait for a reader's overlay.)
         let state = self.contents();
@@ -449,8 +461,12 @@ impl Sandbox {
         }
         let mut overlays = Vec::with_capacity(state.cubes.len());
         let mut stamp = 0u64;
+        let mut late: Vec<NameKey> = Vec::new();
         for (key, changed) in &state.cubes {
             let Some(base) = model.cubes.get(key) else { continue };
+            if behind(base) {
+                late.push(key.clone());
+            }
             let (cube, s) = changed.overlay_over(base, model);
             stamp = stamp.max(s);
             overlays.push((key.clone(), cube));
@@ -460,14 +476,15 @@ impl Sandbox {
         drop(state);
         let mut seen = self.seen.lock();
         if let Some(s) = seen.as_ref() {
-            if s.base_generation == model.generation && s.overlays == stamp {
+            if s.base_generation == model.generation && s.overlays == stamp && s.behind == late {
                 return s.model.clone();
             }
         }
         let mut m = (**model).clone();
         m.generation = crate::database::scratch_generation();
         for (key, cube) in overlays {
-            m.cubes.insert(key, cube);
+            let elsewhere = late.contains(&key).then(|| cube.read_at_its_leader()).flatten();
+            m.cubes.insert(key, elsewhere.unwrap_or(cube));
         }
         // (The model is kept in this sandbox: with the sandboxes in it, each
         // one read held itself, and stayed with its cells and a whole model
@@ -477,7 +494,7 @@ impl Sandbox {
         // the sandbox too.)
         m.through = Some(Arc::new((self.owner.clone(), self.name.clone(), revision)));
         let m = Arc::new(m);
-        *seen = Some(Seen { base_generation: model.generation, overlays: stamp, model: m.clone() });
+        *seen = Some(Seen { base_generation: model.generation, overlays: stamp, behind: late, model: m.clone() });
         m
     }
 }

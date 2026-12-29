@@ -338,6 +338,7 @@ fn execute_query(
     // (A change set that has changed nothing yet asks as a request on its own
     // does, where the cells are not here.)
     let asks = target.as_deref().or_else(|| db.untouched());
+    let mut marked = false;
     let result = match (&target, &svc.cluster) {
         // MDX pushdown: the leader of the cube's shard materializes the cellset.
         (_, Some(cluster)) if asks.is_some_and(|t| !pin.run(|| t.serves_reads(&cube))) => {
@@ -350,6 +351,7 @@ fn execute_query(
                 Some((owner, name, revision))
             });
             let session_subsets = if database.is_none() { db.session_subsets() } else { Default::default() };
+            marked = true;
             t.refuse_if_unfinished(cube.shard()).and_then(|()| {
                 cluster.execute_mdx(t.name(), cube.shard(), text, opts_mdx, &model, identity, sandbox, session_subsets)
             })
@@ -405,9 +407,11 @@ fn execute_query(
     }
     // Read through a sandbox: the cells it changed are marked (`Updateable`
     // 0x10) by the first reader of that, as they are now. (None outside
-    // one.)
+    // one, nor where another node answered: it marked them.)
     let sandbox = match db.sandbox() {
-        Some(_) if database.is_none() => model.cube(&result.cube).ok().and_then(|c| c.sandbox_state().cloned()),
+        Some(_) if database.is_none() && !marked => {
+            model.cube(&result.cube).ok().and_then(|c| c.sandbox_state().cloned())
+        }
         _ => None,
     };
     let dimensions = model.cube(&result.cube).and_then(|c| model.cube_dimensions(c)).unwrap_or_default();

@@ -50,15 +50,9 @@ impl Backend for Sandboxed<'_> {
         match model.sandbox(&self.owner, &self.name) {
             Some(s) => {
                 // On a cluster, this node's copies of the cubes the sandbox
-                // lies over first take in what it has seen written (the
-                // overlays read their base as it is when they are made: a
-                // write made through this node a moment before showed
-                // through as the value before it).
+                // lies over first take in what it has seen written.
                 if let Some(db) = self.inner.database() {
-                    for base in s.cubes().iter().filter_map(|c| model.cube(c).ok()) {
-                        let _ = db.serves_reads(base);
-                    }
-                    return db.routed(|| s.view(&model));
+                    return db.through(&model, s);
                 }
                 match self.inner.reads() {
                     Some(reads) => reads.through(&model, s),
@@ -112,17 +106,47 @@ mod tests {
     use std::sync::Weak;
     use std::time::Duration;
 
-    /// A cluster of one node whose copy of the cells is behind: the entry
-    /// `late` is one its leader has, and is applied here a while after the
-    /// leader was asked how far it is.
-    struct Behind {
-        db: Weak<Database>,
-        late: Arc<parking_lot::Mutex<Option<Op>>>,
+    /// When the entry a [`Behind`] node lacks is applied there.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Comes {
+        /// A while after its leader was asked for cells, or how far it is.
+        OnceCellsAreAsked,
+        /// A while after it was asked whether the copy is up to date.
+        OnceLookedAt,
+        /// When the test applies it.
+        ByHand,
     }
 
-    fn apply(db: &Database, ops: &[Op]) -> saltydb_core::Result<u64> {
-        let (write, _accepted) = db.prepare_shard(0, ops, &Holder::default())?;
-        db.apply_shard_entry(0, db.applied_lsn(Some(0)) + 1, 1, &write, ops)?
+    /// A cluster of one node whose copy of the cells is behind: the entry
+    /// `late` is one its leader has.
+    struct Behind {
+        db: Weak<Database>,
+        late: Arc<parking_lot::Mutex<Option<(u32, Op)>>>,
+        comes: Comes,
+        /// How often cells were read at the leader through a sandbox.
+        asked: std::sync::atomic::AtomicUsize,
+    }
+
+    fn apply(db: &Database, shard: u32, ops: &[Op]) -> saltydb_core::Result<u64> {
+        let (write, _accepted) = db.prepare_shard(shard, ops, &Holder::default())?;
+        db.apply_shard_entry(shard, db.applied_lsn(Some(shard)) + 1, 1, &write, ops)?
+    }
+
+    impl Behind {
+        fn come_later(&self) {
+            let (db, late) = (self.db.upgrade().unwrap(), self.late.clone());
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                come(&db, &late);
+            });
+        }
+    }
+
+    fn come(db: &Database, late: &parking_lot::Mutex<Option<(u32, Op)>>) {
+        let mut late = late.lock();
+        if let Some((shard, op)) = late.take() {
+            apply(db, shard, &[op]).unwrap();
+        }
     }
 
     impl Remote for Behind {
@@ -134,31 +158,47 @@ mod tests {
             _: &Holder,
         ) -> saltydb_core::Result<RemoteExecuted> {
             let db = self.db.upgrade().unwrap();
-            if shard.is_some() {
-                return Ok(RemoteExecuted { lsn: apply(&db, &ops)?, catalog_lsn: 0 });
+            if let Some(shard) = shard {
+                return Ok(RemoteExecuted { lsn: apply(&db, shard, &ops)?, catalog_lsn: 0 });
             }
             let ops = db.prepare_catalog(ops)?;
             let lsn = db.apply_catalog_entry(db.last_lsn() + 1, 1, &ops)??;
             Ok(RemoteExecuted { lsn, catalog_lsn: lsn })
         }
-        fn read_cells(&self, _: &str, _: u32, _: &str, at: Places) -> saltydb_core::Result<Vec<CellValue>> {
+        fn read_cells(&self, _: &str, shard: u32, _: &str, at: Places) -> saltydb_core::Result<Vec<CellValue>> {
             let db = self.db.upgrade().unwrap();
-            db.saw_positions(&[(0, db.applied_lsn(Some(0)) + 1)]);
-            let late = self.late.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(100));
-                let mut late = late.lock();
-                if let Some(op) = late.take() {
-                    apply(&db, &[op]).unwrap();
-                }
-            });
+            if self.late.lock().as_ref().is_some_and(|(late, _)| *late == shard) {
+                db.saw_positions(&[(shard, db.applied_lsn(Some(shard)) + 1)]);
+                self.come_later();
+            }
             Ok(vec![CellValue::Number(0.0); at.len()])
+        }
+        /// (The leader has the entry: read once it is applied.)
+        fn read_cells_in_sandbox(
+            &self,
+            _: &str,
+            _: u32,
+            cube: &str,
+            at: Places,
+            (owner, name, _): (String, String, u64),
+        ) -> saltydb_core::Result<Vec<CellValue>> {
+            self.asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let db = self.db.upgrade().unwrap();
+            assert!(self.late.lock().is_none(), "the leader's cells are asked for before the test has them");
+            let model = db.model();
+            let seen = model.sandbox(&owner, &name).unwrap().view(&model);
+            seen.read_many(seen.cube(cube)?, &at.refs())
         }
         fn serves_reads(&self, _: &str, _: u32) -> bool {
             false
         }
-        fn leader_committed(&self, _: &str, _: u32) -> Option<u64> {
-            Some(if self.late.lock().is_some() { u64::MAX } else { 0 })
+        fn leader_committed(&self, _: &str, shard: u32) -> Option<u64> {
+            let late = self.late.lock().as_ref().is_some_and(|(late, _)| *late == shard);
+            if late && self.comes == Comes::OnceLookedAt {
+                self.come_later();
+            }
+            let applied = self.db.upgrade().unwrap().applied_lsn(Some(shard));
+            Some(applied + u64::from(late))
         }
         fn lock_cube(&self, _: &str, _: u32, _: &str, _: u64, _: Duration, _: Duration) -> saltydb_core::Result<u64> {
             Ok(0)
@@ -193,20 +233,28 @@ mod tests {
         }
     }
 
-    /// A change set reads through a sandbox the cells beneath it as its node's
-    /// copy has them once it has come up to the leader, however late that is:
-    /// the sandbox was laid over the copy as it was, and went on showing that.
-    #[test]
-    fn a_sandbox_is_looked_through_once_the_copy_beneath_has_come_up() {
+    /// A node with cubes Pier and Berth on two shards (Berth's leaves are ten
+    /// times Pier's), and a sandbox of ann's that has changed `a` of Pier to
+    /// 5; its copy of Pier has yet to take in the 9 written to `b`.
+    struct Node {
+        db: Arc<Database>,
+        remote: Arc<Behind>,
+        a: Vec<ElementId>,
+        b: Vec<ElementId>,
+        dir: tempfile::TempDir,
+    }
+
+    fn behind(comes: Comes) -> Node {
         let dir = tempfile::tempdir().unwrap();
         let mut c = saltydb_core::DatabaseConfig::in_dir("D", dir.path());
         c.storage.sync_mode = saltydb_core::config::SyncMode::Never;
-        c.sharding.shards = 1;
+        c.sharding.shards = 2;
         c.sharding.role = Some(saltydb_core::config::ClusterRole { catalog: true, follower_reads: true });
         let db = Database::open(c).unwrap();
-        db.place_shards(1, &[0].into_iter().collect());
+        db.place_shards(2, &[0, 1].into_iter().collect());
         let late = Arc::new(parking_lot::Mutex::new(None));
-        db.set_remote(Arc::new(Behind { db: Arc::downgrade(&db), late: late.clone() }));
+        let remote = Arc::new(Behind { db: Arc::downgrade(&db), late, comes, asked: Default::default() });
+        db.set_remote(remote.clone());
         let mut ops = Vec::new();
         for (d, names) in [("Row", &["a", "b"][..]), ("Unit", &["n"][..])] {
             ops.push(Op::CreateDimension { name: d.into() });
@@ -217,24 +265,99 @@ mod tests {
                 element_type: saltydb_core::ElementType::Numeric,
             }));
         }
-        ops.push(Op::CreateCube { name: "Pier".into(), dimensions: vec!["Row".into(), "Unit".into()] });
+        for cube in ["Pier", "Berth"] {
+            ops.push(Op::CreateCube { name: cube.into(), dimensions: vec!["Row".into(), "Unit".into()] });
+        }
         ops.push(Op::CreateSandbox { owner: "ann".into(), name: "Plan".into() });
         Database::execute(&db, ops).unwrap();
-        let at = |row: &str| db.model().resolve(db.model().cube("Pier").unwrap(), &[row.into(), "n".into()]).unwrap();
+        let rules = "['n'] = N: DB('Pier', !Row, !Unit) * 10;";
+        Database::execute(&db, vec![Op::SetRules { cube: "Berth".into(), rules: Some(rules.into()) }]).unwrap();
+        let model = db.model();
+        let at = |row: &str| model.resolve(model.cube("Pier").unwrap(), &[row.into(), "n".into()]).unwrap();
         let (a, b) = (at("a"), at("b"));
         let cell = |k: &[ElementId], v: f64| vec![CellWrite { coords: k.to_vec(), value: CellValue::Number(v) }];
-        let into = |k: &[ElementId], v| Op::SandboxWrite {
-            owner: "ann".into(),
-            name: "Plan".into(),
-            cube: "Pier".into(),
-            cells: cell(k, v),
-        };
-        Database::execute(&db, vec![into(&a, 5.0)]).unwrap();
-        *late.lock() = Some(Op::WriteCells { cube: "Pier".into(), cells: cell(&b, 9.0) });
-        let mut txn = db.begin();
+        let into =
+            Op::SandboxWrite { owner: "ann".into(), name: "Plan".into(), cube: "Pier".into(), cells: cell(&a, 5.0) };
+        Database::execute(&db, vec![into]).unwrap();
+        let shard = |cube: &str| model.cube(cube).unwrap().shard();
+        assert_ne!(shard("Pier"), shard("Berth"));
+        *remote.late.lock() = Some((shard("Pier"), Op::WriteCells { cube: "Pier".into(), cells: cell(&b, 9.0) }));
+        Node { db, remote, a, b, dir }
+    }
+
+    /// A change set reads through a sandbox the cells beneath it as its node's
+    /// copy has them once it has come up to the leader, however late that is:
+    /// the sandbox was laid over the copy as it was, and went on showing that.
+    #[test]
+    fn a_sandbox_is_looked_through_once_the_copy_beneath_has_come_up() {
+        let node = behind(Comes::OnceCellsAreAsked);
+        let mut txn = node.db.begin();
         let request = Sandboxed { inner: &mut txn, owner: "ann".into(), name: "Plan".into() };
         let model = request.model();
         let read = |k: &[ElementId]| request.read_cell(&model, model.cube("Pier").unwrap(), k).unwrap();
-        assert_eq!((read(&a), read(&b)), (CellValue::Number(5.0), CellValue::Number(9.0)));
+        assert_eq!((read(&node.a), read(&node.b)), (CellValue::Number(5.0), CellValue::Number(9.0)));
+    }
+
+    /// A request in a sandbox whose node's copy did not come up in the time it
+    /// is waited for, and does just after, reads what the leader has: the
+    /// sandbox lies over what the copy was, and that was shown once the copy was
+    /// found to be up. The cell itself and one whose rule reads it. The next
+    /// request reads them here.
+    #[test]
+    fn a_copy_that_comes_up_just_after_a_sandbox_was_laid_over_it_shows_nothing_old() {
+        let node = behind(Comes::ByHand);
+        let read = |cube: &str, late: bool| {
+            let mut db = node.db.clone();
+            let request = Sandboxed { inner: &mut db, owner: "ann".into(), name: "Plan".into() };
+            let model = request.model();
+            if late {
+                come(&node.db, &node.remote.late);
+            }
+            [&node.a, &node.b]
+                .map(|k| request.read_cell(&model, model.cube(cube).unwrap(), k).unwrap().as_number().unwrap())
+        };
+        let asked = || node.remote.asked.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(read("Pier", true), [5.0, 9.0]);
+        assert_eq!(asked(), 2);
+        assert_eq!((read("Pier", false), read("Berth", false)), ([5.0, 9.0], [50.0, 90.0]));
+        assert_eq!(asked(), 2, "a copy that is up is read here");
+        let node = behind(Comes::ByHand);
+        // (Looked through before, as by a change set: that view is not taken.)
+        let base = node.db.model();
+        let _before = base.sandbox("ann", "Plan").unwrap().view(&base);
+        let mut db = node.db.clone();
+        let request = Sandboxed { inner: &mut db, owner: "ann".into(), name: "Plan".into() };
+        let model = request.model();
+        come(&node.db, &node.remote.late);
+        let ruled = request.read_cell(&model, model.cube("Berth").unwrap(), &node.b).unwrap();
+        assert_eq!(ruled, CellValue::Number(90.0));
+        // As it is for a request another node asks this one, which leads the
+        // cube whose rule reads the other.
+        let node = behind(Comes::ByHand);
+        let model = crate::cluster::sandbox_view(&node.db, ("ann".into(), "Plan".into(), 0)).unwrap();
+        come(&node.db, &node.remote.late);
+        let ruled = node.db.routed(|| model.read_cell(model.cube("Berth").unwrap(), &node.b)).unwrap();
+        assert_eq!(ruled, CellValue::Number(90.0));
+    }
+
+    /// A process run in a sandbox sees a write made a moment before in a cube
+    /// that only a rule reads, where this node's copy of that cube has yet to
+    /// take it in as the run comes to it: the run laid the sandbox over the copy
+    /// first, and found the copy to be up after.
+    #[test]
+    fn a_run_in_a_sandbox_sees_a_write_of_a_moment_before_through_a_rule() {
+        let node = behind(Comes::OnceLookedAt);
+        let process = saltydb_core::ti::Process {
+            // (The first cell read is the one that was written.)
+            prolog: "x = CellGetN('Berth', 'b', 'n');\ny = CellGetN('Berth', 'a', 'n');\n\
+                     IF(x <> 90 % y <> 50);\nItemReject(NumberToString(x));\nProcessError;\nENDIF;"
+                .into(),
+            ..saltydb_core::ti::Process::new("Look")
+        };
+        let mut env = saltydb_ti::Env::new(node.dir.path().to_path_buf(), "ann");
+        env.sandbox = Some(("ann".into(), "Plan".into()));
+        let outcome = saltydb_ti::execute_definition(&node.db, &process, &[], &env).unwrap();
+        assert!(node.remote.late.lock().is_none(), "the copy came up as the run went on");
+        assert!(matches!(outcome.status, saltydb_ti::Status::CompletedSuccessfully), "{:?}", outcome.log);
     }
 }

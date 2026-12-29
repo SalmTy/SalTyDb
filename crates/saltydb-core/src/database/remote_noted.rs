@@ -122,4 +122,14 @@ impl Remote for Noted {
     fn leaf_cells(&self, database: &str, shard: u32, cube: &str, under: Vec<ElementId>) -> Result<LeafCells> {
         noted(self.0.leaf_cells(database, shard, cube, under))
     }
+    fn leaf_cells_in_sandbox(
+        &self,
+        database: &str,
+        shard: u32,
+        cube: &str,
+        under: Vec<ElementId>,
+        sandbox: SandboxAt,
+    ) -> Result<LeafCells> {
+        noted(self.0.leaf_cells_in_sandbox(database, shard, cube, under, sandbox))
+    }
 }

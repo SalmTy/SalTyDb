@@ -292,6 +292,12 @@ impl<D: std::ops::Deref<Target = Database> + Sync> RunReads<D> {
         let up: Vec<&String> = cubes.iter().filter(|name| model.cube(name).is_ok_and(|c| up(c))).collect();
         let seen = sandbox.view(model);
         let mut caught_up = self.of.caught_up.lock();
+        // (A run that writes into its sandbox and reads it in turn has an
+        // overlay a write: those of before are not kept. What is still in use
+        // is asked about again.)
+        if caught_up.len() > 1 << 12 {
+            caught_up.clear();
+        }
         caught_up.extend(up.iter().filter_map(|n| seen.cube(n).ok()).filter(|c| c.is_private()).map(|c| c.instance()));
         drop(caught_up);
         seen
@@ -457,13 +463,14 @@ impl<D: std::ops::Deref<Target = Database> + Sync> crate::spread::SpreadSource f
     fn leaves_many(&self, cube: &Cube, unders: &[&[ElementId]]) -> Result<Vec<Vec<(Vec<ElementId>, f64)>>> {
         let reads = &self.reads;
         if !reads.here(cube) {
-            // (The cells stored, whatever its rules are.)
-            if !cube.is_private() && !reads.reshaped(self.model, cube) {
-                return crate::spread::SpreadSource::leaves_many(
-                    &DatabaseSource { db: &reads.db, model: self.model },
-                    cube,
-                    unders,
-                );
+            // (The cells stored, whatever its rules are: but which of a
+            // sandbox's cells show goes by the rules, too.)
+            let through = match cube.is_private() {
+                false => (!reads.reshaped(self.model, cube)).then_some(None),
+                true => reads.as_others_see_it(self.model, cube),
+            };
+            if let Some(through) = through {
+                return unders.iter().map(|u| reads.db.leaves_elsewhere(cube, u, through.clone())).collect();
             }
             reads.whole(cube)?;
         }

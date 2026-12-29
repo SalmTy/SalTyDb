@@ -721,9 +721,10 @@ SalTyDB extensions (TM1 rejects these, OData 4.01 defines them):
 
   What a cellset leaves for its first reader (`RuleDerived`, `Updateable`, the picklists) is not
   kept where it could not be worked out: a group refused for it, or a `503` or `500` because another
-  node did not answer, leaves it to the next reader. In a sandbox, on a
-  node that keeps no copy, the `Updateable` mark of a cell changed in the sandbox (`0x10`) goes by an
-  empty base, in a group and outside one.
+  node did not answer, leaves it to the next reader. One thing is not a single server's: where the
+  group has changed something before a query it sends through a sandbox, on a node that keeps no copy
+  of the queried cube, the `Updateable` mark of a cell changed in the sandbox (`0x10`) goes by an
+  empty base. (Outside a group, and before a group's first change, it is right at every node.)
 
 ## Headers of answers
 
@@ -925,8 +926,9 @@ On a cluster a sandbox is known to every node (it is part of the catalog). A que
 sandbox may be sent to any node: it runs where the cube's cells are, with the sandbox as the
 asking node saw it. Single cell reads through a sandbox are answered from any node too: a
 node without the cube's cells asks the node that has them, which answers through its copy of
-the sandbox. Relative spreading inside a sandbox is answered by the node that leads the cube's
-shard; another node refuses it (`400`) instead of answering without the cells.
+the sandbox. So are values spread inside a sandbox, by every method: the cells the sandbox shows
+are what they are spread by, at every node. Where a node's own copy of a cube has not come up to
+its leader in half a second, a request through a sandbox reads that cube from the leader.
 
 **Processes inside a sandbox.** A process executed or debugged (`tm1.Debug`) with `!sandbox=<name>` (or the sandbox
 header) works in that sandbox: `CellGetN`/`CellGetS` and a view data source read the data as

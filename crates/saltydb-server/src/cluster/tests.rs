@@ -2106,7 +2106,7 @@ fn an_answer_holds_no_more_cells_than_were_asked_for() {
     assert_eq!(total.most_cells(), 1);
     assert_eq!(Msg::Ok.most_cells(), usize::MAX);
     assert_eq!(
-        Msg::LeafCells { db: "P".into(), cube: "C".into(), under: vec![0], catalog: 0 }.most_cells(),
+        Msg::LeafCells { db: "P".into(), cube: "C".into(), under: vec![0], sandbox: None, catalog: 0 }.most_cells(),
         usize::MAX
     );
     for places in [4, 5, 1000] {

@@ -250,7 +250,7 @@ impl Walk<'_> {
         };
         let elsewhere = routed(|r| match r {
             Some(r) if reaches_remote(r, self.model, self.cube, self.compiled) => {
-                let ask = || prefetch_remote(r, self.model, through);
+                let ask = || prefetch_remote(r, self.model, self.compiled, through);
                 Some(if remembering() { ask() } else { with_remote_memo(ask) })
             }
             _ => None,

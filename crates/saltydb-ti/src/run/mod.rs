@@ -1004,7 +1004,10 @@ impl<'db> Run<'db, '_> {
         let model = self.tx.model();
         match self.working() {
             Some((owner, name)) => match model.sandbox(owner, name) {
-                Some(s) => s.view(&model),
+                // (On a cluster this node's copies of the cubes the sandbox
+                // lies over come up first, also those that only rules read: a
+                // write acknowledged a moment before was not there.)
+                Some(s) => self.tx.run_reads().map_or_else(|| s.view(&model), |reads| reads.through(&model, s)),
                 None => model,
             },
             None => model,

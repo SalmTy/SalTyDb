@@ -22,7 +22,7 @@ pub fn read_many(
     if coords.len() >= PREFETCH_MIN_CELLS {
         let fetched = routed(|r| match r {
             Some(r) if reaches_remote(r, model, cube, compiled) => {
-                Some(prefetch_remote(r, model, || read_many_inner(model, cube, compiled, dims, coords)))
+                Some(prefetch_remote(r, model, compiled, || read_many_inner(model, cube, compiled, dims, coords)))
             }
             _ => None,
         });

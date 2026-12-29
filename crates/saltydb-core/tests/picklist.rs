@@ -82,7 +82,9 @@ fn picklists_from_attributes_and_control_cube() {
     let model = db.model();
     let cube = model.cube("C").unwrap();
     let sources = saltydb_core::picklist::Sources::new(&model, cube, &AllowAll).unwrap();
-    let at = |r: &str, m: &str| sources.at(&model.resolve(cube, &[r.into(), m.into()]).unwrap()).unwrap();
+    let at = |r: &str, m: &str| {
+        sources.at(&model.resolve(cube, &[r.into(), m.into()]).unwrap()).unwrap().expect("a picklist")
+    };
     for m in ["Status", "Owner", "Region"] {
         assert!(std::sync::Arc::ptr_eq(&at("A", m), &at("B", m)), "{m}");
     }

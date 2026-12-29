@@ -229,6 +229,20 @@ pub trait Remote: Send + Sync {
     /// Non-empty stored numeric leaves beneath a cell, from the shard leader
     /// (data spreading).
     fn leaf_cells(&self, database: &str, shard: u32, cube: &str, under: Vec<ElementId>) -> Result<LeafCells>;
+    /// [`Self::leaf_cells`] as a sandbox shows them.
+    fn leaf_cells_in_sandbox(
+        &self,
+        database: &str,
+        shard: u32,
+        cube: &str,
+        under: Vec<ElementId>,
+        sandbox: SandboxAt,
+    ) -> Result<LeafCells> {
+        let _ = (database, shard, under, sandbox);
+        Err(Error::invalid(format!(
+            "the leaves of '{cube}' in a sandbox are read on the node that leads the cube's shard"
+        )))
+    }
 }
 
 /// Spreading reads through a database: local when this node serves the
@@ -240,17 +254,16 @@ pub struct DatabaseSource<'a> {
 
 impl crate::spread::SpreadSource for DatabaseSource<'_> {
     fn value(&self, cube: &Cube, coords: &[ElementId]) -> Result<f64> {
-        let v = self.db.read_one(self.model, cube, coords)?;
+        // (Its rules may read cubes of other nodes: read from the copies here,
+        // a total was spread by what those are not.)
+        let v = self.db.routed(|| self.db.read_one(self.model, cube, coords))?;
         Ok(v.as_number().unwrap_or(0.0))
     }
 
     fn leaves(&self, cube: &Cube, under: &[ElementId]) -> Result<Vec<(Vec<ElementId>, f64)>> {
-        match self.db.remote.read().clone() {
-            Some(r) if !self.db.serves_reads(cube) => {
-                self.db.refuse_if_unfinished(cube.shard())?;
-                r.leaf_cells(self.db.name(), cube.shard(), cube.name(), under.to_vec())?.into_pairs_of(under.len())
-            }
-            _ => crate::spread::stored_leaves(self.model, cube, under),
+        match self.db.serves_reads(cube) {
+            true => crate::spread::stored_leaves(self.model, cube, under),
+            false => self.db.leaves_elsewhere(cube, under, self.model.seen_through()),
         }
     }
 
@@ -262,7 +275,8 @@ impl crate::spread::SpreadSource for DatabaseSource<'_> {
         if cells.is_empty() {
             return Ok(Vec::new());
         }
-        let read = self.db.read_cells(self.model, cube, Places::of(cells)?)?;
+        let places = Places::of(cells)?;
+        let read = self.db.routed(|| self.db.read_cells(self.model, cube, places))?;
         Ok(read.into_iter().map(|v| v.as_number().unwrap_or(0.0)).collect())
     }
 
@@ -271,17 +285,9 @@ impl crate::spread::SpreadSource for DatabaseSource<'_> {
     }
 
     fn leaves_many(&self, cube: &Cube, unders: &[&[ElementId]]) -> Result<Vec<Vec<(Vec<ElementId>, f64)>>> {
-        match self.db.remote.read().clone() {
-            Some(r) if !self.db.serves_reads(cube) => {
-                self.db.refuse_if_unfinished(cube.shard())?;
-                unders
-                    .iter()
-                    .map(|u| {
-                        r.leaf_cells(self.db.name(), cube.shard(), cube.name(), u.to_vec())?.into_pairs_of(u.len())
-                    })
-                    .collect()
-            }
-            _ => crate::spread::stored_leaves_many(self.model, cube, unders),
+        match self.db.serves_reads(cube) {
+            true => crate::spread::stored_leaves_many(self.model, cube, unders),
+            false => unders.iter().map(|u| self.db.leaves_elsewhere(cube, u, self.model.seen_through())).collect(),
         }
     }
 }
@@ -1342,6 +1348,9 @@ impl Database {
             return true;
         }
         let Some(r) = self.remote.read().clone() else { return true };
+        if cube.is_behind() {
+            return false;
+        }
         let shard = cube.shard();
         let decide = || {
             // A two-phase commit of this node on the shard that got no

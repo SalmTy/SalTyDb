@@ -33,7 +33,7 @@ use super::*;
 ///   answered `CellsToldAt`), and a cell at totals made for a query
 ///   (`ReadTotal`, answered `CellsAt`, or `CellsToldAt` where it is read
 ///   for a right), both with the sandbox they are read through, as
-///   `ReadCells` had it.
+///   `ReadCells` had it, and so the leaves beneath a cell (`LeafCells`).
 ///
 ///   Not a message, but a reason of its own to keep the nodes of releases
 ///   before it out: what a new cube of attributes gives the groups is worked

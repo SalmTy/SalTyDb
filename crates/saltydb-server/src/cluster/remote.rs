@@ -307,8 +307,38 @@ impl Remote for Cluster {
     }
 
     fn leaf_cells(&self, database: &str, shard: u32, cube: &str, under: Vec<ElementId>) -> Result<LeafCells> {
+        self.leaves_from(database, shard, cube, under, None)
+    }
+
+    fn leaf_cells_in_sandbox(
+        &self,
+        database: &str,
+        shard: u32,
+        cube: &str,
+        under: Vec<ElementId>,
+        sandbox: (String, String, u64),
+    ) -> Result<LeafCells> {
+        self.leaves_from(database, shard, cube, under, Some(sandbox))
+    }
+}
+
+impl Cluster {
+    fn leaves_from(
+        &self,
+        database: &str,
+        shard: u32,
+        cube: &str,
+        under: Vec<ElementId>,
+        sandbox: Option<(String, String, u64)>,
+    ) -> Result<LeafCells> {
         let catalog = self.catalog_seen(database);
-        let msg = || Msg::LeafCells { db: database.into(), cube: cube.into(), under: under.clone(), catalog };
+        let msg = || Msg::LeafCells {
+            db: database.into(),
+            cube: cube.into(),
+            under: under.clone(),
+            sandbox: sandbox.clone(),
+            catalog,
+        };
         self.route(database, Some(shard), true, &msg(), msg, |m| match m {
             Msg::LeavesAt { leaves, positions } => {
                 self.saw_positions(database, &positions);

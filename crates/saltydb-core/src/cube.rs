@@ -120,6 +120,10 @@ pub struct Cube {
     /// Of a sandbox's overlay: which cells the sandbox changed, for a
     /// reader who asks once the overlay may be gone.
     sandbox_state: Option<crate::sandbox::ChangesAsOf>,
+    /// Of a sandbox's overlay: made while this node's copy of the cells beneath
+    /// was behind their leader (or there was none): read there, also once the
+    /// copy has come up.
+    behind: bool,
     /// A background thread is storing the cells under a new element order.
     relaying: Arc<std::sync::atomic::AtomicBool>,
     /// What the last rule kernel over this cube worked out, for the next
@@ -740,6 +744,7 @@ impl Cube {
             merging: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             layout_checked: Arc::new(Mutex::new(Vec::new())),
             sandbox_state: None,
+            behind: false,
             relaying: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             kernel_cells: Mutex::new(None),
             kernel_held: std::sync::atomic::AtomicBool::new(false),
@@ -1986,6 +1991,20 @@ impl Cube {
         }
         c.sandbox_state = Some(state);
         Arc::new(c)
+    }
+
+    /// A sandbox's overlay as one that is read where the cube's leader is, over
+    /// whatever cells it lies here (see `Database::through`).
+    pub(crate) fn read_at_its_leader(&self) -> Option<Arc<Cube>> {
+        let (cells, frozen) = self.sandbox_cells()?;
+        let mut c = Cube::sandbox_overlay(self.base.as_ref()?, frozen, cells, self.sandbox_state.clone()?);
+        Arc::get_mut(&mut c)?.behind = true;
+        Some(c)
+    }
+
+    /// Whether it is one (see [`Self::read_at_its_leader`]).
+    pub(crate) fn is_behind(&self) -> bool {
+        self.behind
     }
 
     /// Which cells the sandbox changed, of a sandbox's overlay (`None` of

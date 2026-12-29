@@ -191,7 +191,7 @@ pub fn read_telling(model: &Model, cube: &Cube, coords: &[&[ElementId]]) -> Resu
     match compiled.as_deref().and_then(|c| c.as_ref().ok()) {
         Some(c) if coords.len() >= PREFETCH_MIN_CELLS => routed(|r| match r {
             Some(r) if reaches_remote(r, model, cube, c) => {
-                let ahead = || for_a_right(|| prefetch_remote(r, model, all));
+                let ahead = || for_a_right(|| prefetch_remote(r, model, c, all));
                 if remembering() {
                     ahead()
                 } else {
@@ -222,10 +222,14 @@ pub(super) const PREFETCH_MIN_CELLS: usize = 4;
 /// every such cell not yet known reading as empty while their addresses are
 /// noted (rule caches are not fed meanwhile: the data of other nodes is
 /// uncacheable anyway), then the memo is filled and `f` runs again.
-/// Branches on remote values may still read a few cells one by one.
-pub(super) fn prefetch_remote<R>(r: &dyn CellRouter, model: &Model, f: impl Fn() -> R) -> R {
+/// Where a condition on such a cell decides whether another is read
+/// (`compiled`: the rules; see [`Compiled::reads_in_turn`]) that is done again
+/// for the cells it leads to. (Each of them was a round trip.) Other branches
+/// on remote values may still read a few cells one by one.
+pub(super) fn prefetch_remote<R>(r: &dyn CellRouter, model: &Model, compiled: &Compiled, f: impl Fn() -> R) -> R {
     if !collecting() && remembering() {
-        read_ahead(r, model, &f);
+        let times = if compiled.reads_in_turn() { CONDITIONS_DEEP } else { 1 };
+        let _ = (0..times).all(|_| read_ahead(r, model, &f));
     }
     f()
 }
@@ -291,6 +295,26 @@ pub(super) const ELSEWHERE_BLOCK: usize = 1 << 16;
 /// How often what a block of conditions reads next is asked for together: one
 /// condition within another, each of a cell of another node, takes two.
 const CONDITIONS_DEEP: usize = 4;
+
+impl Compiled {
+    /// Whether what one cell of another cube holds decides which one is read
+    /// next: a condition on it over a formula that reads one, or its place
+    /// named by it.
+    fn reads_in_turn(&self) -> bool {
+        let reads = |e: &CExpr| e.any(&mut |x| matches!(x, CExpr::Db(..)));
+        let goes_on = |e: &CExpr| e.any(&mut |x| matches!(x, CExpr::Db(..) | CExpr::Continue));
+        self.statements.iter().any(|s| {
+            s.expr.any(&mut |e| match e {
+                CExpr::Call(f, args) if f.kind == FuncKind::If && !args.is_empty() => {
+                    reads(&args[0]) && args[1..].iter().any(goes_on)
+                }
+                CExpr::Bin(Op::And | Op::Or, a, b) => reads(a) && reads(b),
+                CExpr::Db(cube, args) => reads(cube) || args.iter().any(reads),
+                _ => false,
+            })
+        })
+    }
+}
 
 /// Whether what the rules of `cube` hold a cell by is asked of other nodes: a
 /// statement may leave a cell to what is stored, and the rules read a cube
