@@ -259,15 +259,13 @@ fn a_cube_that_an_old_cell_security_does_not_fit_is_not_made() {
 }
 
 /// A log of before in which a locked dimension and a locked cube were
-/// deleted, a cube without its cell security, and another cube made beside
-/// that, opens as it was.
+/// deleted opens as it was. (One in which a cube was deleted without its cell
+/// security: `a_log_that_left_a_guard_behind_is_read_as_it_is` of the engine.)
 #[test]
 fn a_log_of_deletions_that_are_refused_now_opens() {
     let s = started();
     s.dim("D", "x y", "");
-    s.dim("Y", "y1 y2", "");
     s.cube("Side", &["A", "M"]);
-    s.cells("G1", &[("a", "v", "NONE")]);
     {
         let db = s.registry.databases().next().unwrap().clone();
         let lock = |target| Op::SetLock { target, owner: Some("ann".into()) };
@@ -276,8 +274,6 @@ fn a_log_of_deletions_that_are_refused_now_opens() {
             lock(LockTarget::Cube("Side".into())),
             Op::DeleteDimension { name: "D".into() },
             Op::DeleteCube { name: "Side".into() },
-            Op::DeleteCube { name: "C".into() },
-            Op::CreateCube { name: "C".into(), dimensions: vec!["Y".into(), "M".into()] },
         ];
         for op in ops {
             db.apply_catalog_entry(db.last_lsn() + 1, 1_700_000_000_000_000, &[op]).unwrap().unwrap();
@@ -285,10 +281,6 @@ fn a_log_of_deletions_that_are_refused_now_opens() {
     }
     let s = s.restarted();
     assert!(!there(&s, "Dimensions('D')") && !there(&s, "Cubes('Side')"));
-    assert!(there(&s, "Cubes('C')") && there(&s, &at_cube(CELLS)));
-    // Deleted now, its cell security goes with it.
-    s.admin("DELETE", "Cubes('C')", Value::Null);
-    assert_eq!(guards(&s), [false, false]);
 }
 
 // ----- security cubes of a wrong shape from before -----

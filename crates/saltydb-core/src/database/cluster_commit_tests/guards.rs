@@ -87,13 +87,25 @@ fn a_guard_that_is_locked_or_made_after_stays() {
 }
 
 /// The log of a release that left them behind gives what it gave: a record
-/// that deletes the cube alone.
+/// that deletes the cube alone, and one that makes another beside its cell
+/// security. Deleted now, that goes with it.
 #[test]
 fn a_log_that_left_a_guard_behind_is_read_as_it_is() {
     let dir = tempfile::tempdir().unwrap();
     let (db, of) = sales(dir.path());
     db.execute(vec![guard(GUARDS[0], &of)]).unwrap();
-    let record = LogRecord::new(db.last_lsn() + 1, now_ms() * 1000, vec![Op::DeleteCube { name: "Sales".into() }], 0);
-    db.wal.append_record(&record).unwrap();
-    assert_eq!(there(&reopened(db)), [GUARDS[0]]);
+    let delete = || Op::DeleteCube { name: "Sales".into() };
+    let record = |db: &Database, op: Op| {
+        db.wal.append_record(&LogRecord::new(db.last_lsn() + 1, now_ms() * 1000, vec![op], 0)).unwrap();
+    };
+    record(&db, delete());
+    let db = reopened(db);
+    assert_eq!(there(&db), [GUARDS[0]]);
+    let other = vec!["}Groups".to_string(), of[0].clone()];
+    record(&db, Op::CreateCube { name: "Sales".into(), dimensions: other });
+    let db = reopened(db);
+    assert_eq!(there(&db), ["Sales", GUARDS[0]]);
+    let deleting = db.prepare_catalog(vec![delete()]).unwrap();
+    db.apply_catalog_entry(db.last_lsn() + 1, 1, &deleting).unwrap().unwrap();
+    assert_eq!(there(&db), [""; 0]);
 }
