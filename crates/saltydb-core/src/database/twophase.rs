@@ -642,7 +642,7 @@ impl Database {
             return Ended::Aborted;
         }
         let abort = Op::DecideTx { txid: txid.into(), commit: false, shards: named, uncommitted: !proposed };
-        match remote.execute(self.name(), None, vec![abort]) {
+        match remote.execute(self.name(), None, vec![abort.clone()]) {
             Ok(_) => {
                 for &shard in prepared {
                     let op = vec![Op::AbortTx { txid: txid.into(), shard }];
@@ -669,6 +669,7 @@ impl Database {
             }
             Err(e) => {
                 tracing::warn!(%txid, error = %e, "two-phase commit: abort deferred");
+                self.abort_later(txid, abort);
                 if !proposed {
                     return Ended::Aborted;
                 }
@@ -678,6 +679,41 @@ impl Database {
                     None => Ended::Unknown,
                 }
             }
+        }
+    }
+
+    /// Asks the catalog again for an `abort` it did not answer, from a thread of
+    /// its own, until it is recorded, or a commit is found to be: a leader that
+    /// stopped has a successor within a second or so. For as long as the
+    /// shards' leaders leave the transaction alone. (Asked once, it was left
+    /// to them: whoever wrote its cubes next stood still for 30 s, where the
+    /// leader of the catalog, or of both groups, had stopped as it was
+    /// prepared.)
+    fn abort_later(&self, txid: &str, abort: Op) {
+        let Some(db) = self.this.get().cloned() else { return };
+        let Op::DecideTx { shards, .. } = abort.clone() else { return };
+        let (id, give_up) = (txid.to_string(), std::time::Instant::now() + Duration::from_millis(ABORT_AFTER_MS));
+        let started = std::thread::Builder::new().name("saltydb-abort-later".into()).spawn(move || loop {
+            std::thread::sleep(Duration::from_millis(200));
+            let Some(db) = db.upgrade().filter(|db| !db.shutdown.load(Ordering::Acquire)) else { return };
+            let Some(remote) = db.remote.read().clone() else { return };
+            match remote.execute(db.name(), None, vec![abort.clone()]) {
+                Ok(_) => {}
+                Err(Error::Cluster { .. }) if std::time::Instant::now() < give_up => continue,
+                // (Decided otherwise, or not to be asked for any more.)
+                Err(e) => {
+                    return tracing::info!(txid = %id, error = %e, "two-phase commit: abort left to the shards' leaders")
+                }
+            }
+            for shard in shards {
+                if let Err(e) = remote.execute(db.name(), Some(shard), vec![Op::AbortTx { txid: id.clone(), shard }]) {
+                    tracing::info!(txid = %id, shard, error = %e, "two-phase commit: abort left to the shard's leader");
+                }
+            }
+            return;
+        });
+        if let Err(e) = started {
+            tracing::warn!(%txid, error = %e, "two-phase commit: abort left to the shards' leaders");
         }
     }
 

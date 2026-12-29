@@ -109,6 +109,54 @@ fn a_transaction_without_a_decision_ends_among_many_decisions() {
     }
 }
 
+/// A transaction fails as the answer to its prepare is lost, and nobody leads
+/// the catalog as it is to be aborted: that is asked for again until there is a
+/// leader, and nothing stays prepared. (It was asked for once: the writers of
+/// its cubes waited until the shard's leader gave the transaction up, 30 s
+/// later.)
+#[test]
+fn an_abort_nobody_answered_is_asked_for_again() {
+    struct Leaderless {
+        node: Arc<super::orders::Keeps>,
+        prepared: AtomicBool,
+        asked: AtomicU64,
+    }
+    impl Remote for Leaderless {
+        fn execute_as(&self, d: &str, s: Option<u32>, ops: Vec<Op>, h: &Holder) -> Result<RemoteExecuted> {
+            let none = |sent| Err(Error::Cluster { sent, message: "no leader".into() });
+            if s.is_none() && self.prepared.load(Ordering::Acquire) && self.asked.fetch_add(1, Ordering::AcqRel) < 3 {
+                return none(false);
+            }
+            let prepares = matches!(ops[0], Op::PrepareTx { .. });
+            let done = self.node.execute_as(d, s, ops, h);
+            if prepares && !self.prepared.swap(true, Ordering::AcqRel) {
+                return none(true);
+            }
+            done
+        }
+        // (Nothing is ended by the shards' leader.)
+        fn serves_reads(&self, _: &str, _: u32) -> bool {
+            std::thread::current().name() != Some("saltydb-resolve")
+        }
+        forward!(node: lock_cube unlock_cube renew_cube cube_cells cube_cell_count shard_applied_everywhere read_cells leader_committed leaf_cells);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (db, keeps) = leader(dir.path());
+    let remote = Arc::new(Leaderless { node: keeps, prepared: AtomicBool::new(false), asked: AtomicU64::new(0) });
+    db.set_remote(remote.clone());
+    let both = |v: f64| vec![cell(&db, "Sales", "North", v), cell(&db, "Costs", "North", v)];
+    let e = db.execute(both(1.0)).unwrap_err().to_string();
+    assert!(e.contains("nothing of the transaction is committed"), "{e}");
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    while db.prepared_transactions() > 0 {
+        assert!(std::time::Instant::now() < until, "asked {} times", remote.asked.load(Ordering::Acquire));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(remote.asked.load(Ordering::Acquire) >= 4);
+    db.execute(both(2.0)).unwrap();
+    assert_eq!((units(&db, "North"), db.prepared_transactions()), (2.0, 0));
+}
+
 /// What a commit in two phases costs beside few decisions kept and beside as
 /// many as are kept: `cargo test --release -p saltydb-core --lib -- --ignored
 /// --nocapture what_a_commit_costs_beside_the_decisions_kept`.

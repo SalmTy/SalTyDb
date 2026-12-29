@@ -72,7 +72,8 @@ node applies a shard's log in its order, so what was written before the clear is
 written after it stays, on every node.
 
 A failure before the decision (a shard refuses its writes, a model change fails) records an abort
-decision and drops the prepared writes everywhere. Prepared writes are logged, checkpointed and
+decision and drops the prepared writes everywhere (asked for again for up to 30 seconds where the
+catalog has no leader just then). Prepared writes are logged, checkpointed and
 part of shard snapshots, so they survive restarts. If the node running the transaction stops
 midway, the leader of each shard with prepared writes finishes them: after 5 seconds it commits or
 aborts as the catalog decided, and with no decision after 30 seconds it records an abort (the
