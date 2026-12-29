@@ -137,13 +137,14 @@ const RESOLVE_AFTER_MS: u64 = 5_000;
 const ABORT_AFTER_MS: u64 = 30_000;
 /// How long a shard leader waits for a decision to replicate to it.
 const DECISION_WAIT: Duration = Duration::from_secs(30);
-/// How long a coordinator whose decision got no answer looks for it in
-/// the catalog.
+/// How long a coordinator whose commit and abort both got no answer, or whose
+/// abort was refused, looks for the decision in the catalog (the abort is asked
+/// for again meanwhile: see `Database::abort_later`).
 pub(super) const DECISION_READ_BACK: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 10_000 });
 
 #[cfg(test)]
 thread_local! {
-    /// How often this thread read a decision back (`decision_within`): a
+    /// How often this thread waited for a decision (`decision_within`): a
     /// test that says a transaction fails without the read-back counts it,
     /// since the time it took says nothing on a busy machine.
     static READ_BACKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -528,9 +529,15 @@ impl Database {
             // log): the catalog says, not the error. Told it had failed, a
             // client sent a committed transaction again (robustness X5).
             Err(e) => {
+                // It is asked by the abort, at once: the catalog's next leader has
+                // the commit in its log before it, or never has it. Before it,
+                // the abort is refused, and the transaction is committed; a
+                // commit that comes after it is refused itself. (Waited for
+                // first, a commit that had gone with the leader held up every
+                // writer of the cubes for ten seconds before the abort was
+                // asked for, with a new leader there after one.)
                 let sent = matches!(e, Error::Cluster { sent: true, .. });
-                let read_back = sent.then(|| self.decision_within(&txid, DECISION_READ_BACK)).flatten();
-                match read_back {
+                match self.decision_within(&txid, Duration::ZERO) {
                     Some(true) => {}
                     _ => match self.abort_two_phase(&remote, &txid, &prepared, &[], true) {
                         Ended::Committed => {}
@@ -583,7 +590,7 @@ impl Database {
     /// for `wait` at most.
     pub(super) fn decision_within(&self, txid: &str, wait: Duration) -> Option<bool> {
         #[cfg(test)]
-        READ_BACKS.with(|n| n.set(n.get() + 1));
+        READ_BACKS.with(|n| n.set(n.get() + u32::from(!wait.is_zero())));
         let deadline = std::time::Instant::now() + wait;
         loop {
             if let Some(d) = self.model().decisions.get(txid) {
@@ -652,7 +659,10 @@ impl Database {
             }
             Err(e) => {
                 tracing::warn!(%txid, error = %e, "two-phase commit: abort deferred");
-                self.abort_later(txid, abort);
+                // (Refused, there is nothing to ask for again.)
+                if e.of_the_cluster() {
+                    self.abort_later(txid, abort);
+                }
                 if !proposed {
                     return Ended::Aborted;
                 }
@@ -928,6 +938,11 @@ mod tests {
         abort_lost: bool,
         /// The transactions the shards' writes were sent for.
         holders: Mutex<Vec<u64>>,
+        /// A commit that was not `made` as it was sent, for the catalog to
+        /// come to later, and whether it does so just before the abort (the
+        /// next leader has it in its log).
+        kept: Mutex<Vec<Op>>,
+        kept_first: bool,
         /// The threads the shards' prepares and commits were sent from.
         threads: Mutex<Vec<(String, std::thread::ThreadId)>>,
     }
@@ -952,6 +967,8 @@ mod tests {
                 lost: Vec::new(),
                 abort_lost: false,
                 holders: Mutex::new(Vec::new()),
+                kept: Mutex::new(Vec::new()),
+                kept_first: false,
                 threads: Mutex::new(Vec::new()),
                 commit_takes: Duration::ZERO,
             }
@@ -1002,10 +1019,14 @@ mod tests {
                 db.execute(ops)?;
                 return Ok(RemoteExecuted { lsn: db.last_lsn(), catalog_lsn: db.last_lsn() });
             }
+            if what == "abort" && self.kept_first {
+                db.execute(std::mem::take(&mut *self.kept.lock()))?;
+            }
             if what == "abort" && self.abort_lost {
                 return Err(Error::Cluster { sent: true, message: "raft stopped".into() });
             }
             if what == "decide" && !self.made {
+                *self.kept.lock() = ops;
                 return Err(Error::Cluster { sent: true, message: "no answer".into() });
             }
             // (An abort after a commit was decided is refused, as the
@@ -1090,6 +1111,49 @@ mod tests {
         let seen = remote.seen.lock().clone();
         assert_eq!(seen.iter().filter(|s| *s == "abort shard").count(), 2, "{seen:?}");
         assert!(!seen.iter().any(|s| s == "commit"), "{seen:?}");
+    }
+
+    /// A commit the catalog's leader was sent as it stopped: the next leader is
+    /// asked for the abort at once, and which of the two its log has first is
+    /// what the transaction came to. With the commit first the abort is refused
+    /// and the client told that it is committed, also where the abort got no
+    /// answer; with the abort first it is told that nothing is, and the commit
+    /// is refused whenever it comes, with the model change beside it. (The
+    /// commit was waited for first, ten seconds in which every writer of the
+    /// cubes stood still.)
+    #[test]
+    fn a_commit_that_got_no_answer_is_what_the_catalog_has_first() {
+        let shards = || BTreeMap::from([(0u32, Vec::new()), (1u32, Vec::new())]);
+        let change = || vec![Op::CreateDimension { name: "Beside".into() }];
+        for (kept_first, abort_lost) in [(false, false), (true, false), (true, true)] {
+            let case = format!("the commit first: {kept_first}, the abort's answer lost: {abort_lost}");
+            let (_dir, db, _) = with_answers_lost("First", false);
+            let remote = Arc::new(AnswerLost { made: false, kept_first, abort_lost, ..AnswerLost::new(&db) });
+            db.set_remote(remote.clone());
+            READ_BACKS.with(|n| n.set(0));
+            let done = db.run_two_phase(change(), shards());
+            let seen = remote.seen.lock().clone();
+            let asked: Vec<&String> = seen.iter().filter(|s| *s != "prepare").collect();
+            assert_eq!(asked[..2], ["decide", "abort"], "{case}");
+            assert_eq!(db.model().decisions.iter().map(|(_, d)| d).collect::<Vec<_>>(), [kept_first], "{case}");
+            assert_eq!(db.model().dimension("Beside").is_ok(), kept_first, "{case}");
+            let sent = |what: &str| seen.iter().filter(|s| *s == what).count();
+            if kept_first {
+                done.unwrap_or_else(|e| panic!("{case}: told as not committed: {e}"));
+                assert_eq!((sent("commit"), sent("abort shard")), (2, 0), "{case}: {seen:?}");
+                continue;
+            }
+            assert_eq!(
+                READ_BACKS.with(|n| n.get()),
+                0,
+                "{case}: the commit was waited for before the abort was asked for"
+            );
+            assert!(matches!(done, Err(Error::Cluster { sent: false, .. })), "{case}: {done:?}");
+            assert_eq!((sent("commit"), sent("abort shard")), (0, 2), "{case}: {seen:?}");
+            let late = db.execute(std::mem::take(&mut *remote.kept.lock()));
+            assert!(late.unwrap_err().to_string().contains("already aborted"), "{case}");
+            assert!(db.model().dimension("Beside").is_err(), "{case}: part of an aborted transaction is there");
+        }
     }
 
     /// A transaction over two shards makes no thread for each: whoever commits

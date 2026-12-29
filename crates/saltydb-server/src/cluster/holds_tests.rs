@@ -223,6 +223,63 @@ fn a_write_after_a_commit_its_shard_was_never_told_of_stays() {
     all.into_iter().for_each(stopped);
 }
 
+/// The leader of the catalog stops with a commit that no other node has: the
+/// commit is gone with it, and what the next leader records first is the abort.
+/// The client is told that nothing is committed, which is so on every node, the
+/// one that had the commit in its log too once it is back, and the cubes take
+/// writes.
+#[test]
+fn a_commit_that_goes_with_the_catalogs_leader_is_told_as_not_made() {
+    let list = ["a", "b", "c"];
+    let (nodes, mut all) = cluster_of(&list, 3, &["P"]);
+    let cubes: Vec<String> = (0..3).map(|k| format!("K{k}")).collect();
+    let (k, other) = (&cubes[0], cubes.iter().find(|o| shard_of(&all[0], o) != shard_of(&all[0], &cubes[0])).unwrap());
+    let db = |n: &Node| n.get("P").unwrap().clone();
+    {
+        let refs: Vec<&Node> = all.iter().collect();
+        lead(&refs, refs[2], None);
+        [k, other].iter().for_each(|cube| {
+            lead(&refs, refs[0], Some(shard_of(refs[0], cube)));
+            write(refs[0], "P", cube, 1.0);
+        });
+        let there = || refs.iter().all(|n| holds(n, k, 1.0) && holds(n, other, 1.0));
+        wait_long("the values before", there, || said(&refs));
+    }
+    let c = all.pop().unwrap();
+    let left: Vec<&Node> = all.iter().collect();
+    let catalog_held = |held: bool| {
+        left.iter().for_each(|n| {
+            cluster(n).hold_catalog(held);
+            cluster(n).hold("P", None, held).unwrap();
+        });
+    };
+    let logged = || cluster(&c).catalog_logged("P").unwrap().map(|at| at.index);
+    catalog_held(true);
+    let before = logged();
+    let run = std::thread::spawn({
+        let (db, k, other) = (db(left[0]), k.clone(), other.clone());
+        move || {
+            let to = |cube: &str| Op::WriteCells {
+                cube: cube.into(),
+                cells: vec![saltydb_core::CellWrite { coords: vec![0, 0], value: CellValue::Number(2.0) }],
+            };
+            db.execute(vec![to(&k), to(&other)])
+        }
+    });
+    wait_long("the commit in its leader's log", || logged() > before, || said(&left));
+    stopped(c);
+    catalog_held(false);
+    let told = run.join().unwrap();
+    assert!(matches!(told, Err(Error::Cluster { sent: false, .. })), "{told:?}");
+    write(left[1], "P", k, 3.0);
+    all.push(begin(&nodes, "c", &list, &["P"]));
+    let refs: Vec<&Node> = all.iter().collect();
+    wait_served(&refs, &["P"]);
+    let ended = || refs.iter().all(|n| db(n).prepared_transactions() == 0 && holds(n, k, 3.0) && holds(n, other, 1.0));
+    wait_long("nothing of the transaction on any node", ended, || said(&refs));
+    all.into_iter().for_each(stopped);
+}
+
 /// A node that no majority of the catalog's nodes answers does not know what is
 /// decided, and says so: a write of a cube with cells prepared is not taken for
 /// newer than them then.
