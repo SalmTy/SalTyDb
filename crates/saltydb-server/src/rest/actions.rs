@@ -730,6 +730,9 @@ fn cube_action(
             if !principal().admin {
                 return Err(Error::denied(Denial::NoAdmin).into());
             }
+            if !signed_in_lately(&*db, svc) {
+                return Err(Error::sign_in_again("This action").into());
+            }
             let shard =
                 body.get("Shard").and_then(Value::as_u64).ok_or_else(|| bad_request("'Shard' is required"))? as u32;
             let database = db.database().ok_or_else(|| bad_request("a cube cannot move inside a transaction"))?.clone();

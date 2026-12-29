@@ -4383,6 +4383,23 @@ fn sensitive_changes_can_need_credentials_given_lately() {
                 );
             }
         }
+        // Every action on the cluster and the server, whether or not it could
+        // be done here: asked before anything of it is looked at.
+        for (method, path, body) in [
+            ("POST", "Cubes('%7DClientProperties')/saltydb.MoveToShard", json!({ "Shard": 0 })),
+            ("POST", "saltydb.Rebalance", json!({})),
+            ("POST", "saltydb.AddNode", json!({})),
+            ("POST", "saltydb.RemoveNode", json!({})),
+            ("POST", "saltydb.DeclareNodeLost", json!({})),
+            ("POST", "saltydb.DeclareNodeLost", json!({ "Id": "b", "Preview": true })),
+            ("POST", "saltydb.ForgetUser", json!({})),
+            ("POST", "saltydb.PurgeDeleted", json!({})),
+            ("PATCH", "Loggers('SalTyDB')", json!({ "Level": "Info" })),
+        ] {
+            let a = with_session(method, path, body);
+            let asked = a.status == 401 && a.text.contains("ReauthMinutes");
+            assert!(asked == (minutes > 0) && a.status != 404, "{method} {path}: {} {}", a.status, a.text);
+        }
         if minutes == 0 {
             continue;
         }

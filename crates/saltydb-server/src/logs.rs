@@ -171,6 +171,10 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
                 "The loggers are the server's: they are set by an operations administrator of its default database.",
             ));
         }
+        // (What the server tells of itself, as its configuration.)
+        if method == "PATCH" && !crate::rest::signed_in_lately(&*db, svc) {
+            return Err(saltydb_core::Error::sign_in_again("A change to the loggers").into());
+        }
         return loggers(method, segs, body, prefix, opts);
     }
     if method != "GET" || segs.len() != 1 {

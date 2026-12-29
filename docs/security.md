@@ -79,8 +79,9 @@ user it was made for (see [Application tokens](#application-tokens)).
   control cubes or delete one (`}ClientGroups`, `}CubeSecurity`, `}ElementSecurity_*`,
   `}CellSecurity_*`, `}ClientProperties` and the like; of the attribute cubes, those of `}Clients` and
   `}Groups` alone are guarded, with the definitions of their attributes), take a backup or a purge, add or
-  remove cluster nodes, declare one lost, rebalance the cluster, or
-  `PATCH ActiveConfiguration`. It is answered `401` with a `WWW-Authenticate` challenge; the
+  remove cluster nodes, declare one lost, rebalance the cluster, move a cube to another shard
+  (`MoveToShard`), replace a deleted user's name in the logs (`saltydb.ForgetUser`), set the event
+  log's levels (`PATCH Loggers`), or `PATCH ActiveConfiguration`. It is answered `401` with a `WWW-Authenticate` challenge; the
   same request with the credentials sent again (`Authorization` beside the cookie) is let
   through and counts as giving them from then on. A session opened by credentials counts as
   given at its opening; a token sent with every request (an application token, an OAuth token)

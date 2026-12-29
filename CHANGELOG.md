@@ -214,6 +214,7 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 - Rights: while a cube was being moved to another shard, the copy on its way (a cube called `Moving_~<cube>~...`) was every user's to read and to write where the database has no `}CubeSecurity`, the cells that the cube's cell security hides among them. It is there for administrators alone, also one that an earlier version left (`Moving_~<cube>`) as it was stopped during the move: a cube of yours whose name begins with `Moving_~` is shown to administrators alone, too.
 - Rights on a cluster: in a change set of a `$batch`, a right given by a rule that reads a cube another node leads goes by what the change set itself has changed of that cube, as on a single server. It was that of before the change set: a write was taken that a change before it in the same change set forbade, and one refused that such a change allowed.
 - Rights on a cluster: `}CellSecurity_<cube>` and `}SecurityOverlayGlobal_<cube>` go with their cube also where one is made through a node as the cube is deleted through another: every node decides it as it applies the deletion. One made in that moment could stay, and restricted the next cube of the name.
+- Security: `Security.ReauthMinutes` guards `Cubes('c')/saltydb.MoveToShard`, as it does `saltydb.Rebalance`, and `PATCH Loggers`, as it does `PATCH ActiveConfiguration`: both were done for a session whose user gave the credentials longer ago. The documentation names every action it guards.
 
 ### Faster
 
