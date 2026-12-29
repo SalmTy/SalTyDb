@@ -38,7 +38,8 @@ use super::*;
 ///   before it out: what a new cube of attributes gives the groups is worked
 ///   out by each node as it applies the change, and from this version on one
 ///   of the users or of the groups gives none a right (every group had
-///   `WRITE`). Nodes of both would have had different rights.
+///   `WRITE`). Nodes of both would have had different rights. So is what
+///   goes with a deleted cube of its cell security and its overlay.
 pub(super) const WIRE_VERSION: u32 = 4;
 
 /// What a connection between nodes begins with, before the version. (Read

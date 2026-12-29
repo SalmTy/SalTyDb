@@ -61,13 +61,29 @@ impl Database {
         // Logged as staged: a transaction's operation sent with what its
         // ids meant, with its addresses followed (see `Op::Addressed`).
         let mut logged = Vec::with_capacity(ops.len());
-        let staged: Result<()> = ops.iter().try_for_each(|op| match transaction::followed_on(&model, op) {
-            Some(op) => {
-                stage(&mut model, &op, &mut effects, cache_limit, ts)?;
-                logged.push(op.into_owned());
-                Ok(())
+        let staged: Result<()> = ops.iter().enumerate().try_for_each(|(i, op)| {
+            let Some(op) = transaction::followed_on(&model, op) else { return Ok(()) };
+            // (The cell security and the overlay of a cube go with it by the
+            // model as it is here, the same on every node: where the entry was
+            // proposed, one made in the entry before was not there yet, stayed
+            // behind and held for the next cube of the name. Logged with it, so
+            // that the log read back does what it says, as one written by a
+            // release that left them does.)
+            let guards = match &*op {
+                Op::DeleteCube { name } => {
+                    let named = |c: &str| model.cube(c).ok().map(|c| c.name().to_string());
+                    entering::guards_left(name, named, &ops[i + 1..])
+                }
+                _ => Vec::new(),
+            };
+            entering::keep_unlocked(&model, &guards)?;
+            stage(&mut model, &op, &mut effects, cache_limit, ts)?;
+            logged.push(op.into_owned());
+            for guard in guards {
+                stage(&mut model, &guard, &mut effects, cache_limit, ts)?;
+                logged.push(guard);
             }
-            None => Ok(()),
+            Ok(())
         });
         let outcome = match staged {
             Ok(()) => {

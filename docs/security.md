@@ -632,7 +632,9 @@ security does not reach `DataAdmin` on the reference server, an entry for it inc
   beneath it (`400`, code 149); a cell hidden from the user among them is not named;
 * it is deleted with the cube, in the same change and by whoever may delete the cube, as the
   cube's [overlay](#security-overlays) is. A cube made later under the name is not restricted
-  by it: write its cell security anew;
+  by it: write its cell security anew. On a cluster this holds also for one made through a node in
+  the moment the cube is deleted through another. (One made once the cube is gone is there for the
+  next cube of the name, as on a single server.);
 * on a cluster the rights on a cube hold at every node, also while the cube is being moved to another
   shard. The copy of its cells on their way (a cube called `Moving_~<cube>~` and a number, gone when
   the move ends) has no cell security of its own: only administrators (`ADMIN`) see it, or any other
