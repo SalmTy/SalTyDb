@@ -811,6 +811,38 @@ mod tests {
         assert_eq!(kept(&db), (version(&db), true, 0));
     }
 
+    /// A node that is given an image of the catalog, in place of the records
+    /// it missed, has the rights and the memberships of the image, whatever it
+    /// kept of those before.
+    #[test]
+    fn an_image_of_the_catalog_brings_its_rights() {
+        let (here, there) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (db, other) = (moat(here.path()), moat(there.path()));
+        let user = || Op::CreateUser { name: "kim".into(), friendly_name: None, password_hash: None, enabled: true };
+        let put = |db: &Database, group: &str| {
+            db.execute(vec![Op::SetUserGroups { user: "kim".into(), groups: vec![group.into()] }]).unwrap();
+        };
+        let kim = |db: &Database| Principal::for_user(&db.model(), "kim").unwrap().groups;
+        for (db, level, group) in [(&db, "NONE", "Wardens"), (&other, "READ", "Pilots")] {
+            db.execute(vec![user()]).unwrap();
+            right(db, "p0", "Wardens", level);
+            put(db, group);
+        }
+        // (As many records further, as a node that is behind is given one.)
+        for _ in 0..3 {
+            assert!(hides(&db, "Wardens") && !hides(&db, "Pilots") && kim(&db) == ["Wardens"]);
+            put(&other, "Pilots");
+        }
+        assert!(kept(&db).1);
+        let (lsn, image) = other.write_catalog_image(Vec::new()).unwrap();
+        db.install_catalog_image(lsn, &image[..]).unwrap();
+        for _ in 0..3 {
+            assert!(!hides(&db, "Wardens") && kim(&db) == ["Pilots"]);
+        }
+        right(&db, "p0", "Wardens", "NONE");
+        assert!(hides(&db, "Wardens"));
+    }
+
     /// Somebody puts the rights in order: another goes through them for its
     /// own groups and does not wait; one who ends in a panic makes way.
     #[test]

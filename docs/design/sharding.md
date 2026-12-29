@@ -96,7 +96,8 @@ cube at the leader of its shard, as a read-modify-write does) and then write to 
 
 1. A staging cube is created on the target shard, `Moving_~<cube>~` and a number of the move's own (of
    a name too long for that, the end is a number made of the whole name; no
-   other move writes into it, however late what it sent arrives), and the cube's cells are
+   other move writes into it, however late what it sent arrives; nobody but an administrator has a
+   right on it, whatever the cube's rights are), and the cube's cells are
    copied into it in pages of 100K through the target shard's own log, so every replica of
    that shard gets them in order. The pages are all of one scan, by the node that leads the cube's
    shard: every node has an order of the cells of its own. Where another node comes to lead that

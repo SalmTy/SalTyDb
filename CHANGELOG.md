@@ -211,6 +211,7 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 - Rights: a security cube over other dimensions than it is read by, as earlier versions let one be made, is named in the server's log as its database opens, with what is wrong and what it does, and in `Problems` of `saltydb.AccessReview`. It opens and acts as before: delete it and make it again.
 - Documentation: a change of a user's password revokes none of their application tokens, and how to revoke them ([security](docs/security.md#application-tokens)).
 - Documentation, corrected where it did not say what the server does: a security administrator reads and writes the values of the model's cubes until there is a `}CubeSecurity` (they are masked from then on); who writes `}ClientGroups` does so in their own row unless `}ElementSecurity_}Clients` shows them others; which control cubes are read without `}CubeSecurity`; the attributes of `}Clients` and `}Groups` are guarded by `Security.ReauthMinutes`; `HideUnknownMembers` covers `}Clients`; users with `READ` in `}ProcessSecurity` or `}ChoreSecurity` see and run those processes and chores; `Users('u')/tm1.Disconnect` is for `ADMIN`, or `OperationsAdmin` and `SecurityAdmin` together.
+- Rights: while a cube was being moved to another shard, the copy on its way (a cube called `Moving_~<cube>~...`) was every user's to read and to write where the database has no `}CubeSecurity`, the cells that the cube's cell security hides among them. It is there for administrators alone.
 
 ### Faster
 

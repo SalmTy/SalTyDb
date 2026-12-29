@@ -633,6 +633,9 @@ security does not reach `DataAdmin` on the reference server, an entry for it inc
 * it is deleted with the cube, in the same change and by whoever may delete the cube, as the
   cube's [overlay](#security-overlays) is. A cube made later under the name is not restricted
   by it: write its cell security anew;
+* on a cluster the rights on a cube hold at every node, also while the cube is being moved to another
+  shard. The copy of its cells on their way (a cube called `Moving_~<cube>~` and a number, gone when
+  the move ends) has no cell security of its own: only administrators (`ADMIN`) see it;
 * a cell security cube may be made before its cube, and holds from when the cube is made. A cube
   that lacks one of its dimensions is refused (`400`): delete the old `}CellSecurity_<cube>`
   first. The same is asked of an overlay;

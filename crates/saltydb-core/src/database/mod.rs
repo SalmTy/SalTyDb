@@ -407,6 +407,7 @@ mod changes;
 mod decisions;
 pub(crate) use decisions::Decisions;
 mod moves;
+pub(crate) use moves::is_staging;
 pub use moves::staging_of;
 mod owners;
 mod remote_noted;

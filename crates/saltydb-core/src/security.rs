@@ -1128,6 +1128,10 @@ impl Principal {
     /// A cube's rights as the reference server works them out (see the
     /// module's notes), and whether its values are masked.
     fn rights_on(&self, model: &Model, cube: &str) -> (Level, bool) {
+        // (The cells of a cube that is being moved, without its rights.)
+        if model.cube(cube).is_ok_and(|c| crate::database::is_staging(c.name())) {
+            return (Level::None, false);
+        }
         // The user's entry in `}CubeSecurity` (`None`: there is no such cube).
         let entry = match (model.cube(CUBE_SECURITY), model.dimension(CUBES)) {
             (Ok(sec), Ok(cubes)) => Some(match cubes.lookup_default(cube) {
