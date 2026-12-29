@@ -148,9 +148,16 @@ impl Remote for Cluster {
         self.route(database, Some(shard), true, &msg(), msg, applied)
     }
 
-    fn follow_catalog(&self, database: &str) {
-        if let Ok(db) = self.database(database) {
-            let _ = self.catch_up_catalog(&db);
+    fn follow_catalog(&self, database: &str) -> Result<()> {
+        let leads = self.raft(database, None).filter(|raft| self.is_leader(raft));
+        let told = match leads {
+            // (One cut off from the others does not know what they committed.)
+            Some(raft) if !self.leads_now(&raft, database, None) => false,
+            _ => self.catch_up_catalog(&*self.database(database)?)?,
+        };
+        match told {
+            true => Ok(()),
+            false => Err(unsent(io_err(format!("no node tells how far {} is", group_name(database, None))))),
         }
     }
 

@@ -25,6 +25,33 @@ thread_local! {
     pub(super) static WRITTEN_AT: std::cell::RefCell<HashMap<NameKey, u64>> = Default::default();
 }
 
+/// The questions how far the catalog is, by number: one at a time.
+#[derive(Debug, Default)]
+pub(super) struct Asked {
+    begun: u64,
+    done: u64,
+    /// The last that was answered.
+    known: u64,
+}
+
+/// The question under way, over as this goes (also where it ends in a panic:
+/// the others would wait for it for good).
+struct Answer<'a> {
+    of: &'a (parking_lot::Mutex<Asked>, parking_lot::Condvar),
+    known: bool,
+}
+
+impl Drop for Answer<'_> {
+    fn drop(&mut self) {
+        let mut asked = self.of.0.lock();
+        asked.done = asked.begun;
+        if self.known {
+            asked.known = asked.done;
+        }
+        self.of.1.notify_all();
+    }
+}
+
 /// `d` in whole milliseconds, as a lease is told.
 fn ms(d: Duration) -> u64 {
     d.as_millis().min(u128::from(u64::MAX)) as u64
@@ -154,26 +181,30 @@ impl Database {
             // writes come to be prepared before it.)
             if released && Arc::ptr_eq(&now, &c) {
                 let mut waits = self.comes_after(shard, txid, cube, &mut before);
+                let _waiting = matches!(waits, Ok(true))
+                    .then(|| crate::cancel::waiting_for(|| format!("the prepared writes to cube '{cube}'")));
                 // (Taken with the cube still unowned: an owner may have come
                 // between the wait and here.)
-                if !waits && c.accept(holder.tx, false) {
+                if matches!(waits, Ok(false)) && c.accept(holder.tx, false) {
                     waits = self.comes_after(shard, txid, cube, &mut before);
-                    if !waits {
+                    if matches!(waits, Ok(false)) {
                         accepted.0.push((c.clone(), false));
                         return Ok(c);
                     }
                     c.write_done(false);
                 }
-                if waits {
+                if !matches!(waits, Ok(false)) {
                     crate::cancel::check()?;
                     if Instant::now() >= deadline {
-                        return Err(Error::LockTimeout(cube.to_string()));
+                        return Err(waits.err().unwrap_or_else(|| Error::LockTimeout(cube.to_string())));
                     }
                     if Instant::now() >= finish_at {
                         self.finish_decided(cube);
                         finish_at = Instant::now() + FINISH_DECIDED_AFTER;
                     }
-                    std::thread::sleep(Duration::from_millis(2));
+                    self.while_prepared(|| {
+                        before.is_none() || !matches!(self.comes_after(shard, txid, cube, &mut before), Ok(false))
+                    });
                 }
             }
             c = now;
@@ -195,32 +226,81 @@ impl Database {
     /// as the older ones were committed at last.) Not others: they are of a
     /// transaction that goes on beside this write, and two that each prepared a
     /// cube the other writes too would wait for each other.
-    fn comes_after(&self, shard: u32, txid: Option<&str>, cube: &str, before: &mut Option<Vec<String>>) -> bool {
+    ///
+    /// An error where the catalog does not say what is decided: nothing is
+    /// known then, and it is to be asked again. (Taken for not decided, the
+    /// write was taken while this node's catalog stood still, and written over
+    /// once it went on.)
+    fn comes_after(
+        &self,
+        shard: u32,
+        txid: Option<&str>,
+        cube: &str,
+        before: &mut Option<Vec<String>>,
+    ) -> Result<bool> {
         let of = |id: &str, p: &PreparedTx| {
             p.shard == shard && Some(id) != txid && p.writes.iter().any(|w| !w.closes && names_equal(&w.cube, cube))
         };
         let mut model = self.model();
         if model.prepared.is_empty() {
             before.get_or_insert_default();
-            return false;
+            return Ok(false);
         }
-        let before = before.get_or_insert_with(|| {
+        if before.is_none() {
             // (This node's catalog may be behind the decision.)
             let mut prepared = model.prepared.iter().filter(|((id, _), p)| of(id, p));
             if prepared.any(|((id, _), _)| model.decisions.get(id).is_none()) {
-                if let Some(remote) = self.remote.read().clone() {
-                    remote.follow_catalog(self.name());
-                }
+                self.catalog_now()?;
                 model = self.model();
             }
+        }
+        let before = before.get_or_insert_with(|| {
             let prepared = model.prepared.iter().filter(|((id, _), p)| of(id, p)).map(|((id, _), _)| id);
             prepared.filter(|id| model.decisions.get(id) == Some(true)).cloned().collect()
         });
-        model.prepared.iter().filter(|((id, _), p)| of(id, p)).any(|((id, _), p)| {
+        Ok(model.prepared.iter().filter(|((id, _), p)| of(id, p)).any(|((id, _), p)| {
             before.contains(id)
                 || (model.decisions.get(id) != Some(false)
                     && p.writes.iter().any(|w| w.held && names_equal(&w.cube, cube)))
-        })
+        }))
+    }
+
+    /// Brings this node's catalog as far as it was committed when this was
+    /// called. Those that ask while one of them is asked for are answered
+    /// together by the next, which began after they came. (Each asked for
+    /// itself: 32 writers of a cube had as many questions under way.)
+    pub(super) fn catalog_now(&self) -> Result<()> {
+        let Some(remote) = self.remote.read().clone() else { return Ok(()) };
+        let (asked, told) = &self.catalog_asked;
+        let mut a = asked.lock();
+        let mine = a.begun + 1;
+        while a.done < mine {
+            if a.done == a.begun {
+                a.begun += 1;
+                drop(a);
+                let mut answer = Answer { of: &self.catalog_asked, known: false };
+                let done = remote.follow_catalog(self.name());
+                answer.known = done.is_ok();
+                return done;
+            }
+            told.wait_for(&mut a, Duration::from_millis(20));
+            crate::cancel::check()?;
+        }
+        match a.known >= mine {
+            true => Ok(()),
+            false => Err(Error::Cluster { sent: false, message: "no node tells how far the catalog is".into() }),
+        }
+    }
+
+    /// Waits a moment, where `still` says that there is something prepared to
+    /// wait for: until the next transaction of a shard here is prepared,
+    /// committed or aborted, or 20 ms. (Looked for every 2 ms, a write waited
+    /// as long for a commit that takes a fraction of one.)
+    fn while_prepared(&self, mut still: impl FnMut() -> bool) {
+        let mut told = self.prepared_signal.0.lock();
+        if still() {
+            self.prepared_signal.1.wait_for(&mut told, Duration::from_millis(20));
+        }
     }
 
     /// Refuses the write of a cube's owner where the cube may have been
@@ -267,7 +347,7 @@ impl Database {
             if Instant::now() >= deadline {
                 return Err(Error::LockTimeout(c.name().to_string()));
             }
-            std::thread::sleep(Duration::from_millis(2));
+            self.while_prepared(|| self.has_prepared_writes(c.name(), txid));
         }
         match self.shards.last_written(shard, c.name(), self.applied_lsn(Some(shard))) <= at {
             true => Ok(()),
@@ -450,7 +530,7 @@ impl Database {
                 self.finish_decided(cube.name());
                 finish_at = Instant::now() + FINISH_DECIDED_AFTER;
             }
-            std::thread::sleep(Duration::from_millis(2));
+            self.while_prepared(|| self.has_prepared_writes(cube.name(), None));
         }
         Ok(())
     }

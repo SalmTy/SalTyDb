@@ -178,8 +178,10 @@ pub trait Remote: Send + Sync {
     /// Brings this node's catalog as far as its leader's (a moment at
     /// most): a run's cells a shard refused for a model change this node
     /// had yet to apply are resolved again on it.
-    fn follow_catalog(&self, database: &str) {
+    /// An error where that is not known to have come about.
+    fn follow_catalog(&self, database: &str) -> Result<()> {
         let _ = database;
+        Ok(())
     }
     /// For a replica of a shard here: the shard log position the leader had
     /// committed as of its last message, when that message is recent (a
@@ -429,6 +431,11 @@ pub struct Database {
     remote: RwLock<Option<Arc<dyn Remote>>>,
     /// Signalled whenever a catalog record is appended.
     catalog_signal: (Mutex<()>, Condvar),
+    /// Told once an entry of a shard that prepares, commits or aborts a
+    /// transaction is applied (see `Database::while_prepared`).
+    prepared_signal: (Mutex<()>, Condvar),
+    /// The questions how far the catalog is (see `Database::catalog_now`).
+    catalog_asked: (Mutex<owners::Asked>, Condvar),
     /// The catalog record the published model is of, at least.
     visible: AtomicU64,
     /// Named locks (`Synchronized`) and the transactions holding them.
@@ -829,6 +836,8 @@ impl Database {
             shutdown: AtomicBool::new(false),
             remote: RwLock::new(None),
             catalog_signal: (Mutex::new(()), Condvar::new()),
+            prepared_signal: (Mutex::new(()), Condvar::new()),
+            catalog_asked: Default::default(),
             visible: AtomicU64::new(last_lsn),
             named_locks: (Mutex::new(HashMap::new()), Condvar::new()),
             waits,
@@ -2016,7 +2025,7 @@ impl Database {
                 // was made in part: its increments would count twice.
                 Err(e) if !matches!(e, Error::Cluster { .. }) && !e.made_in_part() => {
                     if let Some(remote) = self.remote.read().clone() {
-                        remote.follow_catalog(self.name());
+                        let _ = remote.follow_catalog(self.name());
                     }
                     if self.visible_catalog() <= catalog_at {
                         return Err(e);

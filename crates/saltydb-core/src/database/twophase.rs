@@ -774,6 +774,9 @@ impl Database {
         self.shards.let_go_finished(shard, lsn, prepared);
         self.publish(model);
         drop(gate);
+        // (Under its lock: who waits has looked before, or looks after.)
+        drop(self.prepared_signal.0.lock());
+        self.prepared_signal.1.notify_all();
         Ok(Ok(lsn))
     }
 

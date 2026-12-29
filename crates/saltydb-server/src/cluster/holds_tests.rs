@@ -122,3 +122,128 @@ fn lsn_of(m: Msg) -> u64 {
         _ => 0,
     }
 }
+
+/// A transaction over two shards is committed, and the leader of one of them is
+/// gone before that shard had the commit: its next leader has the cells
+/// prepared still. A client writes the same cell through a node that runs, and
+/// is answered. Its value is the newer one, and stays on every node, also on
+/// the one that was gone once it is back. (It was taken at once, and the
+/// transaction's cell went over it as the shard was told of the commit.)
+#[test]
+fn a_write_after_a_commit_its_shard_was_never_told_of_stays() {
+    let list = ["a", "b", "c"];
+    let (nodes, mut all) = cluster_of(&list, 3, &["P"]);
+    let cubes: Vec<String> = (0..3).map(|k| format!("K{k}")).collect();
+    let (k, other) = (&cubes[0], cubes.iter().find(|o| shard_of(&all[0], o) != shard_of(&all[0], &cubes[0])).unwrap());
+    let (at, beside) = (Some(shard_of(&all[0], k)), Some(shard_of(&all[0], other)));
+    let db = |n: &Node| n.get("P").unwrap().clone();
+    // (The shard's next leader finishes what it finds prepared once that is five
+    // seconds old. Where the machine takes longer than that to get here, there
+    // is nothing left to write over, and it is done again.)
+    let round = |all: &mut Vec<Node>, value: f64| -> bool {
+        let refs: Vec<&Node> = all.iter().collect();
+        let (a, b, c) = (refs[0], refs[1], refs[2]);
+        lead(&refs, c, None);
+        lead(&refs, c, beside);
+        lead(&refs, a, at);
+        write(a, "P", k, value);
+        write(a, "P", other, value);
+        wait_long(
+            "the values before",
+            || refs.iter().all(|n| holds(n, k, value) && holds(n, other, value)),
+            || said(&refs),
+        );
+        // The shards prepare, and nothing is decided: the catalog's leader is
+        // alone.
+        let catalog_held = |held: bool| {
+            [a, b].iter().for_each(|n| {
+                cluster(n).hold_catalog(held);
+                cluster(n).hold("P", None, held).unwrap();
+            });
+        };
+        catalog_held(true);
+        let run = std::thread::spawn({
+            let (db, k, other) = (db(a), k.clone(), other.clone());
+            move || {
+                let to = |cube: &str, add: f64| Op::WriteCells {
+                    cube: cube.into(),
+                    cells: vec![saltydb_core::CellWrite { coords: vec![0, 0], value: CellValue::Number(value + add) }],
+                };
+                db.execute(vec![to(&k, 1.0), to(&other, 2.0)])
+            }
+        });
+        let prepared = || refs.iter().all(|n| db(n).prepared_transactions() == 2);
+        wait_long("both shards to prepare", prepared, || said(&refs));
+        // It is decided. The leader of the first shard has the commit in its log
+        // at most: no other node takes it.
+        [b, c].iter().for_each(|n| cluster(n).hold_messages(at, true));
+        catalog_held(false);
+        wait_long("the other shard's cell", || [b, c].iter().all(|n| holds(n, other, value + 2.0)), || said(&refs));
+        drop(refs);
+        let a = all.remove(0);
+        a.shutdown();
+        let _ = run.join().unwrap();
+        stopped(a);
+        let left: Vec<&Node> = all.iter().collect();
+        left.iter().for_each(|n| cluster(n).hold_messages(at, false));
+        wait_long(
+            "the shard's next leader",
+            || left.iter().any(|n| cluster(n).leading("P", at).is_ok()),
+            || said(&left),
+        );
+        let still_prepared = || left.iter().all(|n| holds(n, k, value) && db(n).prepared_transactions() == 1);
+        let forced = still_prepared();
+        write(left[0], "P", k, value + 20.0);
+        // The node comes back, and nothing is left prepared anywhere.
+        all.insert(0, begin(&nodes, "a", &list, &["P"]));
+        let refs: Vec<&Node> = all.iter().collect();
+        wait_served(&refs, &["P"]);
+        let ended = || refs.iter().all(|n| db(n).prepared_transactions() == 0 && holds(n, other, value + 2.0));
+        wait_long("the transaction on every node", ended, || said(&refs));
+        // (One more of the shard, seen everywhere: what came before it is too.)
+        let marks: Vec<u64> = refs.iter().map(|n| db(n).applied_lsn(at)).collect();
+        let last = *marks.iter().max().unwrap();
+        wait_long(
+            "the shard's log on every node",
+            || refs.iter().all(|n| db(n).applied_lsn(at) >= last),
+            || said(&refs),
+        );
+        for n in &refs {
+            let name = &cluster(n).config().node_id;
+            assert_eq!(
+                cell(n, "P", k),
+                Some(CellValue::Number(value + 20.0)),
+                "on {name}, prepared as it was written: {forced}"
+            );
+        }
+        forced
+    };
+    let forced = (1..=5).any(|n| round(&mut all, f64::from(n) * 100.0));
+    assert!(forced, "the write never came before the commit");
+    all.into_iter().for_each(stopped);
+}
+
+/// A node that no majority of the catalog's nodes answers does not know what is
+/// decided, and says so: a write of a cube with cells prepared is not taken for
+/// newer than them then.
+#[test]
+fn a_node_alone_does_not_know_what_the_catalog_decided() {
+    let (_nodes, mut all) = cluster_of(&["a", "b", "c"], 3, &["P"]);
+    let knows = |n: &Node| cluster(n).follow_catalog("P");
+    all.iter().for_each(|n| again(|| knows(n)));
+    let left = all.remove(0);
+    lead(&[&left, &all[0], &all[1]], &left, None);
+    all.into_iter().for_each(stopped);
+    let told = || match knows(&left) {
+        Ok(()) => None,
+        Err(Error::Cluster { sent: false, message }) => Some(message),
+        Err(e) => panic!("{e}"),
+    };
+    wait_long("the node to know that it is alone", || told().is_some(), || said(&[&left]));
+    assert!(told().unwrap().contains("no node tells how far"), "{:?}", told());
+    stopped(left);
+}
+
+fn holds(node: &Node, cube: &str, value: f64) -> bool {
+    cell(node, "P", cube) == Some(CellValue::Number(value))
+}

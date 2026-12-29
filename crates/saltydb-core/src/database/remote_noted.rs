@@ -83,7 +83,7 @@ impl Remote for Noted {
     fn leads_shard(&self, database: &str, shard: u32) -> bool {
         self.0.leads_shard(database, shard)
     }
-    fn follow_catalog(&self, database: &str) {
+    fn follow_catalog(&self, database: &str) -> Result<()> {
         self.0.follow_catalog(database)
     }
     fn leader_committed(&self, database: &str, shard: u32) -> Option<u64> {
