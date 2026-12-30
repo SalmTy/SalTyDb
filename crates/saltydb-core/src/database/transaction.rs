@@ -8,7 +8,10 @@ use crate::ops::AddressedElement;
 /// Generations handed to transaction-private model snapshots. They live in
 /// their own range so they never collide with committed generations in the
 /// per-cube consolidation caches.
-pub(super) static SCRATCH_GENERATION: AtomicU64 = AtomicU64::new(1 << 63);
+pub(super) static SCRATCH_GENERATION: AtomicU64 = AtomicU64::new(SCRATCH_FROM);
+
+/// The first of them.
+pub(crate) const SCRATCH_FROM: u64 = 1 << 63;
 
 /// Transaction ids (cube ownership); 0 means "no owner".
 pub(super) static NEXT_TRANSACTION: AtomicU64 = AtomicU64::new(1);
@@ -158,10 +161,8 @@ impl Transaction<'_> {
         let mut m = self.model.clone();
         m.generation = SCRATCH_GENERATION.fetch_add(1, Ordering::Relaxed);
         for (key, (original, copy)) in &self.private {
-            if let Some(c) = m.cubes.get_mut(key) {
-                if Arc::ptr_eq(c, original) {
-                    *c = copy.clone();
-                }
+            if m.cubes.get(key).is_some_and(|c| Arc::ptr_eq(c, original)) {
+                m.cubes.insert(key.clone(), copy.clone());
             }
         }
         let m = Arc::new(m);

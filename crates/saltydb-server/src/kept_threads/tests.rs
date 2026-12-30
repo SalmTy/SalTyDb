@@ -42,9 +42,9 @@ const MAY_STAY: &[(&str, &str)] = &[
     ("saltydb-core/src/model.rs KEPT_FOR", "the generation DIMS was filled at: another empties it"),
     ("saltydb-core/src/name.rs LAST", "a name and its place in the process's table of names, never another's"),
     ("saltydb-core/src/places.rs ONES_MADE", "a count for the tests"),
-    ("saltydb-core/src/rules/deps.rs REACH", "by the model's generation, the cube's own number and its rules'"),
+    ("saltydb-core/src/rules/deps.rs REACH", "by which rules and which cubes the model has, and the rules asked about"),
     ("saltydb-core/src/rules/deps.rs STRUCTURES", "by the model's generation, the cube's own number and its rules'"),
-    ("saltydb-core/src/rules/deps.rs ANY_CLOCK", "by the model's generation, the cube's own number and its rules'"),
+    ("saltydb-core/src/rules/deps.rs ANY_CLOCK", "by which rules the model has"),
     (
         "saltydb-core/src/rules/eval.rs SNAPSHOT_READS",
         "by the cube's own number, its data, its dimensions and what its rules read; cells are the same for everyone",

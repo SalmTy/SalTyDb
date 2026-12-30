@@ -10,7 +10,11 @@ use crate::name::names_equal;
 #[derive(Debug)]
 pub struct CubeRules {
     pub text: String,
-    pub(super) compiled: RwLock<Option<(u64, Arc<std::result::Result<Compiled, RuleError>>)>>,
+    /// The rules compiled: as asked for last on a model of the database, and
+    /// on one of a transaction or a sandbox (see `compiled`).
+    pub(super) compiled: RwLock<[Option<Kept>; 2]>,
+    /// What the text names (`None`: it cannot be read as rules).
+    facts: std::sync::OnceLock<Option<Facts>>,
     /// Unique per rules text instance (cache validity).
     pub(super) id: u64,
     /// What the areas of its text statements name (see `gives_attribute`).
@@ -55,7 +59,8 @@ impl CubeRules {
     fn with_id(text: String, id: u64) -> Arc<CubeRules> {
         Arc::new(CubeRules {
             text,
-            compiled: RwLock::new(None),
+            compiled: Default::default(),
+            facts: Default::default(),
             id,
             named: Default::default(),
             published: Default::default(),
@@ -133,23 +138,43 @@ impl CubeRules {
         })
     }
 
+    /// What the text names.
+    pub(super) fn facts(&self) -> Option<&Facts> {
+        self.facts.get_or_init(|| Facts::of(&self.text)).as_ref()
+    }
+
     /// Compiled rules for a model snapshot (compile errors make the rules
     /// inactive, as in the reference server).
+    ///
+    /// They are kept by the structure of all they lead to
+    /// (`rules_structure`), and where that is another, taken over if what
+    /// their compilation was told by the model is as it was (see `Rests`):
+    /// an element added is none of the rules' unless they ask for its name.
+    /// (Rules of 500 statements were compiled again, 6 ms, for every element
+    /// a load added before it wrote the element's cell.)
+    ///
+    /// Two are kept: one for the models of the database and one for those
+    /// staged or shown in a sandbox. A long load goes on from its own, and
+    /// those who read the cube meanwhile from theirs.
     pub fn compiled(&self, model: &Model, cube: &Cube) -> Arc<std::result::Result<Compiled, RuleError>> {
-        // Compiled rules depend on the rule text (fixed per CubeRules) and the
-        // structure of the dimensions they resolve: reuse them while that
-        // structure is unchanged.
-        let key = |c: &std::result::Result<Compiled, RuleError>| match c {
-            Ok(c) => rules_structure(model, cube, c),
-            Err(_) => model.generation ^ GENERATION_DOMAIN,
-        };
-        if let Some((k, c)) = self.compiled.read().as_ref() {
-            if *k == key(c) {
-                return c.clone();
+        let key = structure_with(model, cube, self);
+        let staged = model.generation >= crate::database::SCRATCH_FROM;
+        let held = {
+            let kept = self.compiled.read();
+            if let Some(k) = kept.iter().flatten().find(|k| k.key == key) {
+                return k.compiled.clone();
             }
-        }
-        let c = Arc::new(compile(&self.text, model, cube));
-        if stats::tracing() {
+            let order = if staged { [1, 0] } else { [0, 1] };
+            let holds = |k: &&Kept| k.rests.hold(model, self.facts());
+            order.into_iter().filter_map(|i| kept[i].as_ref()).find(holds).map(|k| k.compiled.clone())
+        };
+        let rests = Rests::of(model, cube, self.facts());
+        let fresh = held.is_none();
+        let c = held.unwrap_or_else(|| {
+            stats::bump(|s| s.rules_compiled += 1);
+            Arc::new(compile(&self.text, model, cube))
+        });
+        if fresh && stats::tracing() {
             if let Ok(compiled) = c.as_ref() {
                 for s in describe(cube, compiled) {
                     crate::diag!(
@@ -163,26 +188,15 @@ impl CubeRules {
                 }
             }
         }
-        *self.compiled.write() = Some((key(&c), c.clone()));
-        c
-    }
-
-    /// The compiled rules at hand, whatever structure they were compiled
-    /// for (what they read by name is the same): for following rules from
-    /// cube to cube without validating each one.
-    pub(super) fn any_compiled(&self, model: &Model, cube: &Cube) -> Arc<std::result::Result<Compiled, RuleError>> {
-        if let Some((_, c)) = self.compiled.read().as_ref() {
-            return c.clone();
+        let mut kept = self.compiled.write();
+        if fresh && !staged {
+            // (What a transaction left behind goes with what it began on.)
+            kept[1] = None;
         }
-        let c = Arc::new(compile(&self.text, model, cube));
-        // Not validated: `compiled` computes the key when it is asked.
-        *self.compiled.write() = Some((UNVALIDATED, c.clone()));
+        kept[usize::from(staged)] = Some(Kept { key, rests, compiled: c.clone() });
         c
     }
 }
-
-/// The key of compiled rules whose structure has not been worked out.
-pub(super) const UNVALIDATED: u64 = 0x5EED_0000_0000_0001;
 
 // ---------------------------------------------------------------------------
 // Compilation
@@ -816,7 +830,7 @@ impl Func {
     }
 
     /// Whether its first argument names a dimension.
-    fn names_a_dimension(self) -> bool {
+    pub(super) fn names_a_dimension(self) -> bool {
         matches!(
             self.kind,
             FuncKind::Attribute { .. }
@@ -1228,7 +1242,7 @@ impl Compiler<'_> {
 
 /// The element functions that take a hierarchy of its own: the function
 /// asked of `Dimension:Hierarchy`, and how many arguments they take.
-fn per_hierarchy(name: &str) -> Option<(&'static str, usize)> {
+pub(super) fn per_hierarchy(name: &str) -> Option<(&'static str, usize)> {
     Some(match name {
         "ELEMENTLEVEL" => ("ELLEV", 3),
         "ELEMENTCOMPONENT" => ("ELCOMP", 4),

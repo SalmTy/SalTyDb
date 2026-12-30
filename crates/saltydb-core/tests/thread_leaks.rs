@@ -8,5 +8,7 @@ mod faults;
 mod keys;
 #[path = "thread_leaks/kit.rs"]
 mod kit;
+#[path = "thread_leaks/links.rs"]
+mod links;
 #[path = "thread_leaks/random.rs"]
 mod random;

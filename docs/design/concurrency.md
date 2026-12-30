@@ -91,6 +91,47 @@ in a thread-local must be gone when it ends, also by a panic:
   model by its generation. A model that is being staged has a generation of its own at every
   change (`stage::stage`), the cells of an attribute cube included, which are a dimension's; it
   shares none with the model it was copied from.
+* A generation says that nothing at all has changed, and a load that adds elements and writes their
+  cells in turn has a new one at every step. So what costs more than a look at a few dimensions is
+  kept by what it rests on, not by the generation (next section).
+
+### What is kept about rules, and by what
+
+| What | Kept by | Found again |
+| --- | --- | --- |
+| What a cube's rules lead to (`REACH` in `core/src/rules/deps.rs`): the cubes, their places in the model, the dimensions of them all | which rules there are (`Rules::stamp`), which cubes over which dimensions (`Cubes::shape`), and the rules asked about | when rules are set, or a cube is made or deleted |
+| Whether any rules read the clock (`ANY_CLOCK`) | `Rules::stamp` | when rules are set |
+| The structure rules depend on (`STRUCTURES`): one number of the versions of those dimensions, which cube has which of them, and the rules | the generation, the cube's number, the rules | at every generation: a look at each dimension once, however many cubes there are |
+| Compiled rules (`CubeRules::compiled`) | that structure; and where it is another, taken over if the model tells their compilation the same (`Rests` in `core/src/rules/facts.rs`) | when a name they ask for may mean something else, a cube is made or deleted, or attributes come to be given by rules |
+
+Why no model is given what is another's:
+
+* The numbers of `core/src/model/kept.rs` and the versions and `names` of a dimension are each taken
+  from one count of the process at every change that matters, and go with the copy of a model. Two
+  models with the same one hold the same there, whichever they are: a staged model, the one it was
+  copied from, a sandbox's view, another database with the same names. What a transaction changed and
+  gave up (rolled back, failed, or one set of several that failed) has numbers nobody has again. The
+  maps can be changed only through functions that renew them.
+* What rules lead to is told from their texts (`Facts`), so it rests on the texts and the cubes alone,
+  not on whether some rules compile in the model at hand.
+* A compilation asks the model for the cubes named, for attributes given by rules, and for the
+  meaning of names in the dimensions of those cubes: which element, of which type. `Dimension::names`
+  is another number after any change that may change a meaning. An element added, an edge, a weight,
+  an attribute's value change none but that of the names given: those are kept by a hash, the last
+  32 with the number that stood before each, and compiled rules are taken over only along that line,
+  and only if the text asks for none of them. A dimension changed in another transaction from the same
+  state is on another line. Where a change fails half way, or rules give aliases, nothing is taken as
+  known.
+* Values (totals, sets of cells, leaves) are kept by the structure and the data's versions, as they
+  were: an element added is another structure to them.
+
+What it holds: per thread at most 4,096 entries of each table, and none is added by a step of a load
+but in `STRUCTURES` (32 bytes); per cube with rules two compiled forms at most, most often one shared
+(the database's models have one place, those staged or shown in a sandbox the other, so that a long
+load and the readers beside it do not take turns compiling).
+
+`core/tests/load_work.rs` counts the work of such loads, `core/tests/thread_leaks/links.rs` reads models
+that differ in one part of a key alone, and `core/tests/load_in_turns.rs` measures them.
 
 `tests/thread_leaks` of the engine and of the server ask the same of whole requests: one after
 another on one thread, and many at once on few, each answer against the one given alone.
