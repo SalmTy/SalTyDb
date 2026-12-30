@@ -2232,7 +2232,7 @@ impl ElementFn {
 
 mod mutations;
 mod names;
-pub(crate) use names::{name_hash, Names};
+pub(crate) use names::{name_hash, Before};
 
 #[cfg(test)]
 mod tests;

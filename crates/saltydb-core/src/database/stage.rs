@@ -13,7 +13,7 @@ pub(super) fn dim_mut<'a>(model: &'a mut Model, name: &str) -> Result<&'a mut Di
 
 /// `dim_mut`, for a change that may turn out to have given names alone (see
 /// `Dimension::only_named`, which is told what the second is of).
-fn dim_mut_noting<'a>(model: &'a mut Model, name: &str) -> Result<(&'a mut Dimension, crate::dimension::Names)> {
+fn dim_mut_noting<'a>(model: &'a mut Model, name: &str) -> Result<(&'a mut Dimension, crate::dimension::Before)> {
     let d = dim_mut_keeping_version(model, name)?;
     let before = d.touch_noting();
     Ok((d, before))
