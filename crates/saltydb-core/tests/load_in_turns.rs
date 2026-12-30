@@ -291,7 +291,7 @@ fn a_query_after_a_change_where_rules_give_aliases() {
                         })
                         .collect();
                     ms.sort_by(f64::total_cmp);
-                    println!("QUERY | {what} | {:.4}ms | {:.4}ms", ms[0], ms[ms.len() / 2]);
+                    println!("QUERY | {what} | {:.4} ms each | {:.4} ms each", ms[0], ms[ms.len() / 2]);
                 }
             }
         }

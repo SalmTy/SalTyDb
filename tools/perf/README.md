@@ -33,6 +33,11 @@ out, so a new measurement only has to print its results. Changing a line's
 wording makes it a new figure. `--parse FILE` shows what a saved test output
 yields.
 
+Print a time that may be well under a millisecond as `0.0412 ms each` or
+`41.2 us each`: a difference of 0.5 ms or less in a plain duration (`0.04ms`)
+counts as noise and is never reported. `run.test.mjs` checks this for the
+measurements that print such times.
+
 When a run fails:
 
 - **Work counters** (cells evaluated, sets listed, scans) don't depend on how

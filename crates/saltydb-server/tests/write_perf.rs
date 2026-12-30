@@ -62,7 +62,7 @@ fn rows(what: &str, db: &Arc<Database>, cube: &str, writers: &[u32]) {
     for (of, cells) in [("a cell", 1), ("100 cells", 100)] {
         for w in writers {
             let (a_second, median) = written(db, cube, *w, cells);
-            println!("| {what} | {of} | {w} | {a_second:.0} writes/s | {median:.0}us |");
+            println!("| {what} | {of} | {w} | {a_second:.0} writes/s | {median:.1} us each |");
         }
     }
 }
