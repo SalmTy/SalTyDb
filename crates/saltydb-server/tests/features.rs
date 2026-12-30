@@ -3667,7 +3667,7 @@ fn responses_are_compressed_for_clients_that_accept_it() {
         let accept = accept.map_or(String::new(), |a| format!("Accept-Encoding: {a}\r\n"));
         write!(
             s,
-            "{method} /{path}/{resource} HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Type: application/json\r\n{accept}Content-Length: {}\r\n\r\n{body}",
+            "{method} /{path}/{resource} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\n{accept}Content-Length: {}\r\n\r\n{body}",
             body.len()
         )
         .unwrap();

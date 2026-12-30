@@ -1070,7 +1070,7 @@ fn a_removed_node_shuts_its_member_of_the_catalog_down() {
     wait_until("catalog replication", || {
         nodes.iter().all(|n| n.db().visible_catalog() == nodes[0].db().visible_catalog())
     });
-    let catalog_term = |n: &Node| n.ok("POST", "/saltydb.ClusterStatus", json!({}))["Groups"][0]["Term"].clone();
+    let catalog_term = |n: &Node| n.registry.cluster().unwrap().status("SalTyDB")["Groups"][0]["Term"].clone();
     assert_ne!(catalog_term(&nodes[2]), json!(0));
     let (s, body) = nodes[0].call("POST", "/saltydb.RemoveNode", Some(json!({ "Id": "c" })));
     assert_eq!(s, 204, "{body}");
@@ -1403,8 +1403,9 @@ fn reports(nodes: &[Node]) -> String {
 }
 
 /// The groups node `n` has a running member of.
+/// (Not asked by a request: a node that was removed answers none.)
 fn groups_of(n: &Node) -> usize {
-    let status = n.ok("POST", "/saltydb.ClusterStatus", json!({}));
+    let status = n.registry.cluster().unwrap().status("SalTyDB");
     status["Groups"].as_array().unwrap().iter().filter(|g| g["Term"] != json!(0)).count()
 }
 
@@ -1676,6 +1677,8 @@ fn a_node_removed_is_a_stranger() {
         assert!(n.db().model().dimension("After").is_err(), "a stranger changed the model");
     }
     wait_until("d's members shut down", || groups_of(d) == 0);
+    // And its users are answered no more: what it has of them is of before.
+    assert_eq!(d.call("GET", "/Dimensions", None).0, 503);
     for n in nodes {
         n.stop();
     }

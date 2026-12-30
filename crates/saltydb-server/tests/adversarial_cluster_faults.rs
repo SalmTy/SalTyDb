@@ -2922,9 +2922,10 @@ fn a_node_removed_while_it_is_cut_off_leaves_its_groups_once_it_is_back() {
     let mut ledger = Ledger::default();
     ledger.fill_again(&fleet, &[0, 1, 2, 3], "K0", 0..8);
     let d = fleet.n(3);
+    // (Not asked by a request: a node that was removed answers none.)
     let terms = |n: &Node| -> Vec<Value> {
-        let status = n.status().unwrap_or(Value::Null);
-        status["Groups"].as_array().into_iter().flatten().map(|g| g["Term"].clone()).collect()
+        let status = n.registry.cluster().unwrap().status(n.registry.default_db().name());
+        status["Groups"].as_array().unwrap().iter().map(|g| g["Term"].clone()).collect()
     };
     fleet.isolate(3);
     // (Asked again where a group had no leader yet after the cut.)
@@ -2934,10 +2935,11 @@ fn a_node_removed_while_it_is_cut_off_leaves_its_groups_once_it_is_back() {
     let up: Vec<Arc<Node>> = [0, 1, 2].iter().map(|i| fleet.n(*i)).collect();
     fleet.rejoin(3);
     wait_until("d's members of the groups to shut down", || {
-        // (The configurations name it: it may ask the shard's leader.)
         assert_eq!(d.leaves("K0").and_then(|read| ledger.wrong(&read)), None, "read through d");
         terms(&d).iter().all(|t| *t == json!(0))
     });
+    // (Though the configurations name it, it asks nobody more and serves nobody.)
+    assert_eq!(d.call("POST", "/saltydb.ClusterStatus", Some(json!({}))).0, 503);
     let before: Vec<_> = up.iter().map(|n| terms(n)).collect();
     std::thread::sleep(Duration::from_millis(1500));
     assert_eq!(up.iter().map(|n| terms(n)).collect::<Vec<_>>(), before, "a term moved");
