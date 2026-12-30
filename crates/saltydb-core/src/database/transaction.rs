@@ -1054,12 +1054,14 @@ impl Transaction<'_> {
                     }
                 }
                 published.into_iter().for_each(|next| db.publish(next));
+                // (Shared before the stores settle, which may take long.)
+                let gate = shared.or_else(|| alone.map(parking_lot::RwLockWriteGuard::downgrade));
                 drop(applying);
                 drop(paused);
                 if cells >= SETTLE_CELLS {
                     written.iter().for_each(|c| c.settle());
                 }
-                drop((shared, alone));
+                drop(gate);
                 db.notify_catalog();
                 // On disk before it is acknowledged, with the locks released.
                 db.wal.wait_durable(lsn)?;
