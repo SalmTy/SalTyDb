@@ -283,6 +283,40 @@ impl Cluster {
         self.is_out.load(Ordering::Acquire)
     }
 
+    /// Whether this node was removed from the cluster, and has learned it.
+    pub(crate) fn is_removed(&self) -> bool {
+        self.is_removed.load(Ordering::Acquire)
+    }
+
+    /// What is said of this node once it was removed.
+    pub(super) fn removed_text(&self) -> String {
+        format!(
+            "this node ({}, number {}) was removed from the cluster (RemoveNode): it serves nothing more. Stop it. To use the machine again: empty all its data folders, start it and add it (AddNode)",
+            self.config.node_id,
+            self.me()
+        )
+    }
+
+    /// This node was removed from the cluster: it answers no user from now
+    /// on, and keeps that in its folders. (Users, memberships and rights are
+    /// here as they were when it was removed, for as long as it runs: one
+    /// disabled since went on through it.)
+    pub(super) fn taken_out(&self) {
+        if self.is_removed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        tracing::warn!("{}.", self.removed_text());
+        let registry = self.serving();
+        let mut places = self.places.lock();
+        for db in registry.iter().flat_map(|r| r.databases()) {
+            let Some(place) = places.get_mut(db.name()) else { continue };
+            place.removed = true;
+            if let Err(e) = place.write(db) {
+                tracing::warn!(database = db.name(), error = %e, "the folder does not keep that this node was removed: it learns so again at its next start");
+            }
+        }
+    }
+
     /// What is said of this node once it was declared lost.
     pub(super) fn out_text(&self) -> Option<String> {
         let out = self.out.read().clone()?;

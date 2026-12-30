@@ -227,6 +227,9 @@ impl Cluster {
         // the change, whichever comes last).
         // And the catalog's, on a node removed from the cluster.
         let removed = !m.nodes.iter().any(|n| n.id == self.me());
+        if removed && self.held() != NO_NUMBER {
+            self.taken_out();
+        }
         let gone: Vec<(String, Group)> =
             self.groups.read().keys().filter(|(_, g)| g.map_or(removed, |s| !local.contains(&s))).cloned().collect();
         for (db, group) in gone {
@@ -823,15 +826,18 @@ impl Cluster {
             .collect()
     }
 
-    /// Whether what another node asks is answered: one of the cluster's (the
-    /// configuration's among them), or one on its way out. A node that has
-    /// left every group is a stranger, whatever connections it kept.
+    /// Whether what another node asks is answered: one of the cluster's, or
+    /// one on its way out. A node that has left every group is a stranger,
+    /// whatever connections it kept and whoever names it in `Cluster.Nodes`:
+    /// that list says who founds a cluster, and a node goes by it until it is
+    /// in one. (A node that was removed was answered for as long as another's
+    /// list named it: cells, queries, changes. One added while this node was
+    /// away is learned of as it asks: see `learn_of`.)
     pub(super) fn counted(&self, node: &str) -> bool {
-        if self.config.node(node).is_some() {
-            return true;
-        }
         let member = self.membership.read().id_of(node).is_some();
-        member || self.leaving().iter().any(|n| n.name == node)
+        member
+            || self.leaving().iter().any(|n| n.name == node)
+            || self.config.node(node).is_some() && !self.places.lock().values().any(Place::used)
     }
 
     /// Asks the other nodes for a node this one does not know: its number, if
@@ -1395,6 +1401,9 @@ impl Cluster {
                 "this node was removed from the cluster while it was down or cut off: it takes no more part in it. Stop it. To add it again, send another node its removal once more first (RemoveNode, which finishes one that stopped halfway, and answers 404 where none did), then empty all its data folders, start it and add it (AddNode)"
             ),
             None => {}
+        }
+        if group.is_none() {
+            self.taken_out();
         }
         self.groups.write().remove(&key);
         self.contact.lock().remove(&key);

@@ -84,6 +84,66 @@ fn a_node_with_a_shorter_list_gets_a_number_of_its_own() {
     running.into_iter().chain([d]).for_each(stopped);
 }
 
+/// A node that was removed and runs on is answered by no other, though each
+/// one's list names it: neither a cell nor a change. (It was, for as long as
+/// a list did.) It serves nobody itself from the moment it knows, also after
+/// a start, nor one that was cut off meanwhile and hears of it later. Emptied
+/// and added again, it is a node as any other.
+#[test]
+fn a_removed_node_is_a_stranger_whatever_the_lists_say() {
+    let list = ["a", "b", "c", "d"];
+    let (nodes, mut running) = founded(&list, &list);
+    let d = running.pop().unwrap();
+    let others = [&running[0], &running[1], &running[2]];
+    remove(&running[0], "d");
+    wait_long("node d to close", || closed(&d, "P").is_some(), || said(&[&d]));
+    let why = closed(&d, "P").unwrap();
+    assert!(why.contains("was removed from the cluster") && d.served("P").is_err(), "{why}");
+    let stranger = || others.iter().all(|n| !cluster(n).counted("d"));
+    wait_long("node d a stranger to every node", stranger, || said(&others));
+    // Asked by what it knows of them, over a connection of now.
+    let refused = |d: &Node| {
+        let db = d.get("P").unwrap();
+        for n in ["a", "b", "c"] {
+            let to = cluster(&running[0]).membership().id_of(n).unwrap();
+            for msg in [
+                Msg::Nodes,
+                Msg::CubeCells { db: "P".into(), cube: "K0".into(), scan: 0, start: 0, limit: 10 },
+                Msg::Execute {
+                    db: "P".into(),
+                    group: None,
+                    ops: vec![Op::CreateDimension { name: "After".into() }],
+                    holder: Default::default(),
+                    catalog: 0,
+                    user: None,
+                },
+            ] {
+                let e = cluster(d).call(to, &msg, true, Wait::For(CATALOG_ASK)).err().map(|e| e.to_string());
+                assert!(e.as_ref().is_some_and(|e| e.contains("node d has left the cluster")), "{n}: {e:?}");
+            }
+        }
+        assert!(db.execute(vec![Op::CreateDimension { name: "After".into() }]).is_err());
+    };
+    refused(&d);
+    assert!(others.iter().all(|n| n.get("P").unwrap().model().dimension("After").is_err()));
+    stopped(d);
+    let d = nodes.start("d", &list);
+    assert!(closed(&d, "P").is_some_and(|why| why.contains("was removed")), "open after a start");
+    let d = emptied(&nodes, d, "d", &list);
+    add(&nodes, &running[1], "d");
+    wait_cell(&[&d], "K0", 7.0);
+    assert_eq!(closed(&d, "P"), None);
+    write(&d, "P", "K1", 8.0);
+    wait_cell(&[&d, &running[0]], "K1", 8.0);
+    // Down while it is removed: what it hears then is that no group has it.
+    stopped(d);
+    remove(&running[0], "d");
+    let d = nodes.start("d", &list);
+    wait_long("node d to learn of it", || cluster(&d).is_removed(), || said(&[&d, &running[0]]));
+    assert!(closed(&d, "P").is_some_and(|why| why.contains("was removed")));
+    running.into_iter().chain([d]).for_each(stopped);
+}
+
 /// A member that was away while a node was added, and another removed,
 /// emptied and given its new number, counts that one under its number of
 /// before. The node, whose log is empty, gives it no vote for it: the member
@@ -248,7 +308,7 @@ fn two_nodes_added_at_once_get_two_numbers() {
     remove(&running[0], "e");
     wait_long("the removal on node e", || numbering(&e).len() == 4, || said(&all));
     let refused = cluster(&e).remove_node("a").expect_err("changed by a node that was removed");
-    assert!(refused.to_string().contains("none of them any more"), "{refused}");
+    assert!(refused.to_string().contains("was removed from the cluster"), "{refused}");
     drop(all);
     running.into_iter().chain([d, e]).for_each(stopped);
 }

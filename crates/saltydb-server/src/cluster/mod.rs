@@ -822,6 +822,8 @@ pub struct Cluster {
     /// This node was declared lost itself: by whom, and whether at all.
     out: RwLock<Option<Out>>,
     is_out: AtomicBool,
+    /// It was removed from the cluster (see `taken_out`).
+    is_removed: AtomicBool,
     /// The nodes met of a cluster that came apart, by number.
     apart: Mutex<BTreeMap<NodeId, lineage::Stranger>>,
     /// When each number was heard.
@@ -910,6 +912,7 @@ impl Cluster {
             places.values().flat_map(|p| p.counted.clone()).filter(|n| !gone.contains_key(&n.id)).collect();
         let names: BTreeMap<NodeId, String> = places.values().flat_map(|p| p.names.clone()).collect();
         let out = places.values().find_map(|p| p.out.clone());
+        let removed = places.values().any(|p| p.removed);
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("saltydb-raft")
@@ -970,6 +973,7 @@ impl Cluster {
             story: story::Story::default(),
             lost: RwLock::default(),
             is_out: AtomicBool::new(out.is_some()),
+            is_removed: AtomicBool::new(removed),
             out: RwLock::new(out),
             apart: Mutex::default(),
             heard: RwLock::default(),

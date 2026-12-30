@@ -77,6 +77,10 @@ pub(crate) struct Place {
     /// This node was declared lost itself.
     #[serde(default)]
     pub(super) out: Option<Out>,
+    /// This node was removed from the cluster, and knows it (see
+    /// `Cluster::taken_out`).
+    #[serde(default)]
+    pub(super) removed: bool,
 }
 
 impl Place {

@@ -801,7 +801,9 @@ impl Cluster {
         }
         // (A node that has left, on a connection of before too, is told the
         // members of its groups, by which it shuts its own down.)
-        if !matches!(msg, Msg::GroupMembers { .. }) && !self.counted(node) {
+        // (And any node may ask for this one's number: one that founds a
+        // cluster learns by it that this is no first start.)
+        if !matches!(msg, Msg::GroupMembers { .. } | Msg::Number) && !self.counted(node) {
             // (Or it is back, which this node has yet to hear.)
             self.learn_later(node.clone());
             return Err(io_err(format!("node {node} has left the cluster")));

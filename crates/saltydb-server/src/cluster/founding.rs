@@ -383,6 +383,7 @@ impl Cluster {
                     names: BTreeMap::new(),
                     lost: Vec::new(),
                     out: None,
+                    removed: false,
                 };
                 place.write(db)?;
                 places.insert(db.name().to_string(), place);
@@ -444,6 +445,9 @@ impl Cluster {
     pub(crate) fn closed(&self, db: &Database) -> Option<String> {
         if self.is_out() {
             return self.out_text();
+        }
+        if self.is_removed() {
+            return Some(self.removed_text());
         }
         // (One that has a number and is not founded has yet to hear of it.)
         let place = self.places.lock().get(db.name()).map(|p| (p.caught_up, p.number));
