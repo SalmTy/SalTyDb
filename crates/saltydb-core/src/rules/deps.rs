@@ -63,7 +63,7 @@ thread_local! {
     /// be read).
     static REACH: std::cell::RefCell<FxHashMap<LinksKey, Option<Arc<Reach>>>> = std::cell::RefCell::new(FxHashMap::default());
     /// `rules_structure` per model generation.
-    static STRUCTURES: std::cell::RefCell<FxHashMap<RulesKey, u64>> = std::cell::RefCell::new(FxHashMap::default());
+    static STRUCTURES: std::cell::RefCell<FxHashMap<RulesKey, Structure>> = std::cell::RefCell::new(FxHashMap::default());
     /// Whether rules of the model may read the clock, for rules that may
     /// read any cube (see `any_clock`), by which rules there are.
     static ANY_CLOCK: std::cell::RefCell<FxHashMap<u64, bool>> = std::cell::RefCell::new(FxHashMap::default());
@@ -517,29 +517,71 @@ impl Over {
 /// one dimension of the process), and which cube has which of them and which
 /// rules (`Reach::shape`). So a model staged, rolled back or of another
 /// database has another as soon as one of those is another, and the same
-/// where none is.
+/// where none is. Where rules give one of those dimensions aliases, which
+/// model of the database they come from is part of it
+/// (`Dimension::aliases_from`): a staged model and the same one published
+/// do not find the same ones.
 pub(super) fn rules_structure(model: &Model, cube: &Cube, compiled: &Compiled) -> u64 {
     match model.cube_rules(cube) {
         Some(rules) => structure_with(model, cube, rules),
-        None => structure_of(model, reach(model, cube, compiled)),
+        None => structure_of(model, reach(model, cube, compiled)).now(model),
     }
 }
 
 /// `rules_structure` of a cube with these rules.
 pub(super) fn structure_with(model: &Model, cube: &Cube, rules: &CubeRules) -> u64 {
+    structure_kept(model, cube, rules).now(model)
+}
+
+/// `structure_with` but for the aliases that rules give: for what gives
+/// them, which goes by the names and the aliases written.
+pub(super) fn structure_as_written(model: &Model, cube: &Cube, rules: &CubeRules) -> u64 {
+    structure_kept(model, cube, rules).written
+}
+
+fn structure_kept(model: &Model, cube: &Cube, rules: &CubeRules) -> Structure {
     let key = (model.generation, cube.instance() as usize, rules.id);
     memo(&STRUCTURES, key, || structure_of(model, reach_with(model, cube, rules)))
 }
 
-fn structure_of(model: &Model, reach: Option<Arc<Reach>>) -> u64 {
+/// The structure rules depend on, as one model has it.
+#[derive(Clone)]
+struct Structure {
+    written: u64,
+    /// The dimensions among them whose elements rules give aliases, if any.
+    /// Those are looked up in the database's model of the moment, not in the
+    /// one asked about, so which that is is asked each time.
+    aliased: Option<Arc<Vec<NameKey>>>,
+}
+
+impl Structure {
+    fn now(&self, model: &Model) -> u64 {
+        let from = |d| model.dimensions.get(d)?.ruled.as_ref().map(|r| r.published_at());
+        self.aliased.iter().flat_map(|a| a.iter()).fold(self.written, |s, d| mix_version(s, from(d).unwrap_or(0)))
+    }
+}
+
+fn structure_of(model: &Model, reach: Option<Arc<Reach>>) -> Structure {
     let known = reach.as_ref().filter(|r| r.dims.is_some());
     stats::bump(|s| {
         s.structures_found += 1;
         s.structure_dims += known.map_or(0, |r| r.over.len() as u64);
     });
-    let Some(reach) = known else { return model.generation ^ GENERATION_DOMAIN };
+    let gives = |d: &Dimension| d.aliases_from() != 0;
+    let Some(reach) = known else {
+        // (Any dimension may be asked for a name.)
+        let dims = model.attribute_rules.keys().filter(|k| model.dimensions.get(*k).is_some_and(|d| gives(d)));
+        return Structure { written: model.generation ^ GENERATION_DOMAIN, aliased: some_of(dims.cloned()) };
+    };
     let version = |d| model.dimensions.get(d).map_or(u64::MAX, |d| d.version());
-    reach.over.iter().fold(mix_version(0x7a11_57c0, reach.shape), |s, d| mix_version(s, version(d)))
+    let written = reach.over.iter().fold(mix_version(0x7a11_57c0, reach.shape), |s, d| mix_version(s, version(d)));
+    let aliased = reach.over.iter().filter(|k| model.dimensions.get(*k).is_some_and(|d| gives(d)));
+    Structure { written, aliased: some_of(aliased.cloned()) }
+}
+
+fn some_of(names: impl Iterator<Item = NameKey>) -> Option<Arc<Vec<NameKey>>> {
+    let names: Vec<NameKey> = names.collect();
+    (!names.is_empty()).then(|| Arc::new(names))
 }
 
 /// Whether a statement of the cube's rules, or of the rules of a cube they

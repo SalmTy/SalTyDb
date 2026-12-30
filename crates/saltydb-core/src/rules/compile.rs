@@ -22,6 +22,9 @@ pub struct CubeRules {
     /// Of an attribute cube's rules: the database's model, and the aliases
     /// they gave with what they were worked out from (see `alias`).
     published: RwLock<std::sync::Weak<Model>>,
+    /// Which model of the database that is (its generation and one; 0: none
+    /// yet).
+    published_at: std::sync::atomic::AtomicU64,
     aliases: RwLock<Option<(u64, Arc<FxHashMap<NameKey, ElementId>>)>>,
 }
 
@@ -64,12 +67,31 @@ impl CubeRules {
             id,
             named: Default::default(),
             published: Default::default(),
+            published_at: Default::default(),
             aliases: Default::default(),
         })
     }
 
     pub(crate) fn publish(&self, model: &Arc<Model>) {
         *self.published.write() = Arc::downgrade(model);
+        // (After it: who sees the number is given the aliases of that model,
+        // or of a later one, and asks again by the next number.)
+        self.published_at.store(model.generation + 1, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Says which model of the database the aliases these rules give are
+    /// worked out from (see `alias`). It is another whenever one is
+    /// published, whatever changed: they may read any cube of it.
+    pub(crate) fn published_at(&self) -> u64 {
+        self.published_at.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The alias attributes of the dimension that these rules, its attribute
+    /// cube's, may give.
+    pub(crate) fn aliases_given<'d>(&'d self, d: &'d Dimension) -> impl Iterator<Item = &'d str> {
+        let given =
+            |a: &&crate::dimension::AttributeDef| a.kind == AttributeKind::Alias && self.gives_attribute(d, &a.name);
+        d.attributes().filter(given).map(|a| a.name.as_str())
     }
 
     /// The element an attribute cube's rules give an alias of this name, in
@@ -84,11 +106,7 @@ impl CubeRules {
         let model = self.published.read().upgrade()?;
         let (key, _) = model.attribute_rules.iter().find(|(_, r)| r.id == self.id)?;
         let d = model.dimensions.get(key)?;
-        let of: Vec<&str> = d
-            .attributes()
-            .filter(|a| a.kind == AttributeKind::Alias && self.gives_attribute(d, &a.name))
-            .map(|a| a.name.as_str())
-            .collect();
+        let of: Vec<&str> = self.aliases_given(d).collect();
         if of.is_empty() {
             return None;
         }
@@ -96,7 +114,7 @@ impl CubeRules {
         let compiled = model.compiled_attribute_rules(cube)?;
         let compiled = compiled.as_ref().as_ref().ok()?;
         let read = dependency_stamp(&model, cube, compiled);
-        let stamp = mix_version(rules_structure(&model, cube, compiled), read);
+        let stamp = mix_version(structure_as_written(&model, cube, self), read);
         let name = NameKey::new(name);
         if let Some((at, aliases)) = self.aliases.read().as_ref() {
             if *at == stamp {
@@ -151,7 +169,11 @@ impl CubeRules {
     /// their compilation was told by the model is as it was (see `Rests`):
     /// an element added is none of the rules' unless they ask for its name.
     /// (Rules of 500 statements were compiled again, 6 ms, for every element
-    /// a load added before it wrote the element's cell.)
+    /// a load added before it wrote the element's cell.) Both go by the model
+    /// the aliases given by rules come from too (`published_at`): that is
+    /// the database's, not the one compiled for, so rules compiled in the
+    /// transaction that adds an element do not find the alias it is given
+    /// by rules, and do once it is committed.
     ///
     /// Two are kept: one for the models of the database and one for those
     /// staged or shown in a sandbox. A long load goes on from its own, and

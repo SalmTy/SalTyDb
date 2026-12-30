@@ -5,7 +5,7 @@
 //! differs from the one before in it alone is read as it is. (Left out of
 //! the key, each fails.)
 
-use crate::kit::{clean, edge, open, read, rules, seen_in, write, Kit};
+use crate::kit::{clean, edge, open, read, rules, sandbox_write, seen_in, write, Kit};
 use saltydb_core::rules::stats;
 use saltydb_core::{AttributeKind, ElementType, Model, Op, Transaction};
 
@@ -245,6 +245,107 @@ fn an_alias_given_by_rules_comes_with_an_element() {
     clean();
 }
 
+/// Q with an alias that `given` gives, and cubes X, whose rules name one, W,
+/// which reads X, and T, which nothing reads yet.
+fn aliased(name: &str, given: &str) -> Kit {
+    let kit = open(name, &["q1"], &["X", "W", "T"]);
+    kit.run(vec![
+        Op::AddAttribute { dimension: "Q".into(), name: "Also".into(), kind: AttributeKind::Alias },
+        rules(crate::keys::RATES, given),
+        rules("X", "['first', 'w'] = N: 3;\n['w'] = N: 1;"),
+        rules("W", "['w'] = N: DB('X', !Q, 'w') * 10;"),
+    ]);
+    assert_eq!(kit.query("W", ["QT", "w"]), 0.0);
+    kit
+}
+
+/// The aliases rules give are those of the database's model: rules compiled
+/// in the transaction that adds the element do not find its alias, and do
+/// once it is committed, whatever had them compiled meanwhile.
+#[test]
+fn an_alias_given_by_rules_is_found_after_the_transaction_that_brings_it() {
+    let given = "['Also'] = S: IF(!Q @= 'n1', 'first', '');";
+    for how in ["written", "read", "at once", "rules too"] {
+        let kit = aliased("Brought", if how == "rules too" { "['Also'] = S: '';" } else { given });
+        let mut tx = kit.db.begin();
+        let mut start = vec![element("Q", "n1"), edge("QT", "n1", 1.0)];
+        if how == "rules too" {
+            start.push(rules(crate::keys::RATES, given));
+            start.push(rules("X", "['w'] = N: IF(!Q @= 'q1', 1, 0);\n['first', 'x'] = N: 3;\n['x'] = N: 1;"));
+        }
+        if how == "at once" {
+            // (Its number is the next: QT, q1, n1.)
+            let cells =
+                vec![saltydb_core::CellWrite { coords: vec![2, 0], value: saltydb_core::CellValue::Number(5.0) }];
+            start.push(Op::WriteCells { cube: "X".into(), cells });
+        }
+        tx.execute(start).unwrap();
+        if how != "at once" {
+            let model = tx.model();
+            read(&model, "W", ["QT", "w"]);
+            if how != "read" {
+                tx.execute(vec![write(&model, "X", ["n1", "v"], 5.0)]).unwrap();
+            }
+        }
+        tx.commit().unwrap();
+        let at = if how == "rules too" { "x" } else { "w" };
+        assert_eq!(["q1", "n1"].map(|q| kit.query("X", [q, at])), [1.0, 3.0], "{how}");
+        assert_eq!(kit.query("W", ["QT", "w"]), if how == "rules too" { 10.0 } else { 40.0 }, "{how}");
+        clean();
+    }
+}
+
+/// Rules that hold before and after, by an alias that goes from one element
+/// to another with one added: read in the transaction, they still mean the
+/// one that has it once it is committed; and the totals kept go with them.
+#[test]
+fn an_alias_given_by_rules_that_moves_is_followed_after_the_transaction() {
+    let given = "['Also'] = S: IF(!Q @= 'n1', 'first', IF(!Q @= 'q1' & DIMIX('Q', 'n1') = 0, 'first', ''));";
+    let kit = open("Moves", &["q1"], &["X", "W"]);
+    kit.run(vec![
+        Op::AddAttribute { dimension: "Q".into(), name: "Also".into(), kind: AttributeKind::Alias },
+        rules(crate::keys::RATES, given),
+    ]);
+    kit.run(vec![rules("X", "['first', 'w'] = N: 3;\n['w'] = N: 1;"), rules("W", "['w'] = N: DB('X', !Q, 'w') * 10;")]);
+    assert_eq!((kit.query("X", ["q1", "w"]), kit.query("W", ["QT", "w"])), (3.0, 30.0));
+    let mut tx = kit.db.begin();
+    tx.execute(vec![element("Q", "n1"), edge("QT", "n1", 1.0)]).unwrap();
+    let model = tx.model();
+    read(&model, "W", ["QT", "w"]);
+    tx.execute(vec![write(&model, "X", ["n1", "v"], 5.0)]).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(["q1", "n1"].map(|q| kit.query("X", [q, "w"])), [1.0, 3.0]);
+    assert_eq!((kit.query("W", ["q1", "w"]), kit.query("W", ["QT", "w"])), (10.0, 40.0));
+    clean();
+}
+
+/// An alias that comes from a cell of another cube, written later: the rules
+/// that name it find it at the next change of the model, of whatever kind.
+#[test]
+fn an_alias_given_by_rules_from_a_cell_is_found_at_the_next_model() {
+    let kit = aliased("Cells", "['Also'] = S: IF(!Q @= 'q1' & DB('T', !Q, 'v') > 0, 'first', '');");
+    kit.put("T", ["q1", "v"], 1.0);
+    kit.run(vec![Op::CreateDimension { name: "Other".into() }]);
+    assert_eq!((kit.query("X", ["q1", "w"]), kit.query("W", ["QT", "w"])), (3.0, 30.0));
+    clean();
+}
+
+/// A sandbox with changed cells is looked at with each new model just before
+/// that is published: rules compiled there do not know its aliases yet, and
+/// are not those of its readers (also where their cubes are worked out).
+#[test]
+fn an_alias_given_by_rules_is_found_beside_a_sandbox() {
+    for reads in ["", " + DB('' | 'T', !Q, 'v')"] {
+        let kit = aliased("Beside", "['Also'] = S: IF(!Q @= 'n1', 'first', '');");
+        kit.run(vec![rules("X", &format!("['first', 'w'] = N: 3{reads};\n['w'] = N: 1{reads};"))]);
+        kit.sandbox("rowan", "Plan");
+        kit.run(vec![sandbox_write(&kit.db.model(), "rowan", "Plan", "X", ["q1", "v"], 5.0)]);
+        kit.run(vec![element("Q", "n1")]);
+        assert_eq!(["q1", "n1"].map(|q| kit.query("X", [q, "w"])), [1.0, 3.0], "{reads}");
+        clean();
+    }
+}
+
 /// A condition of a cube the rules read that goes by the cells of a third:
 /// one that goes from one value to another there makes a cell where there was
 /// none, and it is among those listed for the first, and in its totals.
@@ -464,11 +565,18 @@ mod by_chance {
         );
     }
 
-    fn run(seed: u64, steps: usize) {
+    /// `given`: rules give the alias. It is found in the database's model
+    /// alone: what a transaction shows is read, and has rules compiled, but
+    /// is not what a database shows that has it all.
+    fn run(seed: u64, steps: usize, given: bool) {
         let mut chance = Chance(seed);
         let kits = [fresh("East"), fresh("West")];
-        let mut done = [first(), first()];
-        kits.iter().for_each(|k| k.run(first()));
+        let mut start = first();
+        if given {
+            start.push(rules(crate::keys::RATES, "['Also'] = S: IF(!Q @= 'n1' % !Q @= 'n3', 'a1', CONTINUE);"));
+        }
+        let mut done = [start.clone(), start.clone()];
+        kits.iter().for_each(|k| k.run(start.clone()));
         for step in 0..steps {
             let what = format!("seed {seed}, step {step}");
             let of = chance.of(2);
@@ -482,7 +590,10 @@ mod by_chance {
                 } else if tx.execute(vec![op.clone()]).is_ok() {
                     now.push(op);
                 }
-                if chance.of(4) == 0 {
+                if given {
+                    let asked: Vec<_> = (0..6).map(|_| (chance.of(CUBES), chance.of(8), chance.of(4))).collect();
+                    shown(&tx.model(), &asked);
+                } else if chance.of(4) == 0 {
                     check(&tx.model(), &now, &mut chance, &format!("{what}, in the transaction"));
                 }
             }
@@ -503,7 +614,14 @@ mod by_chance {
     #[test]
     fn works_on_many_cubes_show_what_stands() {
         for seed in [5, 71, 606, 4_242, 90_001, 777_777] {
-            run(seed, 40);
+            run(seed, 40, false);
+        }
+    }
+
+    #[test]
+    fn works_on_many_cubes_show_what_stands_where_rules_give_aliases() {
+        for seed in [6, 72, 607, 4_243, 90_002, 777_778] {
+            run(seed, 40, true);
         }
     }
 }

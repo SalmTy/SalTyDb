@@ -101,8 +101,8 @@ in a thread-local must be gone when it ends, also by a panic:
 | --- | --- | --- |
 | What a cube's rules lead to (`REACH` in `core/src/rules/deps.rs`): the cubes, their places in the model, the dimensions of them all | which rules there are (`Rules::stamp`), which cubes over which dimensions (`Cubes::shape`), and the rules asked about | when rules are set, or a cube is made or deleted |
 | Whether any rules read the clock (`ANY_CLOCK`) | `Rules::stamp` | when rules are set |
-| The structure rules depend on (`STRUCTURES`): one number of the versions of those dimensions, which cube has which of them, and the rules | the generation, the cube's number, the rules | at every generation: a look at each dimension once, however many cubes there are |
-| Compiled rules (`CubeRules::compiled`) | that structure; and where it is another, taken over if the model tells their compilation the same (`Rests` in `core/src/rules/facts.rs`) | when a name they ask for may mean something else, a cube is made or deleted, or attributes come to be given by rules |
+| The structure rules depend on (`STRUCTURES`): one number of the versions of those dimensions, which cube has which of them, and the rules; and, where rules give one of those dimensions aliases, of the database's model they come from | the generation, the cube's number, the rules (the last part is asked each time) | at every generation: a look at each dimension once, however many cubes there are |
+| Compiled rules (`CubeRules::compiled`) | that structure; and where it is another, taken over if the model tells their compilation the same (`Rests` in `core/src/rules/facts.rs`) | when a name they ask for may mean something else, a cube is made or deleted, or attributes come to be given by rules; where rules give aliases, also at each model published |
 
 Why no model is given what is another's:
 
@@ -120,8 +120,14 @@ Why no model is given what is another's:
   an attribute's value change none but that of the names given: those are kept by a hash, the last
   32 with the number that stood before each, and compiled rules are taken over only along that line,
   and only if the text asks for none of them. A dimension changed in another transaction from the same
-  state is on another line. Where a change fails half way, or rules give aliases, nothing is taken as
-  known.
+  state is on another line. Where a change fails half way, nothing is taken as known.
+* An alias that rules give is looked up in the database's model as published last, not in the model
+  that is compiled for: a transaction that adds an element does not find the alias rules give it, and
+  everybody does once it is committed, though no dimension has another version then. So the structure
+  and `Rests` hold which published model that was (`Dimension::aliases_from`), for the dimensions
+  whose rules give an alias attribute and for no others. Rules over such dimensions are compiled
+  again, and their totals worked out again, after every change of the model. An alias that comes from
+  a cell written later is found by compiled rules at the next such change, not at the write.
 * Values (totals, sets of cells, leaves) are kept by the structure and the data's versions, as they
   were: an element added is another structure to them.
 

@@ -58,9 +58,10 @@ impl Dimension {
 
     /// The change marked by [`Self::touch_noting`] gave these names and took
     /// these away (by `name_hash`), and what every other name means is as it
-    /// was `before`. (Where rules give aliases, nothing is known of names.)
+    /// was `before`. (The aliases that rules give are apart from these: see
+    /// [`Self::aliases_from`].)
     pub(crate) fn only_named(&mut self, before: Names, given: &[[u64; 2]]) {
-        if self.ruled.is_some() || given.len() > GIVEN {
+        if given.len() > GIVEN {
             return;
         }
         self.names = before;
@@ -71,6 +72,18 @@ impl Dimension {
             }
             names.given.push((names.stamp, *name));
             names.stamp = next_version();
+        }
+    }
+
+    /// Where the aliases that rules give the dimension's elements come from:
+    /// 0 where rules give none, else a number of the database's model they
+    /// are looked up in, another for each one published. (That is not the
+    /// model this dimension is of, where that is staged: `names` says
+    /// nothing of them.)
+    pub(crate) fn aliases_from(&self) -> u64 {
+        match &self.ruled {
+            Some(rules) if rules.aliases_given(self).next().is_some() => rules.published_at() + 1,
+            _ => 0,
         }
     }
 

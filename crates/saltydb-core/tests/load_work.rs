@@ -114,6 +114,51 @@ fn a_load_that_reads_compiles_nothing_again() {
     }
 }
 
+/// Nor where rules give attributes of the dimension. Aliases among them are
+/// those of the database's model: rules are compiled again once a transaction
+/// is committed, not at every step of it.
+#[test]
+fn a_load_over_attributes_given_by_rules_compiles_nothing_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(5, dir.path());
+    let give = |text: &str| Op::SetRules { cube: "}ElementAttributes_D".into(), rules: Some(text.into()) };
+    let cell = |id: u32, value| Op::WriteCells {
+        cube: "C0".into(),
+        cells: vec![CellWrite { coords: vec![id, 2], value: CellValue::Number(value) }],
+    };
+    let read = |model: &saltydb_core::Model| {
+        let got = model.read_cell(model.cube("C0").unwrap(), &[0, 1]).unwrap();
+        assert_eq!(got, CellValue::Number(5.0));
+    };
+    db.execute(vec![give("['Rate'] = N: 2;")]).unwrap();
+    let mut tx = db.begin();
+    read(&tx.model());
+    stats::take();
+    for i in 0..50 {
+        tx.execute(vec![element("D", format!("n{i}"))]).unwrap();
+        tx.execute(vec![cell(2 + i, 4.0)]).unwrap();
+        read(&tx.model());
+    }
+    tx.commit().unwrap();
+    read(&db.model());
+    assert_eq!(stats::take().rules_compiled, 0);
+
+    db.execute(vec![give("['Also'] = S: IF(!D @= 'n1', 'first', '');")]).unwrap();
+    read(&db.model());
+    stats::take();
+    let mut tx = db.begin();
+    for i in 0..50 {
+        tx.execute(vec![element("D", format!("o{i}"))]).unwrap();
+        tx.execute(vec![cell(2 + i, 5.0)]).unwrap();
+        read(&tx.model());
+    }
+    assert_eq!(stats::take().rules_compiled, 0);
+    tx.commit().unwrap();
+    (0..50).for_each(|_| read(&db.model()));
+    // (And those that give the alias.)
+    assert_eq!(stats::take().rules_compiled, 6);
+}
+
 /// Loads of one transaction an element, as a client's calls are, find nothing
 /// out again either.
 #[test]

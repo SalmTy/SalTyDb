@@ -139,7 +139,8 @@ pub(super) struct Kept {
 /// whether rules give an attribute (`AttributeRules::stamp`, and which
 /// attributes the dimension has); and which element of which type a name
 /// means, in the cube's own dimensions, those of the cubes named and those
-/// named themselves (`Dimension::names`). Never for an edge, a weight, the
+/// named themselves (`Dimension::names`; an alias that rules give, in the
+/// database's model: `Dimension::aliases_from`). Never for an edge, a weight, the
 /// value of an attribute that is no alias, or a cell: rules ask for those as
 /// they are evaluated, on the dimensions as they are then. (A text that cannot
 /// be read asks for nothing: it gives the same error whatever the model.)
@@ -147,18 +148,20 @@ pub(super) struct Kept {
 pub(super) struct Rests {
     shape: u64,
     attribute_rules: u64,
-    /// The dimensions, and what each one's names meant (0: there was none).
-    names: Box<[(NameKey, u64)]>,
+    /// The dimensions, and what each one's names meant (0: there was none),
+    /// with where the aliases given by rules came from
+    /// (`Dimension::aliases_from`).
+    names: Box<[(NameKey, u64, u64)]>,
 }
 
 impl Rests {
     pub(super) fn of(model: &Model, cube: &Cube, facts: Option<&Facts>) -> Rests {
-        let mut names: Vec<(NameKey, u64)> = Vec::new();
+        let mut names: Vec<(NameKey, u64, u64)> = Vec::new();
         let mut add = |name: &str| {
             let key = NameKey::new(name);
-            if !names.iter().any(|(k, _)| *k == key) {
-                let meant = model.dimensions.get(&key).map_or(0, |d| d.names());
-                names.push((key, meant));
+            if !names.iter().any(|(k, ..)| *k == key) {
+                let (meant, from) = model.dimensions.get(&key).map_or((0, 0), |d| (d.names(), d.aliases_from()));
+                names.push((key, meant, from));
             }
         };
         cube.dimensions().iter().for_each(|d| add(d));
@@ -174,11 +177,11 @@ impl Rests {
     pub(super) fn hold(&self, model: &Model, facts: Option<&Facts>) -> bool {
         self.shape == model.cubes.shape()
             && self.attribute_rules == model.attribute_rules.stamp()
-            && self.names.iter().all(|(key, then)| {
+            && self.names.iter().all(|(key, then, from)| {
                 let Some(d) = model.dimensions.get(key) else { return *then == 0 };
                 let mut asked = false;
                 let known = d.named_since(*then, |n| asked |= facts.is_some_and(|f| f.asks_for(n)));
-                known && !asked
+                known && !asked && d.aliases_from() == *from
             })
     }
 }
