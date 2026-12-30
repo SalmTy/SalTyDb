@@ -77,6 +77,7 @@ const MAY_STAY: &[(&str, &str)] = &[
     ("saltydb-server/src/raft/staged_tests.rs STOPS_BEFORE_APPLYING", "a setting of the tests"),
     ("saltydb-server/src/raft/staged_tests.rs DONE_KEPT", "a setting of the tests"),
     ("saltydb-server/src/rest/mod.rs BUF", "room, emptied before each use"),
+    ("saltydb-ti/src/run/cut_off_tests.rs TOLD", "a count for the tests"),
     ("saltydb-ti/src/run/extensions.rs IN_A_LOT", "a hook of the tests"),
 ];
 

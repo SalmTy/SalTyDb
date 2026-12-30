@@ -33,9 +33,15 @@ thread_local! {
 }
 
 impl Unreached {
+    /// Whether there was one.
+    #[inline]
+    pub fn any(&self) -> bool {
+        self.0.any.load(Ordering::Acquire)
+    }
+
     /// The error, as it is told, once there was one.
     pub fn told(&self) -> Option<String> {
-        self.0.any.load(Ordering::Acquire).then(|| self.0.first.lock().as_ref().map(Error::to_string)).flatten()
+        self.any().then(|| self.0.first.lock().as_ref().map(Error::to_string)).flatten()
     }
 
     /// Has the errors of the cluster met on this thread, and in work handed
