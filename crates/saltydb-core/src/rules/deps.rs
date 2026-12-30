@@ -520,9 +520,8 @@ impl Over {
 /// what was kept to be brought up to date took it as unchanged). So a model staged, rolled back or of another
 /// database has another as soon as one of those is another, and the same
 /// where none is. Where rules give one of those dimensions aliases, which
-/// model of the database they come from is part of it
-/// (`Dimension::aliases_from`): a staged model and the same one published
-/// do not find the same ones.
+/// ones is part of it (`Dimension::aliases_from`): a staged model and the
+/// same one published do not find the same.
 pub(super) fn rules_structure(model: &Model, cube: &Cube, compiled: &Compiled) -> u64 {
     match model.cube_rules(cube) {
         Some(rules) => structure_with(model, cube, rules),
@@ -569,23 +568,57 @@ fn structure_of(model: &Model, cube: &Cube, reach: Option<Arc<Reach>>) -> Struct
         s.structures_found += 1;
         s.structure_dims += known.map_or(0, |r| r.over.len() as u64);
     });
-    let gives = |d: &Dimension| d.aliases_from() != 0;
     let Some(reach) = known else {
         // (Any dimension may be asked for a name.)
-        let dims = model.attribute_rules.keys().filter(|k| model.dimensions.get(*k).is_some_and(|d| gives(d)));
+        let dims = model.attribute_rules.keys().filter(|k| model.dimensions.get(*k).is_some_and(|d| d.gives_aliases()));
         return Structure { written: model.generation ^ GENERATION_DOMAIN, aliased: some_of(dims.cloned()) };
     };
     let version = |d| model.dimensions.get(d).map_or(u64::MAX, |d| d.version());
     let cubes = std::iter::once(cube.instance()).chain(reach.cubes_of(model).map(|c| c.map_or(0, |c| c.instance())));
     let shape = cubes.fold(mix_version(0x7a11_57c0, reach.shape), mix_version);
     let written = reach.over.iter().fold(shape, |s, d| mix_version(s, version(d)));
-    let aliased = reach.over.iter().filter(|k| model.dimensions.get(*k).is_some_and(|d| gives(d)));
+    let aliased = reach.over.iter().filter(|k| model.dimensions.get(*k).is_some_and(|d| d.gives_aliases()));
     Structure { written, aliased: some_of(aliased.cloned()) }
 }
 
 fn some_of(names: impl Iterator<Item = NameKey>) -> Option<Arc<Vec<NameKey>>> {
     let names: Vec<NameKey> = names.collect();
     (!names.is_empty()).then(|| Arc::new(names))
+}
+
+/// The number of the aliases that rules give the dimensions a cube's rules
+/// lead to, which its compiled rules go by (0: none).
+pub(crate) fn aliases_behind(model: &Model, cube: &Cube) -> u64 {
+    let Some(rules) = model.cube_rules(cube).filter(|_| model.has_attribute_rules()) else { return 0 };
+    let kept = structure_kept(model, cube, rules);
+    if kept.aliased.is_none() {
+        return 0;
+    }
+    Structure { written: 0, ..kept }.now(model)
+}
+
+/// Another number once a cell is written, or was before the model was made,
+/// of a cube that the rules of an attribute cube lead to (the attributes are
+/// the dimensions': see `structure_as_written`). `None` where cells may
+/// change unseen: by the clock, or at another node of the cluster alone.
+pub(super) fn data_behind(model: &Model, cube: &Cube, rules: &CubeRules) -> Option<u64> {
+    let reach = reach_with(model, cube, rules)?;
+    if reach.clock {
+        return None;
+    }
+    let here = |c: &Cube| {
+        let Some(m) = &model.cluster else { return true };
+        let on = m.shards.get(c.shard() as usize);
+        c.attribute_dimension().is_some() || on.is_some_and(|on| m.nodes.iter().all(|n| on.contains(&n.id)))
+    };
+    let mut data = 0;
+    for c in reach.cubes_of(model).flatten() {
+        if !here(c) {
+            return None;
+        }
+        data = mix_version(data, c.data_version());
+    }
+    Some(data)
 }
 
 /// Whether a statement of the cube's rules, or of the rules of a cube they

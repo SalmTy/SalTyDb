@@ -420,6 +420,27 @@ carried! {
     work_done_together_has_its_own_router Together "router";
 }
 
+/// The parts of the work on aliases look names up as that work does, and no
+/// part of another work does so.
+#[test]
+fn the_parts_of_work_on_aliases_are_parts_of_it() {
+    use crate::rules::{as_working_out_aliases, working_out_aliases};
+    for kind in [Kind::Executor, Kind::Parts, Kind::Together] {
+        let kept = Kept::new(kind);
+        for (is, ending) in [true, false, true, false].into_iter().flat_map(|is| ENDINGS.map(|e| (is, e))) {
+            let (tell, told) = channel();
+            let (_, done) = as_working_out_aliases(is, || {
+                kept.run(move || {
+                    tell.send(working_out_aliases()).unwrap();
+                    ending.now()
+                })
+            });
+            assert!(ending.answered(&done), "{kind:?} {ending:?}");
+            assert_eq!((told.recv().unwrap(), working_out_aliases()), (is, false), "{kind:?} {ending:?}");
+        }
+    }
+}
+
 /// Everything a work has, taken to a thread that is in the middle of another
 /// work: there it has its own, also where it has none of something the other
 /// has, and the other has its own again after it.

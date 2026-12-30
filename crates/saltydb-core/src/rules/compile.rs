@@ -10,9 +10,10 @@ use crate::name::names_equal;
 #[derive(Debug)]
 pub struct CubeRules {
     pub text: String,
-    /// The rules compiled: as asked for last on a model of the database, and
-    /// on one of a transaction or a sandbox (see `compiled`).
-    pub(super) compiled: RwLock<[Option<Kept>; 2]>,
+    /// The rules compiled: as asked for last on a model of the database, on
+    /// one of a transaction or a sandbox, and while aliases are worked out
+    /// (see `compiled`).
+    pub(super) compiled: RwLock<[Option<Kept>; 3]>,
     /// What the text names (`None`: it cannot be read as rules).
     facts: std::sync::OnceLock<Option<Facts>>,
     /// Unique per rules text instance (cache validity).
@@ -21,16 +22,10 @@ pub struct CubeRules {
     named: std::sync::OnceLock<Vec<Vec<String>>>,
     /// Of an attribute cube's rules: the database's model, and the aliases
     /// they gave with what they were worked out from (see `alias`).
-    published: RwLock<std::sync::Weak<Model>>,
-    /// Which model of the database that is (its generation and one; 0: none
-    /// yet).
+    published: RwLock<Published>,
+    /// The number of that model (see `published_at`); 0: not looked for yet.
     published_at: std::sync::atomic::AtomicU64,
     aliases: RwLock<Option<(u64, Arc<FxHashMap<NameKey, ElementId>>)>>,
-}
-
-thread_local! {
-    /// While the aliases an attribute cube's rules give are worked out.
-    pub(super) static ASKED: Cell<bool> = const { Cell::new(false) };
 }
 
 impl CubeRules {
@@ -70,72 +65,6 @@ impl CubeRules {
             published_at: Default::default(),
             aliases: Default::default(),
         })
-    }
-
-    pub(crate) fn publish(&self, model: &Arc<Model>) {
-        *self.published.write() = Arc::downgrade(model);
-        // (After it: who sees the number is given the aliases of that model,
-        // or of a later one, and asks again by the next number.)
-        self.published_at.store(model.generation + 1, std::sync::atomic::Ordering::Release);
-    }
-
-    /// Says which model of the database the aliases these rules give are
-    /// worked out from (see `alias`). It is another whenever one is
-    /// published, whatever changed: they may read any cube of it.
-    pub(crate) fn published_at(&self) -> u64 {
-        self.published_at.load(std::sync::atomic::Ordering::Acquire)
-    }
-
-    /// The alias attributes of the dimension that these rules, its attribute
-    /// cube's, may give.
-    pub(crate) fn aliases_given<'d>(&'d self, d: &'d Dimension) -> impl Iterator<Item = &'d str> {
-        let given =
-            |a: &&crate::dimension::AttributeDef| a.kind == AttributeKind::Alias && self.gives_attribute(d, &a.name);
-        d.attributes().filter(given).map(|a| a.name.as_str())
-    }
-
-    /// The element an attribute cube's rules give an alias of this name, in
-    /// the database's model. (All of them are worked out when one is asked
-    /// for, and again once what they read has changed.)
-    pub(crate) fn alias(&self, name: &str) -> Option<ElementId> {
-        // (What gives the aliases goes by the names and the aliases written.)
-        let asked = crate::Scoped::set(&ASKED, true);
-        if asked.before() {
-            return None;
-        }
-        let model = self.published.read().upgrade()?;
-        let (key, _) = model.attribute_rules.iter().find(|(_, r)| r.id == self.id)?;
-        let d = model.dimensions.get(key)?;
-        let of: Vec<&str> = self.aliases_given(d).collect();
-        if of.is_empty() {
-            return None;
-        }
-        let cube = model.attribute_cube(d).ok()?;
-        let compiled = model.compiled_attribute_rules(cube)?;
-        let compiled = compiled.as_ref().as_ref().ok()?;
-        let read = dependency_stamp(&model, cube, compiled);
-        let stamp = mix_version(structure_as_written(&model, cube, self), read);
-        let name = NameKey::new(name);
-        if let Some((at, aliases)) = self.aliases.read().as_ref() {
-            if *at == stamp {
-                return aliases.get(&name).copied();
-            }
-        }
-        let mut aliases: FxHashMap<NameKey, ElementId> = FxHashMap::default();
-        for h in d.hierarchies() {
-            for e in h.members() {
-                for a in &of {
-                    if let Some(AttrValue::Text(t)) = model.attribute(d, a, e).ok()?.as_deref() {
-                        aliases.entry(NameKey::new(t)).or_insert(e);
-                    }
-                }
-            }
-        }
-        let found = aliases.get(&name).copied();
-        if cacheable(read) {
-            *self.aliases.write() = Some((stamp, Arc::new(aliases)));
-        }
-        found
     }
 
     /// Whether a text statement of an attribute cube's rules may give an
@@ -178,18 +107,20 @@ impl CubeRules {
     /// transaction that adds an element do not find the alias it is given
     /// by rules, and do once it is committed.
     ///
-    /// Two are kept: one for the models of the database and one for those
-    /// staged or shown in a sandbox. A long load goes on from its own, and
-    /// those who read the cube meanwhile from theirs.
+    /// Three are kept: one for the models of the database, one for those
+    /// staged or shown in a sandbox, and one for the work on aliases that come
+    /// from the cube (see `published_at`). A long load goes on from its own,
+    /// and those who read the cube meanwhile from theirs.
     pub fn compiled(&self, model: &Model, cube: &Cube) -> Arc<std::result::Result<Compiled, RuleError>> {
         let key = structure_with(model, cube, self);
         let staged = model.generation >= crate::database::SCRATCH_FROM;
+        let own = if working_out_aliases() { 2 } else { usize::from(staged) };
         let held = {
             let kept = self.compiled.read();
             if let Some(k) = kept.iter().flatten().find(|k| k.key == key) {
                 return k.compiled.clone();
             }
-            let order = if staged { [1, 0] } else { [0, 1] };
+            let order = [own, 0, 1, 2];
             let holds = |k: &&Kept| k.told.hold(model, self.facts(cube));
             order.into_iter().filter_map(|i| kept[i].as_ref()).find(holds).map(|k| k.compiled.clone())
         };
@@ -214,11 +145,11 @@ impl CubeRules {
             }
         }
         let mut kept = self.compiled.write();
-        if fresh && !staged {
+        if fresh && own == 0 {
             // (What a transaction left behind goes with what it began on.)
             kept[1] = None;
         }
-        kept[usize::from(staged)] = Some(Kept { key, told, compiled: c.clone() });
+        kept[own] = Some(Kept { key, told, compiled: c.clone() });
         c
     }
 }
@@ -2437,3 +2368,8 @@ pub(super) fn mark_plain_cells(e: &mut CExpr, areas: &[Vec<(usize, Vec<ElementId
 
 mod diagnose;
 pub use diagnose::*;
+
+mod given;
+use given::Published;
+pub(super) use given::ASKED;
+pub(crate) use given::{as_working_out_aliases, working_out_aliases};

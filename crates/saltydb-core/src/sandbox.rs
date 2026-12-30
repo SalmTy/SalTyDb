@@ -153,12 +153,19 @@ struct Checked {
     rules: Option<Arc<crate::rules::CubeRules>>,
     /// The versions of the cube's dimensions.
     dims: Vec<u64>,
+    /// The aliases that rules give the names in its rules (see
+    /// `rules::aliases_behind`).
+    aliases: u64,
 }
 
 impl Checked {
     fn of(model: &Model, cube: &Cube) -> Option<Checked> {
         let dims = model.cube_dims(cube).ok()?;
-        Some(Checked { rules: model.cube_rules(cube).cloned(), dims: dims.iter().map(|d| d.version()).collect() })
+        Some(Checked {
+            rules: model.cube_rules(cube).cloned(),
+            dims: dims.iter().map(|d| d.version()).collect(),
+            aliases: crate::rules::aliases_behind(model, cube),
+        })
     }
 
     fn same(&self, other: &Checked) -> bool {
@@ -167,7 +174,7 @@ impl Checked {
             (None, None) => true,
             _ => false,
         };
-        rules && self.dims == other.dims
+        rules && self.dims == other.dims && self.aliases == other.aliases
     }
 }
 

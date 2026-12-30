@@ -346,6 +346,27 @@ fn an_alias_given_by_rules_is_found_beside_a_sandbox() {
     }
 }
 
+/// A name after a `!` may hold an operator where the cube has that dimension:
+/// what such rules lead to is told by the cube's dimensions as well.
+#[test]
+fn rules_that_name_a_dimension_with_an_operator_lead_where_they_do() {
+    let kit = open("Hyphen", &["q1"], &[]);
+    let set = |text: &str| kit.run(vec![rules("Y", text)]);
+    let mut ops = dimension("Cost-Center", &["c1", "c2"]);
+    ops.extend(["X", "Y"].map(|name| cube(name, &["Cost-Center", "M"])));
+    ops.push(rules("X", "['w'] = N: DB('Y', !Cost-Center, 'w') * 10;"));
+    kit.run(ops);
+    for step in 1..4 {
+        set(&format!("['w'] = N: {step};"));
+        assert_eq!(["c1", "c2"].map(|c| kit.query("X", [c, "w"])), [f64::from(step) * 10.0; 2]);
+    }
+    kit.run(vec![rules("Y", ""), write(&kit.db.model(), "Y", ["c2", "w"], 7.0)]);
+    assert_eq!(["c1", "c2"].map(|c| kit.query("X", [c, "w"])), [0.0, 70.0]);
+    kit.run(vec![delete("Y")]);
+    assert_eq!(kit.query("X", ["c2", "w"]), 0.0);
+    clean();
+}
+
 /// A condition of a cube the rules read that goes by the cells of a third:
 /// one that goes from one value to another there makes a cell where there was
 /// none, and it is among those listed for the first, and in its totals.

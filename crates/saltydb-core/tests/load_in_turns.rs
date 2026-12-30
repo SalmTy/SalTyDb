@@ -210,3 +210,90 @@ fn elements_attributes_and_cells_in_turn() {
         }
     }
 }
+
+/// What a query takes after a change of the model, in models of few and many
+/// cubes, each with rules of 500 statements over a dimension whose elements
+/// rules give an alias, which every cube's rules name: a cell of one cube, and
+/// one of each. (Run as the loads above; `LOAD_ONLY` picks cases here too.)
+#[test]
+#[ignore = "performance measurement"]
+fn a_query_after_a_change_where_rules_give_aliases() {
+    let only = std::env::var("LOAD_ONLY").unwrap_or_default();
+    let rounds = setting("LOAD_ROUNDS", 3) * 7;
+    for cubes in [5usize, 200] {
+        for given in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let shape = Shape { name: "", cubes, over: cubes, reached: 0, rules: false, long: 0 };
+            let db = open(&shape, dir.path());
+            db.execute(vec![Op::AddAttribute {
+                dimension: "D".into(),
+                name: "Also".into(),
+                kind: AttributeKind::Alias,
+            }])
+            .unwrap();
+            let give = match given {
+                true => Op::SetRules {
+                    cube: "}ElementAttributes_D".into(),
+                    rules: Some("['Also'] = S: IF(!D @= 'd7', 'first', '');".into()),
+                },
+                false => Op::SetAttribute {
+                    dimension: "D".into(),
+                    hierarchy: String::new(),
+                    element: "d7".into(),
+                    attribute: "Also".into(),
+                    value: Some(AttrValue::Text("first".into())),
+                },
+            };
+            db.execute(vec![give]).unwrap();
+            for c in 0..cubes {
+                let mut text = "['first', 'w'] = N: 3;\n['w'] = N: ['v'] * 2;\n".to_string();
+                for i in 0..500 {
+                    text += &format!("['m{i}'] = N: IF(['v'] > {i} & ATTRN('D', !D, 'A1') < 5, ['w'] * {i}, ['v']);\n");
+                }
+                db.execute(vec![Op::SetRules { cube: format!("C{c}"), rules: Some(text) }]).unwrap();
+            }
+            let query = |of: usize| {
+                let model = db.model();
+                for c in 0..of {
+                    let got = model.read_cell(model.cube(&format!("C{c}")).unwrap(), &[7, 1]).unwrap();
+                    assert_eq!(got, CellValue::Number(3.0));
+                }
+            };
+            query(cubes);
+            let changes: [(&str, fn(usize) -> Op); 4] = [
+                ("nothing", |_| Op::WriteCells { cube: "C0".into(), cells: Vec::new() }),
+                ("a cell written", |n| Op::WriteCells {
+                    cube: "C0".into(),
+                    cells: vec![CellWrite { coords: vec![3, 0], value: CellValue::Number(n as f64) }],
+                }),
+                ("an element of another dimension", |n| element("E", format!("x{n}"))),
+                ("an element of the dimension", |n| element("D", format!("x{n}"))),
+            ];
+            let mut n = 0;
+            for (change, op) in changes {
+                for of in [1, cubes] {
+                    let what = format!(
+                        "{cubes} cubes, aliases {} | {change} | {of} read",
+                        if given { "given by rules" } else { "written" }
+                    );
+                    if !what.contains(&only) {
+                        continue;
+                    }
+                    let mut ms: Vec<f64> = (0..rounds)
+                        .map(|_| {
+                            n += 1;
+                            db.execute(vec![op(n)]).unwrap();
+                            let began = Instant::now();
+                            query(of);
+                            let took = began.elapsed().as_secs_f64() * 1e3;
+                            query(cubes);
+                            took
+                        })
+                        .collect();
+                    ms.sort_by(f64::total_cmp);
+                    println!("QUERY | {what} | {:.3} | {:.3}", ms[0], ms[ms.len() / 2]);
+                }
+            }
+        }
+    }
+}

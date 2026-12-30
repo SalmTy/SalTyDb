@@ -368,6 +368,26 @@ fn scratch_mut<R>(f: impl FnOnce(&mut Scratch) -> R) -> R {
     out
 }
 
+/// What this thread's evaluation has worked out put aside until this is
+/// dropped, for work amid it that must not take or leave any of it. That work
+/// reads the cells of other nodes, also where the evaluation only notes them
+/// (see `prefetch_remote`): its result is kept.
+struct Apart {
+    _collecting: crate::ScopedRef<Option<FxHashMap<String, Vec<Vec<ElementId>>>>>,
+    _scratch: crate::ScopedRef<Scratch>,
+    _used: crate::Scoped<bool>,
+}
+
+impl Apart {
+    fn begin() -> Apart {
+        Apart {
+            _collecting: crate::ScopedRef::set(&COLLECTING, None),
+            _scratch: crate::ScopedRef::set(&SCRATCH, Scratch::default()),
+            _used: crate::Scoped::set(&SCRATCH_USED, false),
+        }
+    }
+}
+
 /// Calls `f` with every combination of `n` indexes, the one at `d` below
 /// `len(d)`, the first turning fastest (once, all at 0, where there are
 /// none or one has nothing to turn through); stops at the first error.
@@ -450,7 +470,7 @@ pub(crate) fn undefined_read() -> (u64, u64) {
 pub(crate) static LOCALS: &[crate::kept_threads::Local] = {
     use crate::kept_threads::Local;
     &[
-        Local { name: "saltydb-core/src/rules/compile.rs ASKED", empty: || !ASKED.get() },
+        Local { name: "saltydb-core/src/rules/compile/given.rs ASKED", empty: || !ASKED.get() },
         Local { name: "saltydb-core/src/rules/consolidate.rs SPLITTING", empty: || !SPLITTING.get() },
         Local { name: "saltydb-core/src/rules/consolidate.rs FLYING", empty: || !FLYING.get() },
         Local { name: "saltydb-core/src/rules/eval.rs CHAIN", empty: || CHAIN.with_borrow(Vec::is_empty) },

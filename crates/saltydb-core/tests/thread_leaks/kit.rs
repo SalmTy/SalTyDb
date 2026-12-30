@@ -60,6 +60,15 @@ pub fn read(model: &Model, cube: &str, at: [&str; 2]) -> f64 {
 }
 
 impl Kit {
+    /// The database closed and opened again from its log.
+    pub fn reopened(self) -> Kit {
+        let Kit { db, _dir } = self;
+        let config = db.config().clone();
+        assert_eq!(Arc::strong_count(&db), 1);
+        drop(db);
+        Kit { db: Database::open(config).unwrap(), _dir }
+    }
+
     pub fn run(&self, ops: Vec<Op>) {
         self.db.execute(ops).unwrap();
     }

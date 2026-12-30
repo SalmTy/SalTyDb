@@ -2,6 +2,8 @@
 //! the one before: what the engine keeps on a thread, and what each kind of
 //! work leaves there.
 
+#[path = "thread_leaks/aliases.rs"]
+mod aliases;
 #[path = "thread_leaks/faults.rs"]
 mod faults;
 #[path = "thread_leaks/keys.rs"]

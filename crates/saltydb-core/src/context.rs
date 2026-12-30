@@ -29,6 +29,9 @@ pub struct Carried {
     /// database whose cells were worked out on the pool's threads read
     /// this node's copy of cubes that other nodes hold.)
     router: Option<std::sync::Arc<dyn crate::rules::CellRouter + Send + Sync>>,
+    /// Whether it is part of working out the aliases rules give, whose
+    /// names are looked up without them (see `CubeRules::published_at`).
+    aliases: bool,
     /// The thread the work is on.
     of: std::thread::ThreadId,
 }
@@ -44,6 +47,7 @@ impl Carried {
             unreached: crate::unreached::current(),
             hop: crate::rules::hop_from_here(),
             router: crate::rules::router_to_carry(),
+            aliases: crate::rules::working_out_aliases(),
             of: std::thread::current().id(),
         }
     }
@@ -52,7 +56,7 @@ impl Carried {
     /// snapshot and where it reads, acting for its user. What the thread
     /// was doing before is put back afterwards.
     pub fn run<R>(self, f: impl FnOnce() -> R) -> R {
-        let Carried { token, read_at, pin, user, unreached, hop, router, of } = self;
+        let Carried { token, read_at, pin, user, unreached, hop, router, aliases, of } = self;
         // (Under the router, the work is this thread's own: `Hop::Here`.)
         let f = move || match router {
             Some(router) => crate::rules::hopped(crate::rules::Hop::Here, || {
@@ -69,7 +73,7 @@ impl Carried {
         let _user = crate::audit::installed(user);
         let _read_at = crate::cube::reading_at(read_at);
         let _pin = crate::ReadPin::installed(pin);
-        f()
+        crate::rules::as_working_out_aliases(aliases, f)
     }
 }
 
@@ -113,6 +117,7 @@ mod tests {
             unreached: Some(Default::default()),
             hop: crate::rules::hop_from_here(),
             router: None,
+            aliases: true,
             of: std::thread::current().id(),
         };
         std::thread::spawn(move || {

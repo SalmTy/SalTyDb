@@ -103,8 +103,8 @@ in a thread-local must be gone when it ends, also by a panic:
 | --- | --- | --- |
 | What a cube's rules lead to (`REACH` in `core/src/rules/deps.rs`): the cubes, their places in the model, the dimensions of them all | which rules there are (`Rules::stamp`), which cubes over which dimensions (`Cubes::shape`), and the rules asked about | when rules are set, or a cube is made or deleted |
 | Whether any rules read the clock (`ANY_CLOCK`) | `Rules::stamp` | when rules are set |
-| The structure rules depend on (`STRUCTURES`): one number of the versions of those dimensions, which cube has which of them, which cubes they are, and the rules; and, where rules give one of those dimensions aliases, of the database's model they come from | the generation, the cube's number, the rules (the last part is asked each time) | at every generation: a look at each dimension once, however many cubes have it, and at the number of each cube |
-| Compiled rules (`CubeRules::compiled`) | that structure; and where it is another, taken over if the model tells their compilation the same (`Told` in `core/src/rules/facts.rs`) | when a name they ask for may mean something else, a cube is made or deleted, or attributes come to be given by rules; where rules give aliases, also at each model published |
+| The structure rules depend on (`STRUCTURES`): one number of the versions of those dimensions, which cube has which of them, which cubes they are, and the rules; and, where rules give one of those dimensions aliases, of which aliases they give | the generation, the cube's number, the rules (the last part is asked each time) | at every generation: a look at each dimension once, however many cubes have it, and at the number of each cube |
+| Compiled rules (`CubeRules::compiled`) | that structure; and where it is another, taken over if the model tells their compilation the same (`Told` in `core/src/rules/facts.rs`) | when a name they ask for may mean something else, a cube is made or deleted, or attributes come to be given by rules; where rules give aliases, also at the model published after what those rest on has changed |
 
 Why no model is given what is another's:
 
@@ -126,17 +126,27 @@ Why no model is given what is another's:
 * An alias that rules give is looked up in the database's model as published last, not in the model
   that is compiled for: a transaction that adds an element does not find the alias rules give it, and
   everybody does once it is committed, though no dimension has another version then. So the structure
-  and `Told` hold which published model that was (`Dimension::aliases_from`), for the dimensions
-  whose rules give an alias attribute and for no others. Rules over such dimensions are compiled
-  again, and their totals worked out again, after every change of the model. An alias that comes from
-  a cell written later is found by compiled rules at the next such change, not at the write.
+  and `Told` hold a number of the aliases (`Dimension::aliases_from`), for the dimensions whose rules
+  give an alias attribute and for no others. It is asked for once in every model published, and is
+  another where anything the aliases rest on is another than when it was given: the structure of the
+  rules that give them, or the data version of a cube those read (`CubeRules::published_at`). So an
+  element of another dimension, a subset or a sandbox leaves compiled rules and totals as they are, and
+  so does a write. An alias that comes from a cell written later is found by compiled rules at the next
+  change of the model, of whatever kind, not at the write. Where it cannot be told (the clock; a cube of
+  a shard that not every node of a cluster holds) the number is another in every model.
+* While aliases are worked out (`ASKED`, carried to the threads that do part of it) names are looked up
+  without those that rules give, and the number is one of its own: what is compiled and added up then is
+  not found by who reads the same cubes, and has a place of its own. The cells read are not left to
+  the evaluation in which the alias was asked for, either.
+* A model's aliases are its own before its sandboxes are looked through (`Database::publish`, and as
+  recovery replays a change): which changed cells a rule calculates is asked by them.
 * Values (totals, sets of cells, leaves) are kept by the structure and the data's versions, as they
   were: an element added is another structure to them.
 
 What it holds: per thread at most 4,096 entries of each table, and none is added by a step of a load
-but in `STRUCTURES` (32 bytes); per cube with rules two compiled forms at most, most often one shared
-(the database's models have one place, those staged or shown in a sandbox the other, so that a long
-load and the readers beside it do not take turns compiling).
+but in `STRUCTURES` (32 bytes); per cube with rules three compiled forms at most, most often one
+  shared (the database's models have one place, those staged or shown in a sandbox another, so that a
+  long load and the readers beside it do not take turns compiling, and the work on aliases the third).
 
 `core/tests/load_work.rs` counts the work of such loads, `core/tests/thread_leaks/links.rs` reads models
 that differ in one part of a key alone, and `core/tests/load_in_turns.rs` measures them.

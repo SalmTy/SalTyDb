@@ -75,14 +75,19 @@ impl Dimension {
         }
     }
 
-    /// Where the aliases that rules give the dimension's elements come from:
-    /// 0 where rules give none, else a number of the database's model they
-    /// are looked up in, another for each one published. (That is not the
-    /// model this dimension is of, where that is staged: `names` says
-    /// nothing of them.)
+    /// Whether rules may give the dimension's elements aliases.
+    pub(crate) fn gives_aliases(&self) -> bool {
+        self.ruled.as_ref().is_some_and(|rules| rules.aliases_given(self).next().is_some())
+    }
+
+    /// Which aliases rules give the dimension's elements: 0 where they give
+    /// none, else a number that stays while what the aliases rest on does
+    /// (`CubeRules::published_at`). They are looked up in the database's
+    /// model, which is not the one this dimension is of where that is staged:
+    /// `names` says nothing of them.
     pub(crate) fn aliases_from(&self) -> u64 {
         match &self.ruled {
-            Some(rules) if rules.aliases_given(self).next().is_some() => rules.published_at() + 1,
+            Some(rules) if self.gives_aliases() => rules.published_at(),
             _ => 0,
         }
     }

@@ -88,7 +88,15 @@ pub(super) fn replay_record(
     *model = staged;
     model.generation = generation;
     if changes_model {
+        // (By its own aliases, as then: they are looked up in the database's
+        // model, and there is none yet.)
+        let as_published = (model.has_attribute_rules() && !model.sandboxes.is_empty()).then(|| {
+            let as_published = Arc::new(model.clone());
+            as_published.publish_attribute_rules();
+            as_published
+        });
         crate::sandbox::recheck_all(model);
+        drop(as_published);
     }
     Ok(())
 }

@@ -1527,10 +1527,12 @@ impl Database {
     pub(super) fn publish(&self, mut model: Model) {
         model.set_engine(&self.config);
         model.sandbox_cells_per_user = self.config.max_sandbox_cells_per_user;
-        // (Under the gate: no sandbox is written meanwhile.)
-        crate::sandbox::recheck_all(&model);
         let model = Arc::new(model);
         model.publish_attribute_rules();
+        // (Under the gate: no sandbox is written meanwhile. And by the aliases
+        // the model's own rules give: by those of the model before, a sandbox
+        // lost cells that no rule calculates and kept ones that a rule does.)
+        crate::sandbox::recheck_all(&model);
         let mut held = match self.model.try_write() {
             Some(held) => held,
             None => {

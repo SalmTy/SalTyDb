@@ -195,3 +195,152 @@ fn a_reader_beside_a_load_compiles_nothing_again() {
     }
     assert_eq!(stats::take().rules_compiled, 0);
 }
+
+/// Where rules give the aliases that others name, those are compiled again
+/// after a change of the model that the aliases may come from, and after no
+/// other, nor by a write. (They were after every change: an element of another
+/// dimension, a subset, a sandbox.)
+#[test]
+fn rules_over_given_aliases_are_compiled_again_where_those_may_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(2, dir.path());
+    let rules = |cube: &str, text: &str| Op::SetRules { cube: cube.into(), rules: Some(text.into()) };
+    let cube = |name: &str| Op::CreateCube { name: name.into(), dimensions: vec!["D".into(), "M".into()] };
+    db.execute(vec![
+        Op::CreateDimension { name: "E".into() },
+        cube("Source"),
+        cube("Named"),
+        rules("}ElementAttributes_D", "['Also'] = S: IF(!D @= 'd0' & DB('Source', !D, 'v') > 0, 'first', '');"),
+        rules("Named", "['first', 'w'] = N: 3;\n['w'] = N: 1;"),
+    ])
+    .unwrap();
+    let write = |cube: &str, value| {
+        let cells = vec![CellWrite { coords: vec![0, 0], value: CellValue::Number(value) }];
+        db.execute(vec![Op::WriteCells { cube: cube.into(), cells }]).unwrap();
+    };
+    let compiled = |cell: f64| {
+        let model = db.model();
+        let got = model.read_cell(model.cube("Named").unwrap(), &[0, 1]).unwrap();
+        assert_eq!(got, CellValue::Number(cell));
+        stats::take().rules_compiled
+    };
+    ["Source", "C0", "Named"].into_iter().for_each(|cube| write(cube, 1.0));
+    compiled(3.0);
+    // What no alias comes from.
+    let sandbox = || ("rowan".to_string(), "Plan".to_string());
+    let subset = Op::CreateSubset {
+        dimension: "D".into(),
+        hierarchy: String::new(),
+        name: "Some".into(),
+        expression: None,
+        elements: vec!["d0".into()],
+    };
+    let cells = vec![CellWrite { coords: vec![0, 2], value: CellValue::Number(5.0) }];
+    for ops in [
+        vec![element("E", "e0".into())],
+        vec![element("E", "e1".into()), element("E", "e2".into())],
+        vec![subset],
+        vec![Op::CreateDimension { name: "F".into() }],
+        vec![Op::CreateSandbox { owner: sandbox().0, name: sandbox().1 }],
+        vec![Op::SandboxWrite { owner: sandbox().0, name: sandbox().1, cube: "Named".into(), cells }],
+        vec![Op::DeleteSandbox { owner: sandbox().0, name: sandbox().1 }],
+        vec![rules("C1", "['w'] = N: 7;")],
+    ] {
+        let what = format!("{ops:?}");
+        db.execute(ops).unwrap();
+        assert_eq!(compiled(3.0), 0, "{what}");
+    }
+    for cube in ["C0", "Named", "Source"] {
+        write(cube, 2.0);
+        assert_eq!(compiled(3.0), 0, "a write into {cube}");
+    }
+    // What one may come from: a cell of the cube they are read from, once the
+    // model is another; an element of the dimension; the rules themselves.
+    // (The rules that give the alias go on as they are, but for the last.)
+    for (ops, cell, again) in [
+        (vec![element("E", "e3".into())], 3.0, 1),
+        (vec![element("E", "e4".into())], 3.0, 0),
+        (vec![element("D", "d1".into())], 3.0, 1),
+        (vec![rules("}ElementAttributes_D", "['Also'] = S: IF(!D @= 'd1', 'first', '');")], 1.0, 2),
+        (vec![element("E", "e5".into())], 1.0, 0),
+    ] {
+        let what = format!("{ops:?}");
+        db.execute(ops).unwrap();
+        assert_eq!(compiled(cell), again, "{what}");
+    }
+}
+
+/// A cube the aliases come from whose own rules name one has them compiled
+/// for the work on the aliases and for its readers: neither takes the place
+/// of the other, as cells of it are written.
+#[test]
+fn a_cube_aliases_come_from_keeps_its_rules_beside_the_work_on_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(1, dir.path());
+    let rules = |cube: &str, text: &str| Op::SetRules { cube: cube.into(), rules: Some(text.into()) };
+    db.execute(vec![
+        rules("}ElementAttributes_D", "['Also'] = S: IF(!D @= 'd0' & DB('C0', !D, 'v') > 0, 'first', '');"),
+        rules("C0", "['first', 'w'] = N: 3;\n['w'] = N: 1;"),
+    ])
+    .unwrap();
+    let write = |value: f64| {
+        let cells = vec![CellWrite { coords: vec![0, 0], value: CellValue::Number(value) }];
+        db.execute(vec![Op::WriteCells { cube: "C0".into(), cells }]).unwrap();
+    };
+    let step = |value: f64| {
+        write(value);
+        let model = db.model();
+        // (By the alias: worked out again, as what it comes from was written.)
+        let d = model.dimension("D").unwrap();
+        assert_eq!(d.lookup_default("first"), Some(0));
+        assert_eq!(model.read_cell(model.cube("C0").unwrap(), &[0, 1]).unwrap(), CellValue::Number(3.0));
+    };
+    // (The write that gives the alias, and a change of the model after it.)
+    write(1.0);
+    db.execute(vec![Op::CreateDimension { name: "F".into() }]).unwrap();
+    step(2.0);
+    stats::take();
+    (3..20).for_each(|n| step(f64::from(n)));
+    assert_eq!(stats::take().rules_compiled, 0);
+}
+
+/// Where it cannot be told whether an alias has changed, rules that name one
+/// are compiled again after every change of the model: aliases that go by the
+/// clock, and by the cells of a shard that not every node of a cluster holds.
+#[test]
+fn rules_over_aliases_that_may_change_unseen_are_compiled_again() {
+    let compiled = |given: &str, holders: Option<Vec<u64>>| {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(1, dir.path());
+        let rules = |cube: &str, text: &str| Op::SetRules { cube: cube.into(), rules: Some(text.into()) };
+        db.execute(vec![
+            rules("}ElementAttributes_D", given),
+            Op::CreateCube { name: "Named".into(), dimensions: vec!["D".into(), "M".into()] },
+            rules("Named", "['first', 'w'] = N: 3;\n['w'] = N: 1;"),
+        ])
+        .unwrap();
+        if let Some(on) = holders {
+            let node = |id| saltydb_core::MemberNode { id, name: format!("n{id}"), address: String::new() };
+            let nodes = vec![node(1), node(2)];
+            let membership =
+                saltydb_core::ClusterMembership { cluster: 1, next: 3, nodes, shards: vec![on], lost: Vec::new() };
+            db.execute(vec![Op::SetClusterMembership { membership }]).unwrap();
+        }
+        let read = || {
+            let model = db.model();
+            let got = model.read_cell(model.cube("Named").unwrap(), &[0, 1]).unwrap();
+            assert_eq!(got, CellValue::Number(3.0));
+        };
+        read();
+        stats::take();
+        db.execute(vec![Op::CreateDimension { name: "F".into() }]).unwrap();
+        read();
+        stats::take().rules_compiled
+    };
+    let by = |condition: &str| format!("['Also'] = S: IF(!D @= 'd0' & {condition}, 'first', '');");
+    let (cells, clock) = (by("DB('C0', !D, 'v') = 0"), by("NOW() > 1"));
+    assert_eq!(compiled(&cells, None), 0);
+    assert_eq!(compiled(&cells, Some(vec![1, 2])), 0);
+    assert!(compiled(&cells, Some(vec![1])) > 0);
+    assert!(compiled(&clock, None) > 0);
+}
