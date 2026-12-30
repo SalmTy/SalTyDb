@@ -224,6 +224,8 @@ pub struct Compiled {
     pub(super) series: Option<Series>,
     /// Whether any statement can apply to leaf numeric cells.
     pub(super) leaf_rules: bool,
+    /// Whether any statement can apply to totals.
+    pub(super) total_rules: bool,
     /// Cubes read through `DB` with a literal name (`None`: a cube name is
     /// computed, so any cube may be read).
     pub(super) deps: Option<Vec<String>>,
@@ -2122,6 +2124,7 @@ pub(super) fn compile_statements(
     }
     let series = mark_chains(&mut out, &dims, &own);
     let leaf_rules = out.iter().any(|s| matches!(s.qualifier, Qualifier::Any | Qualifier::Leaf));
+    let total_rules = out.iter().any(|s| matches!(s.qualifier, Qualifier::Any | Qualifier::Consolidated));
     let index = index_statements(&out);
     let cell_conditions = out.iter().any(|s| reads_cells(&s.support));
     // (A function of the clock called.)
@@ -2136,6 +2139,7 @@ pub(super) fn compile_statements(
         index,
         series,
         leaf_rules,
+        total_rules,
         deps: c.deps,
         dims_read,
         walked: Default::default(),

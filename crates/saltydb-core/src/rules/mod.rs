@@ -186,6 +186,9 @@ pub mod stats {
         /// and the dimensions looked at for it.
         pub structures_found: u64,
         pub structure_dims: u64,
+        /// Times the elements a source stands at were gone through for the
+        /// totals among them (see `sparsity::totals`).
+        pub totals_looked_for: u64,
         pub ns_pred: u64,
         pub pred_evals: u64,
         /// Dense cells per (cube, rule line).
