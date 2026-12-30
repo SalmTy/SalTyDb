@@ -221,3 +221,47 @@ fn a_large_grid_asks_element_security_on_its_own_thread() {
     assert_eq!(cells.len(), 70_000);
     assert!(cells.into_iter().all(|c| c.picklist.is_some_and(|p| p.join(",") == "X,Z")));
 }
+
+/// A value is refused with an error where the list of its cell fails (the rule
+/// of the control cube, or of the attribute, names a cube that is not there); an
+/// empty one is taken, and the cell is shown without a list. (Any was taken.)
+#[test]
+fn a_value_whose_list_fails_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = DatabaseConfig::in_dir("Pick", dir.path());
+    c.storage.sync_mode = SyncMode::Never;
+    let db = Database::open(c).unwrap();
+    let rules = |cube: &str, text: &str| Op::SetRules { cube: cube.into(), rules: Some(text.into()) };
+    db.execute(vec![
+        Op::CreateDimension { name: "R".into() },
+        Op::CreateDimension { name: "M".into() },
+        Op::CreateDimension { name: "}PickList".into() },
+        add("}PickList", "Value", ElementType::String),
+        add("R", "A", ElementType::Numeric),
+        add("R", "B", ElementType::Numeric),
+        add("M", "v", ElementType::Numeric),
+        add("M", "w", ElementType::Numeric),
+        Op::AddAttribute { dimension: "M".into(), name: "Picklist".into(), kind: AttributeKind::String },
+        Op::CreateCube { name: "C".into(), dimensions: vec!["R".into(), "M".into()] },
+        Op::CreateCube { name: "}PickList_C".into(), dimensions: vec!["R".into(), "M".into(), "}PickList".into()] },
+        rules("}PickList_C", "['A'] = S: DB('No' | 'where', !R, !M); ['B', 'v'] = S: 'static:5:7';"),
+        rules("}ElementAttributes_M", "['w', 'Picklist'] = S: DB('No' | 'where', !M);"),
+    ])
+    .unwrap();
+    let model = db.model();
+    let cube = model.cube("C").unwrap();
+    let held = saltydb_core::picklist::Sources::held_to(&model, cube, &AllowAll).unwrap();
+    let shown = saltydb_core::picklist::Sources::new(&model, cube, &AllowAll).unwrap();
+    // (By the control cube's rule, by the attribute's.)
+    for at in [["A", "v"], ["B", "w"]] {
+        let k = model.resolve(cube, &at.map(Into::into)).unwrap();
+        for value in [5.0, 6.0] {
+            let e = held.refuses(&k, &value.into()).expect_err(&format!("{at:?} {value}"));
+            assert!(e.to_string().contains("cannot be checked"), "{at:?}: {e}");
+        }
+        assert!(!held.refuses(&k, &0.0.into()).unwrap(), "{at:?}");
+        assert_eq!(shown.at(&k).unwrap(), None, "{at:?}");
+    }
+    let k = model.resolve(cube, &["B".into(), "v".into()]).unwrap();
+    assert_eq!([5.0, 6.0].map(|v: f64| held.refuses(&k, &v.into()).unwrap()), [false, true]);
+}

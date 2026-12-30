@@ -420,6 +420,19 @@ fn cells_loaded_at_once_follow_the_rights_of_each() {
     load_by(&s, "u1", &[("a", "v", 3.0)]).refused(400, "144");
 }
 
+/// Values loaded at once are not held to picklists, as those of a process are
+/// not (docs/rest-api.md says so); a cube's update is.
+#[test]
+fn cells_loaded_at_once_are_not_held_to_picklists() {
+    let s = started();
+    s.admin("POST", &format!("{}/ElementAttributes", hier("M")), json!({ "Name": "Picklist", "Type": "String" }));
+    s.put("}ElementAttributes_M", &["v", "Picklist"], "static:5:7");
+    s.write("u1", "C", &["a", "v"], 6).refused(400, "243");
+    assert_eq!(leaves(&s, "v"), unchanged());
+    load_by(&s, "u1", &[("a", "v", 6.0)]).ok();
+    assert_eq!(s.cell("a", "v"), 6);
+}
+
 #[test]
 fn a_read_only_user_writes_by_no_route() {
     let s = started();

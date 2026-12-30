@@ -170,6 +170,38 @@ fn a_value_is_held_to_a_list_that_goes_by_another_nodes_cells() {
     assert_eq!(["Long", "Quill"].map(|c| held(&cl, c)), before);
 }
 
+/// Where the node that has the cells a list goes by answers with an error of
+/// its own (a rule there names a cube that is not there), every value but an
+/// empty one is refused by every request, and nothing is written. (Any value
+/// was taken: that node had answered.)
+#[test]
+fn a_value_whose_list_fails_at_another_node_is_refused() {
+    let cl = Cluster::start(1);
+    quay(&cl);
+    let fails = "['d3'] = N: DB('No' | 'where', !D, !M);";
+    cl.nodes[0].ok("PATCH", "Cubes('Far')", json!({ "Rules": fails }));
+    cl.settle();
+    let before = held(&cl, "Long");
+    let mut wrong = Vec::new();
+    for node in &cl.nodes {
+        for how in [Sent::Apart, Sent::Together] {
+            for (d, value, right) in [("d3", 6, 400), ("d3", 5, 400), ("d3", 0, 204), ("d2", 0, 204)] {
+                for way in ways("Long", d, &json!(value)) {
+                    let (status, v) = sends(node, "Long", d, &way, how);
+                    let why = v["error"]["message"].as_str().unwrap_or_default();
+                    let ok =
+                        if right < 300 { status < 300 } else { status == right && why.contains("cannot be checked") };
+                    if !ok {
+                        wrong.push(format!("{how:?} {d} {value}, {} at {}: {status} {v}", way.0, node.id));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert_eq!(held(&cl, "Long"), before);
+}
+
 /// The lists of many cells written at once are asked for together, by the
 /// cube's updates and by a cellset's.
 #[test]

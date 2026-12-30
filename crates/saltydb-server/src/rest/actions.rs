@@ -291,8 +291,8 @@ pub(crate) fn spread_capabilities(model: &Model, cube: &Cube, coords: &[ElementI
 
 /// A value written to a cell itself must be in the cell's picklist, if it
 /// has one (as on the reference server: what a process writes, or what a
-/// spread leaves in other cells, is not asked). Refused too where the list
-/// is not known, as another node does not answer.
+/// spread leaves in other cells, is not asked; nor is what `load_cells`
+/// loads). Refused too where the list is not known (see [`Sources::refuses`]).
 fn check_picklist(lists: Option<&Sources<'_>>, at: &[ElementId], writes: &[saltydb_core::CellWrite]) -> R<()> {
     let (Some(lists), [w]) = (lists, writes) else { return Ok(()) };
     // (On a cluster by the cells the list goes by, wherever they are.)
@@ -1096,6 +1096,7 @@ fn update_cellset_cell(db: &mut dyn Backend, model: &Model, cs: &Cellset, u: &Va
 /// spreading: a number at a consolidated cell is refused, as every write
 /// refuses it); a name is an element of the default hierarchy, a leaf of another, or
 /// `Hierarchy:Element`, and one that is no element refuses the whole body.
+/// The values are not held to picklists, as those a process loads are not.
 pub(super) fn load_cells(db: &mut dyn Backend, model: &Model, cube: &Cube, body: &[u8]) -> R<Reply> {
     struct Cursor<'a>(&'a [u8], usize);
     impl Cursor<'_> {

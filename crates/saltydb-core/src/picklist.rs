@@ -31,7 +31,7 @@ use crate::dimension::{AttrValue, Dimension, ElementId};
 use crate::mdx::MemberFilter;
 use crate::model::Model;
 use crate::value::CellValue;
-use crate::Result;
+use crate::{Error, Result};
 
 const ATTRIBUTE: &str = "Picklist";
 
@@ -76,6 +76,8 @@ pub struct Sources<'a> {
     model: &'a Model,
     /// The asking user's element security.
     filter: &'a dyn MemberFilter,
+    /// Whether the lists are to be shown (see [`Sources::of`]).
+    shown: bool,
     /// The control cube, with the element of its last dimension the
     /// definitions are held at.
     control: Option<(&'a Cube, ElementId)>,
@@ -124,6 +126,7 @@ impl<'a> Sources<'a> {
         Some(Sources {
             model,
             filter,
+            shown,
             control,
             dims,
             with_attribute,
@@ -165,10 +168,11 @@ impl<'a> Sources<'a> {
     /// read the control cube (as on the reference server: a value is refused
     /// for a list the user is not shown), of the elements they may read.
     ///
-    /// An error where the list is not known, as what it goes by is on another
-    /// node that did not answer, or the request has been cancelled: a value that
-    /// cannot be checked is not written. (It was taken, as for a cell without a
-    /// list.)
+    /// An error where the list is not known: what it goes by is on another node
+    /// that did not answer, the rule that gives it fails (here or at that node),
+    /// its subset's query is refused for want of memory, or the request has been
+    /// cancelled. A value that cannot be checked is not written. (It was taken,
+    /// as for a cell without a list.)
     pub fn refuses(&self, coords: &[ElementId], value: &CellValue) -> Result<bool> {
         let (text, number) = match value {
             CellValue::Number(n) => (String::new(), Some(*n)),
@@ -189,26 +193,38 @@ impl<'a> Sources<'a> {
 
     /// The picklist values of the cell at `coords`, if it has a picklist. An
     /// error where what it goes by is on another node that did not answer:
-    /// the cell may have one. (It was shown as one without.)
+    /// the cell may have one. (It was shown as one without.) Any other failure
+    /// is an error of the lists values are held to alone: a cell is shown
+    /// without a list then.
     pub fn at(&self, coords: &[ElementId]) -> Result<Option<List>> {
         if !crate::rules::is_routed() {
-            return Ok(self.list_at(coords));
+            return self.list_at(coords);
         }
         match crate::unreached::heard(|| self.list_at(coords)) {
-            (list, None) => Ok(list),
+            (list, None) => list,
             (_, Some(e)) => Err(e),
         }
     }
 
-    fn list_at(&self, coords: &[ElementId]) -> Option<List> {
+    /// What a definition was read as: a failure is none of a list shown.
+    fn read<T>(&self, definition: Result<T>) -> Result<Option<T>> {
+        match definition {
+            Ok(d) => Ok(Some(d)),
+            Err(_) if self.shown => Ok(None),
+            Err(e) => Err(unknown(e)),
+        }
+    }
+
+    fn list_at(&self, coords: &[ElementId]) -> Result<Option<List>> {
         if let Some((pc, value)) = self.control {
             let mut k = Vec::with_capacity(coords.len() + 1);
             k.extend_from_slice(coords);
             k.push(value);
             let known = self.ahead.lock().get(&k[..]).cloned();
-            if let Ok(CellValue::String(def)) = known.map_or_else(|| self.model.read_cell(pc, &k), Ok) {
-                if let Some(v) = self.list(&def) {
-                    return Some(v);
+            let definition = known.map_or_else(|| self.model.read_cell(pc, &k), Ok);
+            if let Some(CellValue::String(def)) = self.read(definition)? {
+                if let Some(v) = self.list(&def)? {
+                    return Ok(Some(v));
                 }
             }
         }
@@ -218,8 +234,8 @@ impl<'a> Sources<'a> {
             let list = match known {
                 Some(list) => list,
                 None => {
-                    let list = match self.model.attribute(d, ATTRIBUTE, e).ok().flatten().as_deref() {
-                        Some(AttrValue::Text(def)) => self.list(def),
+                    let list = match self.read(self.model.attribute(d, ATTRIBUTE, e))?.flatten().as_deref() {
+                        Some(AttrValue::Text(def)) => self.list(def)?,
                         _ => None,
                     };
                     self.attributes.lock().insert((p, e), list.clone());
@@ -227,10 +243,10 @@ impl<'a> Sources<'a> {
                 }
             };
             if list.is_some() {
-                return list;
+                return Ok(list);
             }
         }
-        None
+        Ok(None)
     }
 
     /// Whether a definition lists elements of a dimension the user may not
@@ -247,18 +263,38 @@ impl<'a> Sources<'a> {
         self.model.dimension(named).is_ok_and(|d| !self.filter.dimension_readable(d.name()))
     }
 
-    fn list(&self, def: &str) -> Option<List> {
+    fn list(&self, def: &str) -> Result<Option<List>> {
         let def = def.trim();
         if let Some(known) = self.lists.lock().get(def) {
-            return known.clone();
+            return Ok(known.clone());
         }
         // (Outside the lock: a dynamic subset's members are a query.)
         let made = match self.of_a_hidden_dimension(def) {
             true => Some(Arc::new(Vec::new())),
-            false => parse(self.model, def, self.filter).map(Arc::new),
+            false => self.read(parse(self.model, def, self.filter))?.flatten().map(Arc::new),
         };
         self.lists.lock().insert(def.into(), made.clone());
-        made
+        Ok(made)
+    }
+}
+
+/// Whether what failed may be done when asked again, whatever was asked: it
+/// says nothing of the definition.
+fn passes(e: &Error) -> bool {
+    e.of_the_cluster()
+        || matches!(
+            e,
+            Error::MemoryLimit(_) | Error::Cancelled | Error::LockTimeout(_) | Error::Deadlock(_) | Error::Io(_)
+        )
+}
+
+/// The refusal of a value whose list is not known for `e`. (An error of the
+/// list's own, such as a cube its rule names that is not there, is told as
+/// one: it is not the cube written to that is missing.)
+fn unknown(e: Error) -> Error {
+    match passes(&e) {
+        true => e,
+        false => Error::invalid(format!("the value cannot be checked, as the cell's picklist fails: {e}")),
     }
 }
 
@@ -278,11 +314,17 @@ impl MemberFilter for Unrestricted<'_> {
     }
 }
 
-/// The list of a definition (trimmed).
-fn parse(model: &Model, def: &str, filter: &dyn MemberFilter) -> Option<Vec<String>> {
-    if def.is_empty() {
-        return None;
+/// The list of a definition (trimmed). An error where it is not known now
+/// (see `passes`).
+fn parse(model: &Model, def: &str, filter: &dyn MemberFilter) -> Result<Option<Vec<String>>> {
+    match def.get(..7) {
+        Some(kind) if kind.eq_ignore_ascii_case("subset:") => of_subset(model, &def[7..], filter),
+        _ => Ok(written(model, def, filter)),
     }
+}
+
+/// The list of a definition that is no subset's.
+fn written(model: &Model, def: &str, filter: &dyn MemberFilter) -> Option<Vec<String>> {
     let lower = def.to_ascii_lowercase();
     if let Some(rest) = lower.strip_prefix("static").map(|_| &def[6..]) {
         let mut chars = rest.chars();
@@ -300,33 +342,37 @@ fn parse(model: &Model, def: &str, filter: &dyn MemberFilter) -> Option<Vec<Stri
                 .collect(),
         );
     }
-    if lower.starts_with("subset:") {
-        let (dim, sub) = def[7..].split_once(':')?;
+    None
+}
+
+/// The list of a subset, given as `Dimension:Subset`.
+fn of_subset(model: &Model, named: &str, filter: &dyn MemberFilter) -> Result<Option<Vec<String>>> {
+    let found = || {
+        let (dim, sub) = named.split_once(':')?;
         let d = model.dimension(dim).ok()?;
         let h = d.default_hierarchy()?;
-        let s = h.subset(sub)?;
-        let hidden = filter.restricts_dimension(d.name());
-        return Some(match &s.expression {
-            // (The names of elements deleted since stay in a subset.)
-            None => s
-                .elements
-                .iter()
-                .filter(|name| {
-                    d.try_lookup_in(h, name).is_some_and(|e| !hidden || filter.visible(d.name(), h.name(), e))
-                })
-                .cloned()
-                .collect(),
-            Some(expr) => {
-                let members = |filter| crate::mdx::execute_set(model, expr, crate::mdx::MdxOptions::default(), filter);
-                match members(filter) {
-                    Ok(axis) => axis.tuples.iter().filter_map(|t| t.first().map(|m| m.name.to_string())).collect(),
-                    // (No list, any value was taken: that of a cell whose
-                    // list reads a cube hidden from the user.)
-                    Err(_) if members(&Unrestricted(filter)).is_ok() => Vec::new(),
-                    Err(_) => return None,
-                }
-            }
-        });
+        Some((d, h, h.subset(sub)?))
+    };
+    let Some((d, h, s)) = found() else { return Ok(None) };
+    let hidden = filter.restricts_dimension(d.name());
+    let Some(expr) = &s.expression else {
+        // (The names of elements deleted since stay in a subset.)
+        let there =
+            |name: &&String| d.try_lookup_in(h, name).is_some_and(|e| !hidden || filter.visible(d.name(), h.name(), e));
+        return Ok(Some(s.elements.iter().filter(there).cloned().collect()));
+    };
+    let members = |filter| crate::mdx::execute_set(model, expr, crate::mdx::MdxOptions::default(), filter);
+    // (Refused for what other queries hold, it was taken for one that fails for
+    // everybody, and any value was written.)
+    match members(filter) {
+        Ok(axis) => Ok(Some(axis.tuples.iter().filter_map(|t| t.first().map(|m| m.name.to_string())).collect())),
+        Err(e) if passes(&e) => Err(e),
+        // (No list, any value was taken: that of a cell whose list reads a
+        // cube hidden from the user.)
+        Err(_) => match members(&Unrestricted(filter)) {
+            Ok(_) => Ok(Some(Vec::new())),
+            Err(e) if passes(&e) => Err(e),
+            Err(_) => Ok(None),
+        },
     }
-    None
 }

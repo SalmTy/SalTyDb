@@ -239,11 +239,17 @@ dimension they may not read offers none and refuses every value, whether or not 
 an element of the name. A value
 written to such a cell that is not in its list is refused (`tm1.Update`, `tm1.UpdateCells`: `285`
 for text, `243` for a number; through a cellset's `tm1.Update` action `278 ValueNotInPickList`,
-its `PATCH` `243 ValueNotInPickList`); an empty value is taken, and what a process writes is not
-asked. On a cluster a list may go by cells of a cube that another node leads (a rule of the control
-cube or of the attribute, a dynamic subset): they are read there. Where that node does not answer,
-the value cannot be checked and is refused with `503`, and nothing of the request is written; an
-empty value is taken all the same.
+its `PATCH` `243 ValueNotInPickList`); an empty value is taken. Not asked are the values a process
+writes, those a spread leaves in cells other than the one written to, and those loaded with
+`Cubes('c')/saltydb.LoadCells`, a bulk load of cells in a binary body: who may write the cells may
+store there what a list does not have. On a cluster a list may go by cells of a cube that another
+node leads (a rule of the control cube or of the attribute, a dynamic subset): they are read there.
+Where that node does not answer, the value cannot be checked and is refused with `503`, and nothing
+of the request is written; an empty value is taken all the same. So it is with any list that cannot
+be worked out: where the rule that gives it fails, a value is refused with `400` (code `278`, the
+text says why), and where a dynamic subset's query is refused for want of memory, with `500` (code
+`88`). A dynamic subset whose query itself fails for everybody (it names a cube that is not there)
+is no list, and any value is taken.
 
 As on the reference server, a cell shows its list (`HasPicklist` true, `PicklistValues` the
 values, `Updateable` bit `0x08`) only where the reader may write it: a leaf no rule gives (a cell
