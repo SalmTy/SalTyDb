@@ -141,8 +141,9 @@ Some functions do nothing, because the reasons for them don't exist in SalTyDB:
 
 These compile but report a minor error when they run: `SwapAliasWithPrincipalName`.
 `AssignClientPassword` changes a user's password when the procedure ends (not that of the user who
-runs it signed in with an [application token](security.md#application-tokens), a minor error; it
-needs security access, like the other client functions).
+runs it, where they signed in with an [application token](security.md#application-tokens) or have no
+password, as a provider's users: a minor error; it
+needs security access, like the other client functions, and does not ask for the current password).
 
 Behaviors worth knowing:
 * **Minor errors.** `MinorErrorLogMax` (1000) caps the minor errors logged; past it a Metadata or
@@ -203,7 +204,9 @@ Behaviors worth knowing:
 | `TM1DimensionSubset` | The elements of a subset (`subset`, or all elements) |
 
 * **File paths.** Relative file names resolve against `Processes.FileDirectory` (default: the
-  data directory).
+  data directory). The files the database itself keeps in its data directory (`audit.ndjson`, logs,
+  checkpoints, `runs`, `shards`, `raft`) are read, written and deleted by no process
+  ([process security](security.md#process-security)).
 * **Numeric fields.** Numeric variables convert with `asciiDecimalSeparator` and
   `asciiThousandSeparator`. A field that does not convert is logged
   (`Cannot convert field number 2, value x to a real number.`), and the record is skipped.
@@ -335,6 +338,8 @@ usual. On Linux, install `unixodbc` and the drivers you need.
   lists one line per error, as the reference server writes them:
   * `Error: Prolog procedure line (3): <message>`;
   * in the data passes, prefixed with the record's fields and `Data Source line (n)`.
+
+  It is for administrators: anybody else whose run is aborted is told which log it is, not its lines.
 * **Log retention.** The database keeps the last `Processes.MaxErrorLogs` logs in memory.
 
 ## Commit and rollback

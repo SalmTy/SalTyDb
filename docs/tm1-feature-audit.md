@@ -315,12 +315,12 @@ The "Implemented" lists come from `crates/saltydb-ti/src/functions.rs`.
 | Capability security (`}Capabilities`) | Yes | Implemented | |
 | Application security (`}ApplicationSecurity`) | Yes | Partial | The cube exists; there are no applications |
 | `}ClientProperties` (`ReadOnlyUser`, `IsDisabled`) | Yes | Implemented | Other properties stored only |
-| Password policy | Yes | Partial | Minimum length, login attempts |
+| Password policy | Yes | Implemented | Minimum length, common passwords, history, age, days without use, login attempts |
 | Basic (native) login | Yes | Implemented | |
 | CAM / Cognos login | Yes (11) | Missing | |
 | LDAP | Yes (11) | Missing | |
 | Integrated Windows login (Kerberos/NTLM) | Yes (11) | Missing | |
-| OAuth 2.0 / OIDC bearer tokens (JWKS), token groups | v12 IAM (different) | Implemented | Spec; Okta and Entra ID |
+| OAuth 2.0 / OIDC bearer tokens (JWKS), token groups | v12 IAM (different) | Implemented | Spec; tokens of ten providers' shapes, from a simulated authority |
 | Security modes `None`/`Basic`/`OAuth`/`Mixed` | — | Implemented (SalTyDB) | `None` makes every request an administrator |
 | Security rights in cross-database MDX | — | Implemented (SalTyDB) | The caller's rights in the target database apply |
 | Element security in MDX after each set | Whole cellset | Intentionally different | Spec |

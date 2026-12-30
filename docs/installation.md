@@ -53,7 +53,9 @@ of this repository or its releases.
    trial bound to `127.0.0.1` (the server refuses it on other addresses without
    [`Server.AllowUnauthenticatedAccess`](configuration.md#server)). Without `Server.Tls` the
    server speaks plain HTTP, and passwords and sessions can be read on the way: give it a
-   certificate, or put it behind a proxy that speaks HTTPS.
+   certificate, or put it behind a proxy that speaks HTTPS (have the proxy mark the session cookie
+   `Secure` and send `Strict-Transport-Security`, which the server does only with a certificate of its
+   own). A database without security is not for a proxy: whoever reaches that is its administrator.
 3. Start it: `bin\saltydb --config config\saltydb.json`. The first database answers at
    `http://host:port/api/v1` as well as at `http://host:port/<database>/api/v1`; the others at
    their own path. Ctrl-C stops it in order.

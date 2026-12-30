@@ -21,7 +21,7 @@ FEEDERS;                                       # everything after this is ignore
 
 | Request | Description |
 | --- | --- |
-| `GET Cubes('c')?$select=Rules` | Rule text (`null` without rules) |
+| `GET Cubes('c')?$select=Rules` | Rule text (`null` without rules), to everybody who may read the cube, whatever elements and cubes it names |
 | `PATCH Cubes('c')` `{"Rules": "..."}` | Sets the rules; `{"Rules": null}` removes them |
 | `POST Cubes('c')/tm1.CheckRules` | Compile errors of the cube's rules, or of the `{"Rules": "..."}` given (by those who may change rules: else `400`, code `63`): `[{"LineNumber", "Message"}]`, empty when valid |
 

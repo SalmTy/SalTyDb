@@ -16,18 +16,31 @@ come from security cubes. Each database has its own users, groups and settings
 In every mode but `None`, an application token (`Authorization: Bearer sdb_...`) signs in as the
 user it was made for (see [Application tokens](#application-tokens)).
 
+* With `None`, whoever reaches the port is the administrator. That the server listens on this
+  machine alone says nothing of a proxy on the same machine: one that passes requests on makes
+  everybody who reaches it the administrator, and the server cannot tell. Neither does it log a warning
+  at start for `Server.AllowUnauthenticatedAccess`. A request sent to a name that is not this
+  machine's own is refused ([requests from web pages](#requests-from-web-pages)).
 * A request without valid credentials gets `401` with a `WWW-Authenticate` challenge.
 * A successful login opens a session and sets the `SalTyDBSessionToken` cookie (`HttpOnly`,
   `SameSite=Strict`).
   Later requests may send only the cookie. TM1 calls its cookie `TM1SessionId`. Most clients
   return whatever cookie they receive; some look for TM1's name, and for those
   [`Server.ReferenceClients`](configuration.md#clients-written-for-tm1) gives the cookie that name.
+  The cookie is marked `Secure`, and answers carry `Strict-Transport-Security`, only where the server
+  itself speaks HTTPS (`Server.Tls`): behind a proxy that does, have the proxy add both. Every
+  database of a server sets a cookie of the same name for the whole address, so in one browser the
+  sign-in to a second database takes the place of the first one's.
 * The cookie holds a JWT (HS256) with the user (`sub`), the session number (`sid`) and the issue
   time (`iat`), signed with a key generated when the server starts (sessions do not survive a
   restart). The server also tracks each session, so a session ends after
   `SessionTimeoutMinutes` idle, after `SessionMaxHours` however busy (when set), through
   `POST ActiveSession/tm1.Close` or `POST Sessions(n)/tm1.Close`, even though its token is still
-  validly signed.
+  validly signed. (`SessionTimeoutMinutes` `0` counts as 1, not as never. A session opened with a
+  password whose cookie never came back ends after 60 idle seconds.)
+* Sessions are one node's own, on a cluster: the key of its cookies, its sessions and its counts of
+  wrong passwords are in its memory, and gone when it stops. Have a load balancer keep a client on one
+  node. A session is closed at the node that has it.
 * The configured administrator (`AdminUser`, `AdminPassword` or `AdminPasswordHash`) is created at its first login
   while the database has no administrator, and not afterwards: while there are others (with
   `AdminUser` changed to name a user that is not there), the configured password signs nobody
@@ -38,8 +51,8 @@ user it was made for (see [Application tokens](#application-tokens)).
   file ([configuration](configuration.md#a-password-in-clear-text-in-the-file)); the file held
   the password until then, so change it after the first login. A sealed one left after the
   first login is warned about.
-* A login with a name that is no user's takes the time of one with a wrong password (nothing
-  tells a name that exists from one that does not), and the configured administrator's first
+* A login with a name that is no user's, or a disabled user's, takes the time of one with a wrong
+  password and is slowed down like one (nothing tells a name that exists from one that does not), and the configured administrator's first
   password is compared in constant time.
 * Without `Server.Tls`, a server that users reach from other machines logs a warning when it
   starts: passwords, tokens and session cookies then travel readable.
@@ -81,14 +94,17 @@ user it was made for (see [Application tokens](#application-tokens)).
   `}Groups` alone are guarded, with the definitions of their attributes), take a backup or a purge, add or
   remove cluster nodes, declare one lost, rebalance the cluster, move a cube to another shard
   (`MoveToShard`), replace a deleted user's name in the logs (`saltydb.ForgetUser`), set the event
-  log's levels (`PATCH Loggers`), or `PATCH ActiveConfiguration`. It is answered `401` with a `WWW-Authenticate` challenge; the
+  log's levels (`PATCH Loggers`), or `PATCH ActiveConfiguration`; nor save, change or activate a process
+  or a chore (what a chore runs on its schedule has every right, and is nobody's sign-in). It is answered `401` with a `WWW-Authenticate` challenge; the
   same request with the credentials sent again (`Authorization` beside the cookie) is let
   through and counts as giving them from then on. A session opened by credentials counts as
   given at its opening; a token sent with every request (an application token, an OAuth token)
-  gives them with each request. Reads and model changes are not guarded. A process (or chore) such a session runs may not
+  gives them with each request. Reads, other changes of the model and runs are not guarded: such a session
+  of an administrator still runs what is there, and a process that is not kept
+  (`ExecuteProcessWithReturn`), with the files and commands processes may use. A process (or chore) such a session runs may not
   make those changes either (`AddClient`, `AssignClientToGroup`, a control cube's cells, ...):
   the run fails with the same `401` and is rolled back. Chores run on their schedule are not
-  guarded. Clients made for the reference server ask for the password again only when
+  guarded: they were saved by who had given their credentials. Clients made for the reference server ask for the password again only when
   they are told `401`, which is why the setting is opt-in.
 * Passwords are stored as Argon2 hashes. `Password` always reads as `null`. A user changes their own
   password and `FriendlyName` (`PATCH ActiveUser` or their `Users('name')`); whether they are enabled, and
@@ -149,13 +165,21 @@ next start, and the one named before an ordinary user (an administrator only whi
 * Tokens are verified against the provider's JSON Web Key Set (`JwksUrl`, or `JwksFile` offline).
   Unknown key ids trigger one refetch, so key rotation works; the keys are fetched again at
   most every 30 seconds (anyone can send a token naming an unknown key), so a token signed with
-  a key rotated in within 30 seconds of such a fetch is refused until then.
+  a key rotated in within 30 seconds of such a fetch is refused until then. Keys twelve hours old are
+  fetched anew with the next token, so one the provider takes back is taken no more. While the
+  provider does not answer, those of before are, and none a day after they were fetched: every token
+  is refused then until it answers.
+* `JwksUrl` is an `https://` address, or one of this machine: the server does not start with another,
+  since whoever could change the answer on its way would sign in as anybody. Where the provider has no
+  HTTPS (a container beside the server), keep its key set in a file (`JwksFile`).
 * The server's own calls out (the key set, webhooks, mail over TLS) trust the certificates of
   the operating system's store, a corporate authority installed there included; no list of
   authorities is built in. They go straight to the address: `HTTPS_PROXY` and the like are not
   read.
 * `Issuer` and `Audience` must be set: the server does not start in `OAuth` or `Mixed` mode
-  without them. A token's issuer must be `Issuer` to the letter (a slash at the end counts).
+  with an `OAuth` section that lacks one of them. Without any `OAuth` section, without `JwksUrl`
+  and `JwksFile`, or with a misspelled name in `Algorithms`, it starts and refuses every token. A
+  token names its issuer, which must be `Issuer` to the letter (a slash at the end counts).
   Its audience must be `Audience`, or have it among several. A token that names no audience
   at all, as the access tokens of Amazon Cognito do, is taken when its `client_id` is
   `Audience`.
@@ -164,16 +188,37 @@ next start, and the one named before an ordinary user (an administrator only whi
 * A token is signed with one of `Algorithms` (`RS256` and `ES256` unless configured), never
   with a shared secret. A token that does not name its key is taken only when the set has one
   key.
-* The user name comes from `UsernameClaim` (falling back to `sub`). The default, `sub`, is the
-  one claim a provider never lets change; a readable name (`preferred_username`, `email`) is one
-  some providers let their users change: name it only where the provider does not. A claim inside another is named by a path with dots
+* The user name comes from `UsernameClaim` (falling back to `sub`). The default, `sub`, is with most
+  providers an id that stays the same person's for good; a readable name (`preferred_username`,
+  `email`) is one some providers let their users or administrators change, or give to somebody else
+  later, who is then the same user here: name it only where the provider does not. With Okta's
+  access tokens `sub` is itself the sign-in name, and the fixed id is `uid`. A claim inside another is named by a path with dots
   (`realm_access.roles`); a claim whose own name has dots, as the namespaced claims of Auth0
   have, is named whole.
-* `AutoCreateUsers` creates unknown users on their first request; they have no password.
+* `AutoCreateUsers` (on unless configured) creates unknown users on their first request. **So whoever
+  the provider gives a token for this `Audience` is a user**: with a provider open to the public
+  (Google, a tenant people may join by themselves), anybody. Of the token's other claims nothing is
+  looked at, neither `email_verified` nor Google's `hd`. Such a user is in no group, and in a database
+  without `}CubeSecurity` that is enough to read and write every ordinary cube. Restrict at the
+  provider who gets tokens for this client, make `}CubeSecurity`, or turn the setting off and make the
+  users yourself.
+* Names that differ in case or spaces alone are one user, as every name in a model is
+  (`Ann.Lee` and `annlee` are not, `Ann Lee` and `annlee` are): mind a provider whose subjects
+  tell upper from lower case.
+* A provider's user has no password, and cannot give themselves one, whatever they signed in with
+  (`403`; by a process they run a minor error): they would sign in with it past the provider's second
+  factor, and after their account there was closed. An administrator can give them one
+  (`PATCH Users('name')`): the user is the database's own from then on, and only deleting and making
+  them again undoes it.
+* **An account closed at the provider is not closed here.** Its tokens end within their lifetime, but
+  application tokens the user made go on until they expire, are revoked or the user is disabled here.
+  Disable the user here as well.
 * A user with a password is the database's own and signs in with it: a token naming that user
   is refused (in `Mixed` mode a provider's account called `Admin` is not the administrator).
 * Token groups (`GroupsClaim`: a list of names, or one name) that exist as TM1 groups are added
-  to the user's `}ClientGroups` memberships for that request. Map provider groups to rights by
+  to the user's `}ClientGroups` memberships for that request. (Inside a process the
+  [capabilities](#capabilities) of the user go by the groups the database has them in alone: a `GRANT`
+  or a `DENY` of a token's group does not count there.) Map provider groups to rights by
   creating groups with the same names: the names as the provider sends them, which for
   Microsoft Entra ID are the groups' object ids. (An alias of a group is not its name here, nor is
   an alias of a user the user's: whoever writes attributes writes those.) A group sent as a path (`/name`, as Keycloak
@@ -198,7 +243,10 @@ application signs in with it instead of the user's password:
 * `Users('name')/...` does the same for another user: for security administrators (`ADMIN`,
   `SecurityAdmin`); to anyone else the user is not there (`404`).
 * A token acts as its user, with the user's groups as they are at each request. It stops working
-  when it expires, is revoked, or its user is disabled or deleted.
+  when it expires, is revoked, or its user is disabled or deleted; not when the user's account at an
+  identity provider is closed. Revoking a token does not revoke those that were made with it: each is
+  revoked by its `ID`. There is no setting that forbids tokens or gives them a longest life; a token in
+  use keeps its account from `Security.MaxInactiveDays`.
 * **A change of the user's password revokes no token**, whoever changes it: the applications
   that sign in with them go on. Where the password is changed because somebody else may know it,
   revoke the tokens too, since whoever had the password may have made one: `GET
@@ -244,8 +292,14 @@ An administrator (`ADMIN`) or data administrator (`DataAdmin`) may make a reques
 user by naming that user in the
 `TM1-Impersonate` header, with the administrator's own credentials (password, OAuth or application
 token). The request, and the session it opens, are that user's: object, element and cell security
-apply as for the user, and writes are the user's. The server's events log records each one
-(`acting as another user`, with the administrator and the user).
+apply as for the user, and writes are the user's. A data administrator may so act as somebody in
+`OperationsAdmin`, and read the logs, close sessions and set the loggers as them.
+
+**The audit log names who acts**: the sign-in and every change made so are entries of the user that
+end with `(by 'boss', acting as 'kim')`, those of processes, change sets and refused requests among
+them. The event log has a line for each request with credentials (`acting as another user`, with the
+administrator and the user), none for those with the session's cookie. Values written to ordinary cubes
+are in `TransactionLogEntries` under the user's name alone.
 
 | Situation | Answer |
 | --- | --- |
@@ -264,11 +318,13 @@ they may not act as. A request already admitted goes on, but changes no user, gr
 password or token from then on, and revokes no token of the user's (`401`). On a cluster, one disabled and enabled again on another node
 between two requests of the session is let on, as with their own sessions.
 
-Three things are not done with the user's rights but with those of who acts, since they outlast
-the acting: setting the user's password, making an application token for them, and writing the
-attributes of `}Clients` and `}Groups` where the user may. A data administrator acting as a user
+Four things are not done with the user's rights but with those of who acts, since they outlast
+the acting: setting the user's password, making an application token for them, writing the
+attributes of `}Clients` and `}Groups` where the user may, and writing the security cubes
+(memberships and rights) where the user may. A data administrator acting as a user
 is refused them (`400`, code `63`), in the request, in a change set, in the session it
-opened, and in the rest of a `$batch` that closes that session; the reference server lets it set the password. `ADMIN`, and a data administrator in
+opened, and in the rest of a `$batch` that closes that session; the reference server lets it set the password.
+A process it runs as the user changes no security either, whatever its `HasSecurityAccess`. `ADMIN`, and a data administrator in
 `SecurityAdmin` too, do them, as they may without acting (a data administrator taken out of
 `SecurityAdmin` no more, in an open session either). `SecurityAdmin` and `OperationsAdmin` alone
 act as nobody.
@@ -291,25 +347,27 @@ Settings by provider. `Issuer` and `JwksUrl` are the `issuer` and `jwks_uri` of 
 discovery document (`<issuer>/.well-known/openid-configuration`); the claims are the ones each
 provider's tokens carry unless its administrator maps others. Each row is a test of
 `single_sign_on` (`crates/saltydb-server/tests`), which signs tokens of that shape with a
-simulated authority. The `UsernameClaim` column is the claim with a readable name where the
+simulated authority. **No real provider was signed in to**: the rows are written from what the providers
+document, so compare `Issuer` and `JwksUrl` with your provider's discovery document, and the claims with a
+token of yours, before you go by one. The `UsernameClaim` column is the claim with a readable name where the
 provider has one; such a name (Entra ID's `preferred_username`, Keycloak's, an `email`) is one
 some providers let their users or administrators change, so leave the default `sub` unless the
 provider keeps the name fixed.
 
-| Provider | `Issuer` | Key set under the issuer's host | `UsernameClaim` | `GroupsClaim` | Notes |
+| Provider | `Issuer` | Key set (under the issuer's host, unless one is named) | `UsernameClaim` | `GroupsClaim` | Notes |
 | --- | --- | --- | --- | --- | --- |
-| Okta (custom authorization server) | `https://<org>.okta.com/oauth2/<server>` | `/oauth2/<server>/v1/keys` | `sub` | `groups` | Groups need a groups claim added to the authorization server |
+| Okta (custom authorization server) | `https://<org>.okta.com/oauth2/<server>` | `/oauth2/<server>/v1/keys` | `sub` | `groups` | Access tokens: `sub` is the sign-in name, which an Okta administrator can change; the fixed id is `uid`. Groups need a groups claim added to the authorization server |
 | Microsoft Entra ID, v2.0 tokens | `https://login.microsoftonline.com/<tenant>/v2.0` | `/<tenant>/discovery/v2.0/keys` | `preferred_username` | `groups` or `roles` | Groups arrive as object ids; a user in more than about 200 groups gets none in the token: use application roles (`roles`) |
-| Microsoft Entra ID, v1.0 tokens | `https://sts.windows.net/<tenant>/` | `/<tenant>/discovery/keys` | `upn` | `groups` or `roles` | The issuer ends in a slash |
+| Microsoft Entra ID, v1.0 tokens | `https://sts.windows.net/<tenant>/` | `/<tenant>/discovery/keys` (on `login.microsoftonline.com`) | `upn` | `groups` or `roles` | The issuer ends in a slash. The test's tokens carry `roles`, not `groups` |
 | Auth0 | `https://<tenant>.auth0.com/` | `/.well-known/jwks.json` | a namespaced claim, e.g. `https://<you>/email` | a namespaced claim | The issuer ends in a slash; `Audience` is the API identifier; without a name claim the user is the subject (`auth0|...`) |
 | Keycloak | `https://<host>/realms/<realm>` | `/realms/<realm>/protocol/openid-connect/certs` | `preferred_username` | `groups`, `realm_access.roles` or `resource_access.<client>.roles` | `Audience` needs an audience mapper on the client |
-| Google | `https://accounts.google.com` | `/oauth2/v3/certs` (on `www.googleapis.com`) | `email` | none | ID tokens; no groups, so rights are given to users in the database |
+| Google | `https://accounts.google.com` | `/oauth2/v3/certs` (on `www.googleapis.com`) | `email` | none | ID tokens; no groups, so rights are given to users in the database. Any Google account that may sign in to the client is let in: `hd` and `email_verified` are not looked at |
 | Amazon Cognito | `https://cognito-idp.<region>.amazonaws.com/<pool>` | `/<pool>/.well-known/jwks.json` | `cognito:username` (ID token) or `username` (access token) | `cognito:groups` | `Audience` is the app client id for both kinds of token |
 | PingOne | `https://auth.pingone.com/<environment>/as` | `/<environment>/as/jwks` | a mapped name, else `sub` | `groups` (mapped) | |
 | OneLogin | `https://<subdomain>.onelogin.com/oidc/2` | `/oidc/2/certs` | `preferred_username` | `groups` | |
-| AD FS | `http://<host>/adfs/services/trust` | `/adfs/discovery/keys` | `upn` | `group` (as configured in the claim rules) | The issuer is named with `http`; one group arrives as text, several as a list |
+| AD FS | `http://<host>/adfs/services/trust` | `/adfs/discovery/keys` | `upn` | `group` (as configured in the claim rules) | Access tokens: the issuer is the discovery document's `access_token_issuer`, named with `http`. ID tokens name its `issuer`, `https://<host>/adfs`: set the one your clients send. One group arrives as text, several as a list |
 
-Signature algorithms beyond the default two are listed in `Algorithms`: `RS384`, `RS512`,
+Signature algorithms beyond the default two are listed in `Algorithms`: `RS384`, `RS512`, `ES384`,
 `PS256`, `PS384`, `PS512` and `EdDSA` are read. SAML and sign-in by redirect are not part of the
 server: a client obtains the token from the provider and sends it.
 
@@ -317,7 +375,9 @@ server: a client obtains the token from the provider and sends it.
 
 * Control dimensions: users are the elements of `}Clients`, groups the elements of `}Groups`.
 * Membership is the `}ClientGroups` cube (`}Clients` x `}Groups`). A cell holds the group name
-  when the user belongs to the group.
+  when the user belongs to the group. Any text that is not blank makes a member, whatever it says
+  (`NONE` too); a blank cell none. Only what is stored counts: what a rule of `}ClientGroups` shows
+  makes nobody a member.
 * These objects appear when the first user or group is created, together with `}Cubes` and
   `}Dimensions`. Those two list the database's cubes and dimensions and follow every create and
   delete. `}Cubes` lists the control cubes too (attributes, picklists, properties, security), as
@@ -432,10 +492,11 @@ server: a client obtains the token from the provider and sends it.
 | Group | May |
 | --- | --- |
 | `ADMIN` | Everything; security cubes do not apply. |
-| `DataAdmin` | Change the model (dimensions, cubes, rules, views, subsets), but not who may do what: the elements and hierarchies of `}Clients` and `}Groups`, their attributes (definitions, values and the rules of `}ElementAttributes_}Clients` and `}ElementAttributes_}Groups`, whose cells it reads: a write is refused `400`, code `285`), an element taken out of `}Features`, `}Permissions`, `}ClientProperties`, `}SecurityOverlay` or `}ApplicationEntries`, a security cube's making (an empty one hides what it is for from everybody else), its rules, its deletion (`400`, code `63`; the reference server lets it make one and write those attributes). In `SecurityAdmin` too, it makes security cubes and defines the attributes. Read and write every other cube but the security cubes, every element and every cell: `}CubeSecurity`, element and cell security do not reach it, the entries of its other groups (`NONE`, `READ`) and rights put for `DataAdmin` itself included, as on the reference server. Read the security cubes, read-only, with `Security.SecurityCubesByRights`. |
-| `SecurityAdmin` | Manage users, groups and security cubes (written without an entry). See every element of every dimension, and list every other cube. **Where there is a `}CubeSecurity`**, its cells show no value and are read-only, whatever its other groups have on the cube (`DataAdmin` among them), in queries, views and a cube named inside another cube's query alike, and a write is refused (`400`, `67`), as on the reference server. **Without `}CubeSecurity`** (which is not there until somebody makes it) nothing keeps cubes from anybody: it reads and writes the values of the model's cubes as every user does. To keep them from security administrators, make `}CubeSecurity` and write in it what the other groups may. |
+| `DataAdmin` | Change the model (dimensions, cubes, rules, views, subsets), but not who may do what: the elements and hierarchies of `}Clients` and `}Groups`, their attributes (definitions, values and the rules of `}ElementAttributes_}Clients` and `}ElementAttributes_}Groups`, whose cells it reads: a write is refused `400`, code `285`), an element taken out of `}Features`, `}Permissions`, `}ClientProperties`, `}SecurityOverlay` or `}ApplicationEntries`, a security cube's making (an empty one hides what it is for from everybody else), its rules, its deletion (`400`, code `63`; the reference server lets it make one and write those attributes). In `SecurityAdmin` too, it makes security cubes and defines the attributes. Read and write every other cube but the security cubes, every element and every cell: `}CubeSecurity`, element and cell security do not reach it, the entries of its other groups (`NONE`, `READ`) and rights put for `DataAdmin` itself included, as on the reference server. **`}DimensionSecurity` does reach it**: once that cube is there, a dimension none of its groups has `READ` on is not listed or found over REST (`404`, one it has just made too), though cubes over it are queried; write `READ` for `DataAdmin` there. [Overlays](#security-overlays) and [reservations](#data-reservations) hold it as they hold ordinary users. Lock any element that has no entry of its own. Read the security cubes, read-only, with `Security.SecurityCubesByRights`. |
+| `SecurityAdmin` | Manage users and groups, and write the cells of the security cubes (without an entry). Making or deleting one of those cubes, or giving it rules, needs `ADMIN`, or `DataAdmin` and `SecurityAdmin` together. See every element of every dimension (of those `}DimensionSecurity` lets it find), and list every other cube. **Where there is a `}CubeSecurity`**, its cells show no value and are read-only, whatever its other groups have on the cube (`DataAdmin` among them), in queries, views and a cube named inside another cube's query alike, and a write is refused (`400`, `67`), as on the reference server. **Without `}CubeSecurity`** (which is not there until somebody makes it) nothing keeps cubes from anybody: it reads and writes the values of the model's cubes as every user does. To keep them from security administrators, make `}CubeSecurity` and write in it what the other groups may. |
+| `SecurityAdmin` (what the mask is not) | **It is no barrier to a security administrator who wants the values**: it masks one sign-in, for as long as that user is in the group. The user may put themselves into another group, make a user in `DataAdmin` and sign in as it, set the password of one or make a token for it, and give a group of theirs `READ` on a process that has `HasSecurityAccess`. Who manages security can reach all data; the audit log is where it shows. |
 | `SecurityAdmin` (limits) | The administrators are out of its reach: it cannot put anyone into `ADMIN` or take anyone out, nor change, disable or delete an administrator, set its password or make a token for it (`400`, code `63`; its password: code `67`). |
-| `OperationsAdmin` | See and cancel everyone's threads and sessions in its database, read the logs (`TransactionLogEntries`, `AuditLogEntries`, `MessageLogEntries`), set the loggers and the configuration that can change. The event log and the loggers are the server's: on a server of several databases only the default database's operators read all of `MessageLogEntries` and set loggers; another database's read the lines that name their database (`database=<name>`). |
+| `OperationsAdmin` | See and cancel everyone's threads and sessions in its database, read the logs (`TransactionLogEntries`, `AuditLogEntries`, `MessageLogEntries`), the cluster's status and the whole configuration but its secrets, set the loggers and the one setting that can change while the server runs (`Server.BatchParallelReads`). **`TransactionLogEntries` shows every cell written since the last checkpoint, with its value and the names of its elements, also of cubes, elements and cells this user may not read**, and the audit log names elements too: give the group to those who may know them. The event log, the loggers and the configuration are the server's: on a server of several databases only the default database's operators read all of `MessageLogEntries`, set loggers and change the configuration; another database's read the lines that name their database (`database=<name>`). |
 
 ### Capabilities
 
@@ -444,6 +505,8 @@ or takes away features per group, with the cell at permission `EXECUTE`: `GRANT`
 group's `GRANT` gives the feature; otherwise a group's `DENY` takes it away; an empty cell grants
 it. A cell that cannot be worked out (its rule fails, is circular or rests on a cell without a
 value, or the cube's rules do not compile) counts as `DENY`. `ADMIN` has every feature. The cube appears with the security objects.
+So until somebody writes a `DENY`, whoever may run a process that does it reserves and releases for
+other users and takes over their reservations.
 
 | Feature | Takes away |
 | --- | --- |
@@ -477,7 +540,9 @@ in, so one past the days shows as enabled in `Users` until it tries;
 only enabled administrator is never refused or disabled by these two (a warning is logged), and
 all three are off unless configured.
 `Security.PasswordChangeNeedsCurrent` makes a user give their current password to change it, so
-that a session someone else got hold of cannot be made theirs for good; and to make an
+that a session someone else got hold of cannot be made theirs for good (a process that calls
+`AssignClientPassword` does not ask for it: offer none with `HasSecurityAccess` that sets the password
+of who runs it); and to make an
 [application token](#application-tokens), which would do the same. A wrong `CurrentPassword` is a
 wrong password of the signed-in user: it is slowed down with the wrong sign-ins of that name and
 address (below), the right one refused meanwhile too, and it counts towards
@@ -486,14 +551,20 @@ count, nor does one sent with another user's password. An administrator acting a
 slowed down for itself, and disables nobody by it.
 `Security.MaximumLoginAttempts` disables an account after that many failed Basic logins in a row;
 an administrator enables it again (`PATCH Users('u') {"Enabled": true}`). The only enabled
-administrator is never disabled this way.
+administrator is never disabled this way. **It also lets anybody who reaches the port and knows a name
+have that account disabled**, by as many wrong passwords: weigh the one against the other, and prefer
+slowing down (below) where strangers reach the server.
 
-Wrong passwords are slowed down whatever the settings. Five in a row for one name from one
-address cost nothing; each one after that holds that address off for that name, for 1 second,
-then 2, 4 and so on up to 5 minutes, and a login in that time is answered `401` without the
+Wrong passwords are slowed down whatever the settings. Four in a row for one name from one
+address cost nothing; the fifth holds that address off for that name for 1 second, and each one after
+it twice as long, up to 5 minutes, and a login in that time is answered `401` without the
 password being looked at (the right one too). A right password, or 15 minutes without a wrong
-one, starts the count again. Names that are no user's are counted the same, so the answer does
-not tell which names exist. The address is the connection's, or, behind a reverse proxy named
+one, starts the count again. Names that are no user's, and those of disabled users, are counted the
+same, so the answer does not tell which names exist. Each name is counted by itself: one address that
+tries a few common passwords at every name is not slowed down (turn `PasswordDenyCommon` on). The
+counts, these and those of `MaximumLoginAttempts`, are in the memory of each node: at a cluster of
+three nodes one may guess three times as often, and a restart forgets them; an account once disabled
+is disabled on every node. The address is the connection's, or, behind a reverse proxy named
 in `Server.TrustedProxies`, the client's address the proxy gives in `X-Forwarded-For` (without
 it every user comes from the proxy's address, and one user's guesses hold off everyone's
 logins for that name). The header is read only from the proxies named there. Password checks are also
@@ -517,7 +588,10 @@ REST resources are described in [rest-api.md](rest-api.md#users-groups-and-sessi
 ## Object security
 
 Rights are kept in security cubes, as in TM1. Create them like any other cube and write the rights
-as strings: `NONE`, `READ`, `WRITE`, `RESERVE`, `LOCK`, `ADMIN`.
+as strings: `NONE`, `READ`, `WRITE`, `RESERVE`, `LOCK`, `ADMIN`. For an ordinary group `RESERVE` is
+`WRITE`, and `ADMIN` is `LOCK`: neither lets anybody change rules, views, elements or public subsets,
+which need `ADMIN` or `DataAdmin` membership. `WRITE` on a dimension gives nothing `READ` does not. A
+word that is none of these counts as `NONE`.
 
 | Cube | Dimensions | Governs |
 | --- | --- | --- |
@@ -534,8 +608,19 @@ as strings: `NONE`, `READ`, `WRITE`, `RESERVE`, `LOCK`, `ADMIN`.
   `Problems` of [`saltydb.AccessReview`](rest-api.md) lists it. Delete it and make it again (in one
   change set, as what a missing security cube would govern is open).
 * A user's right is the highest right of any of their groups.
-* While a security cube does not exist, everything it would govern is fully accessible. Once it
+* An element's right is that element's alone: `NONE` on a consolidation leaves its children visible, and
+  `NONE` on them leaves the consolidation. A consolidation of another hierarchy has an entry of its own,
+  written `Hierarchy:Element`.
+* While a security cube does not exist, everything it would govern may be read and written (control
+  cubes apart, below), and no ordinary user locks anything. Once it
   exists, an object without an entry for any of the user's groups is `NONE`.
+* A dimension with element security is not deleted before its `}ElementSecurity_<dim>` is (`400`), which
+  needs `ADMIN`, or `DataAdmin` and `SecurityAdmin` together.
+* **Who may write an attribute may give rights, where rights go by it.** An attribute cube gives `WRITE` to
+  every ordinary group when it is made ([Users and groups](#users-and-groups)). If a rule of a security
+  cube reads an attribute (an owner, an "open" flag), a user with `WRITE` on the element writes the
+  attribute and opens what the rule closes: set the row of that attribute cube in `}CubeSecurity` to
+  `READ`.
 * Control dimensions (`}...`) are not listed in `}Dimensions` and are readable, but for the
   attributes of a dimension: `}ElementAttributes_<dim>` is hidden from whoever may not read
   `<dim>` (no right can be written for it), and for `}Clients` and `}Groups`, of which an ordinary
@@ -565,26 +650,42 @@ Effect of the rights (checked against the reference server):
 | Picklist whose rule fails, or whose dynamic subset's query is refused for want of memory | `400` (code `278`), and `500` (code `88`): the same. |
 | Values loaded with `Cubes('c')/saltydb.LoadCells`, or written by a process | Not held to picklists. The rights to the cells are asked. |
 | MDX naming an element at `NONE` | The name is no member: left out of a set, no cell in a tuple, an error as a slicer (as on TM1). Named alone on an axis it is answered as a member that is not there (one tuple of no members, the cell at the first member the user reads; TM1: no tuples), see [TM1 compatibility](tm1-compatibility.md). |
-| MDX naming what is no element | `400` "not found", as on TM1. With `Security.HideUnknownMembers`, for users who are not administrators and in dimensions with element security (and in `}Clients`), it is answered exactly as a hidden element's name, so names cannot be tried to learn which elements exist. A mistyped name is then silent for those users. |
+| MDX naming what is no element | `400` "not found", as on TM1. With `Security.HideUnknownMembers`, for users who are not administrators and in dimensions with element security (and in `}Clients`), it is answered exactly as a hidden element's name, so names cannot be tried by queries to learn which elements exist. A mistyped name is then silent for those users. |
+| Alias written that a hidden element has already, or that is its name | Refused (`400`, `285`; by `LoadCells` `278`), as any clash is, with `HideUnknownMembers` too; the holder is not named. Whoever may write an alias of one element can so try names, one a write: do not give `WRITE` on the attribute cube where names are not to be learned |
 | Model change without `ADMIN` / `DataAdmin` | `400`, code `63` |
 | User or group management without `ADMIN` / `SecurityAdmin` | `400`, code `63` |
+
+**What every reader of a cube or a dimension sees as it is written.** These texts are not gone through for names
+of hidden elements or cubes:
+
+* the rules of a cube and its drill rules (`Cubes('c')?$select=Rules,DrillthroughRules`), to whoever has
+  `READ` on the cube, a security administrator too: keep names and figures that not every reader may
+  know out of rules, in a cube the rule reads;
+* the `Expression` of a public subset and the `MDX` of a public view (the members listed are the user's own).
 
 **Positions tell that something is hidden.** An element's `Index` and a member's `Ordinal` are its
 place among all the elements of the dimension, hidden ones too, as on the reference server: a user
 shown 1, 3 and 4 learns that there is a second they may not read, and so how many are hidden before
-the last one shown; never a name, a value or an attribute of one. Where even that may not be known,
+the last one shown; never a name, a value or an attribute of one. So do an element's `Type` and `Level`,
+which are those of the whole dimension: a consolidation of level 2 shown without children has hidden
+ones. Where even that may not be known,
 have the hidden elements come last in the dimension, or keep them in a dimension of their own.
 
 MDX applies element security after every set is built, so `Members`, `TM1SUBSETALL`, filters and
 the axes of a cellset only show readable elements. In a cluster, pushed-down MDX carries the
-caller's identity and is filtered the same way on the node that runs it.
+caller's identity and is filtered the same way on the node that runs it, which takes the other node's
+word for who asks ([between the nodes](#between-the-nodes-of-a-cluster)).
 
 Security cubes and memberships are catalog data. In a cluster every node holds them, and they go
 through the catalog consensus group.
 
 What a request needs to know of them is worked out from their cells as they are when it asks, and
 kept, as other results are, only for as long as the cube has not been written: a membership or a
-right given or taken away counts at the next request, by whatever the user signs in with. Who is in
+right given or taken away counts at the next request, by whatever the user signs in with. (On a cluster:
+at the node the change was made through. The others have it once it reaches them, normally within
+milliseconds. **A node cut off from the others goes on by the rights it had**: until it is in touch
+again, a user disabled meanwhile signs in there and sees elements and attributes; cells are refused
+where their shard needs the other nodes. Stop such a node where that matters.) Who is in
 which group is read in one pass for a listing of users or groups and for the access review. For
 sessions and tokens, which ask about one user each, it is kept with `}ClientGroups` from the second
 question after a change on. It holds the ids of users and groups alone: who is an administrator by
@@ -615,7 +716,16 @@ change anything through its visitor:
   such request. `Server.AllowedOrigins` lists the sites whose pages may (a front end served
   from another address);
 * the session cookie is `SameSite=Strict`: a browser does not send it with a request from
-  another site at all.
+  another site at all;
+* **a database without security (`Mode` `None`) answers only requests sent to this machine's own name**:
+  `localhost`, a loopback address, `Server.BindAddress`, or a host of `Server.AllowedOrigins` (its port
+  does not matter). Anything else is refused (`403`), reads too, and the refusal says what to set. A
+  page can have the name of its own site lead to `127.0.0.1` once a browser has loaded it; to the
+  browser the server is that site then, and its page would read everything and change everything, as the
+  administrator. Behind a proxy or in a container where the server is reached by another name, list
+  that address in `AllowedOrigins` (`"https://cubes.example.com"`), or better, give the database a `Mode`.
+  With `Server.AllowUnauthenticatedAccess` the name is not looked at. A database with security needs
+  none of this: the browser has no session for the page's name.
 
 The result of a request answered later (`Prefer: respond-async`) is its sender's: another user
 asking for it by its id is told there is none, a user made later under the name of a deleted sender among them. The documents under `Contents('Blobs')` are
@@ -644,6 +754,16 @@ security does not reach `DataAdmin` on the reference server, an entry for it inc
   the move ends) has no cell security of its own: only administrators (`ADMIN`) see it, or any other
   cube whose name begins with `Moving_~` (0.9.0-beta.27 called the copy so without a number, and
   left it where the server was stopped during the move);
+* **control cubes have none, and no overlay**: `}CellSecurity_}ClientGroups` and the like are refused
+  (`400`), as they would restrict nothing. One made by an earlier version stays, and `Problems` of
+  [`saltydb.AccessReview`](rest-api.md) names it: delete it, and set the group's right on the cube in
+  `}CubeSecurity`;
+* **an element deleted and made again has lost its entries, and its cells are open then**, as cells
+  without an entry are (element security closes in the same case). The entries go with the element's
+  cells, also where it is made again in the same change set; a process that puts an element back in the
+  same procedure keeps them. A leaf that is given its first child loses them too, and a group made
+  again has none. Where dimensions are rebuilt, write cell security anew after it, or give it by a rule,
+  which is not lost;
 * a cell security cube may be made before its cube, and holds from when the cube is made. A cube
   that lacks one of its dimensions is refused (`400`): delete the old `}CellSecurity_<cube>`
   first. The same is asked of an overlay;
@@ -693,7 +813,10 @@ not: with the other cells of the total readable, the hidden one is the differenc
 suppression (`NON EMPTY`, `NonEmpty`, a view's suppressed rows) keeps the row of a hidden cell
 that holds a value, its cells shown empty: the user learns that the cell is not zero (every
 other condition and order of an axis takes such a cell as empty, see
-[compatibility](tm1-compatibility.md#zero-suppression)). Where the first may not be known,
+[compatibility](tm1-compatibility.md#zero-suppression)). The same shows by a spread: one that scales what
+is there, at a total the user may write, is refused where the hidden leaf holds a value and made where
+it is empty. And of a hidden cell a cellset still says whether a rule gives it (`RuleDerived`) and its
+`FormatString`, and `TraceCellCalculation` its `Type` and the rule's statement. Where the first may not be known,
 restrict the totals above the cell as well. Where the second may not, keep the user from the
 element itself: an element at `NONE` ([object security](#object-security)) is in no set, so it
 has no row to keep. Where such an element is the one leaf two members share, their cell is
@@ -794,7 +917,8 @@ stored only (`LOGGING`, for one: every change is always logged). `}HierarchyProp
 names and default members) is described in [mdx.md](mdx.md#level-names-and-default-members).
 
 `}ClientProperties` (`}Clients` x `}ClientProperties`) holds per-user properties:
-* `ReadOnlyUser` other than 0: the user writes no cells (`400`, code 179); administrators are exempt;
+* `ReadOnlyUser` other than 0: the user writes no cells (`400`, code 179); administrators are exempt.
+  (By their own requests: a process they may run writes as for anybody.)
 * `IsDisabled` follows the user's `Enabled` flag both ways (writing one changes the other); a
   disabled user cannot log in (`401`), and one enabled again either way is in use from then
   (`MaxInactiveDays`);
@@ -847,18 +971,31 @@ by element name.
 Processes follow `}ProcessSecurity` (`}Processes` x `}Groups`), as on the reference server:
 * `}Processes` lists the processes once security objects exist.
 * Users outside `ADMIN` see and run only processes with `READ` for one of their groups. Without
-  `}ProcessSecurity`, they see none: other processes answer `404`, as if they did not exist.
+  `}ProcessSecurity`, they see none: other processes answer `404`. Their names are no secret: the
+  elements of `}Processes` and `}Chores` are listed to every user, as those of `}Cubes` and
+  `}Dimensions` are.
 * Drill processes (`}Drill_<name>`) follow the same rule: a user outside `ADMIN` sees a cell's drill
   (`HasDrillthrough`, `DrillthroughScripts`) and runs it (the cell's `Execute`,
   `ExecuteCubeDrillthrough`, `ExecuteRelationalDrillthrough`) only with `READ` on its process, so
   without `}ProcessSecurity` only administrators drill. SalTyDB also gives no drill on a cell the
-  user may not read by cell security (the reference server offers and runs it there).
+  user may not read by cell security (the reference server offers and runs it there). **The two
+  actions by name** (`ExecuteCubeDrillthrough`, `ExecuteRelationalDrillthrough`) **take whatever parameters
+  the user types**, elements hidden from them too, and ask for `READ` on the process alone: the rows of a
+  relational drill are answered as the process returns them (the view of a cube drill is held to the
+  user's rights). Where that tells too much, have the process check the user, or give no `READ` on it.
 * Only `READ` and `NONE` are valid in `}ProcessSecurity` (other values: `400`, code 285).
 * Only administrators create, change or delete processes (`400`, codes 63 and 67).
-* What a process does is for `ADMIN` and `DataAdmin`: users who may only run it see its name,
-  parameters and variables, with empty procedures and a `DataSource` that holds its `Type` alone
-  (no file, server or user names).
-* A run started by a user outside `ADMIN` may change data and dimensions, but changing security
+* What a process does is for `ADMIN`, and for a `DataAdmin` who may run it: users who may only run it see its name,
+  parameters (with their defaults) and variables, with empty procedures and a `DataSource` that holds its `Type` alone
+  (no file, server or user names). A chore's readers see the parameters its tasks give.
+* The error log of a run is an administrator's to read. A user whose run (`tm1.Execute`, a drill) is
+  aborted is told so and which log it is, not its lines, which hold records of the source and names of
+  elements. (The reference server answers with the lines.)
+* **A run does what its process says, whoever started it**: a user who may run it changes by it data,
+  dimensions, cubes, rules, views and subsets, reads and writes files, starts programs
+  (`ExecuteCommand`), uses ODBC, deletes other users' sandboxes and stops the server
+  (`ServerShutDown`), as far as its author wrote it and the
+  [settings](configuration.md#databasesprocesses) let any process. But changing security
   (`AddClient`, `DeleteClient`, `AddGroup`, `DeleteGroup`, `AssignClientToGroup`,
   `RemoveClientFromGroup`) aborts it unless the process has `HasSecurityAccess`, and so does
   writing a security cube's cells (`CellPutS` into `}ClientGroups`, `}CubeSecurity` and the others)
@@ -870,9 +1007,17 @@ Processes follow `}ProcessSecurity` (`}Processes` x `}Groups`), as on the refere
   it changes security when called by a process that does not.
 
 Chores follow `}ChoreSecurity` (`}Chores` x `}Groups`) the same way: users outside `ADMIN` see and
-run only chores with `READ`; only administrators change them. A chore's tasks run with the
+run only chores with `READ`; only administrators change them. Who may run a chore needs no `READ` on its
+processes. A chore's tasks run with the
 caller's security access; one run on its schedule, or at the start, is the configured
 administrator's (`AdminUser`). `ElementSecurityPut` also counts as a security change.
+
+**The database's own files.** No process reads, writes or deletes the files the database keeps in its
+data folder: its logs, checkpoints, run files and consensus logs, the audit log and its lock, by
+whatever path, short name or link they are named, and whatever `Processes.AllowFilesOutsideDirectory`
+says; nor those of the other databases of the server. (They hold the hashes of passwords and every
+cell.) Every other file there is a process's as before. The program that `ExecuteCommand` starts and an
+ODBC driver are not held to it: they are the server's account's.
 
 ## Private objects
 
@@ -882,11 +1027,15 @@ checkpointed and replicated with the catalog, and are removed with their user, c
 * Any user who can read the cube or dimension may create them.
 * Nobody else sees them, administrators included.
 
+[Sandboxes](rest-api.md#sandboxes) are their owner's too, until shared: a user one is shared with writes
+in it, publishes it by their own rights, and discards its changes, the owner's among them.
+
 ## Forgetting a deleted user
 
 A deleted user stays named where their actions were recorded. `POST saltydb.ForgetUser`
-`{"Name": "..."}` (full administrators; refused while the user exists, and on a cluster, where
-each node keeps its own logs) replaces the name by a stand-in made for the occasion
+`{"Name": "..."}` (full administrators; refused while a user of the name exists in any database of the
+server, and on a cluster, where each node keeps its own logs) takes any other name, whether it ever was
+a user's or not, and replaces the name by a stand-in made for the occasion
 (`erased-` and ten random hex digits; nothing keeps the two together):
 
 * in the audit log, every file of it: the user of an entry, and the name where it stands alone in
@@ -900,7 +1049,8 @@ each node keeps its own logs) replaces the name by a stand-in made for the occas
   of the log taken before (a backup, a log shipper's) still has the name and the old hashes; the
   last line written says how many entries were changed and from which entry the chain was made
   again, without the name.
-* in the event log's files (`saltydb-events.ndjson.*`), each line's text values, every file but
+* in the event log's files (`saltydb-events.ndjson.*`), which are the whole server's, lines about other
+  databases included: each line's text values, every file but
   the newest, which the server is writing into: the answer names it as `EventLogLeft`; run the
   action again after the next day's file has started.
 * as the author of annotations (`Creator`, the last to change one). The text of an annotation is
@@ -911,6 +1061,29 @@ their groups, their private views) go with the next checkpoint: `POST saltydb.Pu
 Not reached: backups, fault reports already written (`Reporting.Pseudonymize` names users by a
 stand-in in new ones), copies of the logs made elsewhere, and the name where a person typed it
 into data (a cell, an element, an annotation's text).
+
+## What the audit log holds
+
+With `Engine.AuditLog` (on unless configured), `AuditLogEntries` lists, for `ADMIN` and
+`OperationsAdmin`:
+
+* changes of the model: objects made, changed and deleted, users, groups and their memberships,
+  application tokens. The like changes of one transaction to one object are one entry, with the first
+  and the count;
+* **what is written in the cells of the security cubes** (`}ClientGroups`, `}CubeSecurity`,
+  `}ElementSecurity_*`, `IsDisabled` in `}ClientProperties` and the others), by a request, a cellset, a
+  load or a process: one entry a cube and transaction, with the first five cells and their values and
+  the count of the rest (`Cells written: ('kim', 'Sales') = 'Sales', ... and 995 more`), or `All cells
+  cleared`. Of the attributes of `}Clients` and `}Groups` the cells are named, not what was written. Cells
+  of other cubes are not in this log;
+* sign-ins and refused ones, sign-outs, accounts disabled, requests refused for want of rights, and who
+  [acted as](#acting-as-another-user) whom;
+* starts of the server, changes of the configuration and of the loggers (`Level set to Off`), a user's
+  name forgotten, a node declared lost, and the programs processes start.
+
+On a cluster each entry is in the log of the node that was asked, at that node alone: read every
+node's. A change whose answer was lost is entered as `sent, without an answer`. Not in the log: object
+locks, threads cancelled, backups and purges.
 
 ## Sending the audit log to a log collector
 
@@ -946,9 +1119,12 @@ The server's secret key is a file kept apart from the data: `Server.SecretKeyFil
 it would travel with every copy of the data. What is sealed with it (ChaCha20-Poly1305) opens with
 it only:
 
-* **Process data-source passwords** are sealed as a process is stored, so the model, the
-  write-ahead log, checkpoints and backups hold no password; a process reads it clear when it
-  runs. Over REST it shows as `********`. Passwords stored in clear before the server had a key
+* **Process data-source passwords** are sealed as a process is stored, so that password is in clear
+  neither in the model nor in the
+  write-ahead log, checkpoints and backups; a process reads it clear when it
+  runs. Only the data source's own `password` is: one typed into a procedure (`ODBCOpen`), a query, a
+  connection string or a parameter is stored as written, a parameter's default shown to everybody who
+  may run the process, and a chore's to everybody who may run the chore. Over REST it shows as `********`. Passwords stored in clear before the server had a key
   are sealed when it starts (on a cluster, as each process is saved again). A process whose
   password was sealed with another key stops at its data source and says so.
 * **The configuration's secrets** may be written sealed: `echo <secret> | saltydb --seal --config
@@ -1027,7 +1203,9 @@ both sides show a certificate that names their node, see
 [configuration](configuration.md#cluster)); `Cluster.AllowUnencrypted` lets one start without,
 for a network only the nodes reach, and the server then logs a warning at every start. A
 cluster whose addresses are all this machine's (`127.0.0.1`, `::1`, `localhost`) starts
-without either. Every connection between nodes proves the cluster's `Secret` first, with or
+without either. Without TLS the secret is at least 32 characters: a node that is reached proves it to
+whoever names a member, and what it answers lets a stranger try secrets on a machine of their own, as
+does what is heard on the way. Make one with `openssl rand -hex 32`. Every connection between nodes proves the cluster's `Secret` first, with or
 without TLS. Before that each side tells its wire version (eight bytes, inside TLS where the
 cluster has it): it is no secret, and whatever connects to the port and tells none, or another,
 is closed before any message of it is read. In the proof each side says which number of the cluster it
@@ -1041,6 +1219,25 @@ too: in a cluster without TLS, whatever answers at a node's address with another
 named as that node in the warning and not connected to again for 5 seconds (it could as well
 not answer).
 
+**One node, or the secret, is everything.** What a node asks of another is not checked for rights: it
+names the user and their groups, or none for cells, and is taken at its word. So whoever controls a
+node, or has the secret (with TLS: and a node's certificate), reads every cell of every database and
+changes anything in anybody's name. Keep each node, its data folder and its configuration as you
+would keep all the data.
+
+**A node that was removed** (`RemoveNode`) is answered by the others no more once it has left its
+groups, though `Cluster.Nodes` lists still name it, and serves none of its users (`503`) from the moment it
+learns of its removal. One that is cut off then does not learn of it, and goes on by the model it has.
+So stop its process at once, empty its data folders and take it out of the other nodes' lists. Its files
+hold the secret: without TLS change that on every node; with TLS a certificate names its node alone,
+so the removed one lets nobody in as another. (A certificate is not revoked: one that is stolen while
+its node is a member is shut out by a new authority.)
+
+**The peer port is the nodes' alone.** A node has room for 64 connections that have yet to prove the
+secret, each for 5 seconds: anybody who reaches the port can fill them, and keep a node that starts, or
+lost its connection, from connecting. Connections that are open go on. Let a firewall admit the
+cluster's nodes only.
+
 **A node declared lost** (`saltydb.DeclareNodeLost`) is out of the cluster for good, and a group may go
 on with one copy: the one request that lets a node change data without a majority of the copies. Only a
 full administrator (`ADMIN`) may send it. Data, security and operations administrators may not, nor an
@@ -1048,8 +1245,9 @@ administrator who acts as another user (that user's rights count, and nobody can
 administrator); `Security.ReauthMinutes` applies. There is no setting for it, no process function, and
 nothing does it by itself. Every use is in the event log of the node asked, with the user, the node, its
 number and the groups that go on alone (begun, done, not finished, or why it was refused; a preview
-too), each such group in that of the node whose copy it goes on with, and in the audit log of every
-database that has one. The catalog keeps who declared the node lost and when (`Lost` in
+too), and each such group in that of the node whose copy it goes on with. What was begun, done or not
+finished is in the audit log of every database that has one; previews and refusals for the state of
+the cluster are in the event log only, at level `Info`. The catalog keeps who declared the node lost and when (`Lost` in
 `saltydb.ClusterStatus`). In a cluster of two the first sign-in of an account that day may take ten
 seconds while the other node is gone, as its use cannot be noted; it passes. An account that is past
 `Security.MaxInactiveDays` is refused then as always.
@@ -1064,3 +1262,11 @@ that requires FIPS 140-3 validated cryptography.
 ## Not yet supported
 
 * `RESERVE` grants what `WRITE` does.
+* A setting that closes ODBC to processes: with `AllowExecuteCommand` and `AllowFilesOutsideDirectory`
+  off, a process still opens any data source a driver on the machine reaches, files by a file driver
+  among them. Install only the drivers processes need.
+* A limit to the size of a document (`Contents('Blobs')`), which `ADMIN` and `DataAdmin` upload:
+  `Server.MaxRequestBytes` does not hold for it. It goes to the processes' folder: put that on a
+  volume of its own (`Processes.FileDirectory`) where it could fill the data's.
+* An address of its own for administration, client certificates for users, revoking a node's certificate,
+  and taking up a renewed certificate or cluster secret without a restart.
