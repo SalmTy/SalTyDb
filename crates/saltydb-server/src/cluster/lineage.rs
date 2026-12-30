@@ -315,6 +315,10 @@ impl Cluster {
                 tracing::warn!(database = db.name(), error = %e, "the folder does not keep that this node was removed: it learns so again at its next start");
             }
         }
+        drop(places);
+        // (Each of its members of the groups asks whether it is left out.)
+        let groups: Vec<_> = self.groups.read().keys().cloned().collect();
+        groups.iter().for_each(|(db, group)| self.retire_later(db, *group));
     }
 
     /// What is said of this node once it was declared lost.

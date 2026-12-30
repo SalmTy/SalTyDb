@@ -2914,7 +2914,9 @@ fn a_node_given_a_shard_back_after_it_was_cut_off_deposes_nobody() {
 /// it), and hears nothing of it: back in touch, the groups it left keep
 /// their leaders, what it reads is what was acknowledged without it, and it
 /// learns from the others that it was taken out: its members of the groups
-/// are shut down. (They called elections for good.)
+/// are shut down. (They called elections for good.) So is the one that led
+/// its group as the node was cut off: the others, to whom the node is a
+/// stranger, tell it no later term, and it named itself the leader for good.
 #[test]
 fn a_node_removed_while_it_is_cut_off_leaves_its_groups_once_it_is_back() {
     let fleet = Fleet::new(4, 3);
@@ -2927,6 +2929,16 @@ fn a_node_removed_while_it_is_cut_off_leaves_its_groups_once_it_is_back() {
         let status = n.registry.cluster().unwrap().status(n.registry.default_db().name());
         status["Groups"].as_array().unwrap().iter().map(|g| g["Term"].clone()).collect()
     };
+    let on = |i: usize, shard: u32, held: bool| {
+        fleet.n(i).registry.cluster().unwrap().hold("SalTyDB", Some(shard), held).is_ok()
+    };
+    let shard = (0..4).find(|s| on(3, *s, false)).expect("a shard placed on d");
+    let hold = |held: bool| {
+        assert_eq!((0..3).filter(|i| on(*i, shard, held)).count(), 2, "the other copies");
+    };
+    hold(true);
+    wait_until("d to lead a shard", || d.leads(Some(shard)));
+    hold(false);
     fleet.isolate(3);
     // (Asked again where a group had no leader yet after the cut.)
     fleet.n(0).ok_again("POST", "/saltydb.RemoveNode", json!({ "Id": "d" }));

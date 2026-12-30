@@ -1343,7 +1343,10 @@ impl Cluster {
     /// that took longer than the change waited for it.
     pub(super) fn retire_if_removed(&self, db: &str, group: Group) -> bool {
         let placed = self.members(group).contains(&self.me());
-        if placed && !self.raft(db, group).is_some_and(|raft| self.calls_in_vain(&raft)) {
+        // (A node that was removed gives all of them up, also one it leads: it
+        // is a stranger to the others, who tell it of no later term.)
+        let removed = self.is_removed();
+        if placed && !removed && !self.raft(db, group).is_some_and(|raft| self.calls_in_vain(&raft)) {
             return true;
         }
         let heard = |raft: &Raft| {
@@ -1370,7 +1373,7 @@ impl Cluster {
         if !self.left_out_by_the_others(db, group) {
             self.leaves(db, group, false);
             // (Placed here, it is asked again after its next election.)
-            return placed;
+            return placed && !removed;
         }
         let key = (db.to_string(), group);
         // (Under the lock groups are started with: the group is not started
@@ -1385,7 +1388,7 @@ impl Cluster {
         if !placed && self.members(group).contains(&self.me()) {
             return true;
         }
-        match group.filter(|_| placed) {
+        match group.filter(|_| placed && !removed) {
             // (A shard's alone: the shard was given to another node and back
             // to this one, say, and the group has yet to be changed again.)
             Some(_) => tracing::warn!(
