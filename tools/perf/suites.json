@@ -9,6 +9,9 @@
     { "package": "saltydb-server", "test": "streaming" },
     { "package": "saltydb-server", "test": "rights_perf" },
     { "package": "saltydb-core", "test": "concurrency_perf", "env": { "SALTYDB_CONC_SECONDS": "1" } },
-    { "package": "saltydb-server", "test": "concurrency_perf", "env": { "SALTYDB_CONC_SECONDS": "1" } }
+    { "package": "saltydb-server", "test": "concurrency_perf", "env": { "SALTYDB_CONC_SECONDS": "1" } },
+    { "package": "saltydb-core", "test": "load_in_turns" },
+    { "package": "saltydb-server", "test": "load_in_turns" },
+    { "package": "saltydb-server", "test": "write_perf", "env": { "WRITE_MS": "500" } }
   ]
 }
