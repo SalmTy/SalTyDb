@@ -11,6 +11,14 @@ pub(super) fn dim_mut<'a>(model: &'a mut Model, name: &str) -> Result<&'a mut Di
     Ok(d)
 }
 
+/// `dim_mut`, for a change that may turn out to have given names alone (see
+/// `Dimension::only_named`, which is told what the second is of).
+fn dim_mut_noting<'a>(model: &'a mut Model, name: &str) -> Result<(&'a mut Dimension, crate::dimension::Names)> {
+    let d = dim_mut_keeping_version(model, name)?;
+    let before = d.touch_noting();
+    Ok((d, before))
+}
+
 /// A dimension changed in what no cell depends on (its subsets): its
 /// version stays, so what was worked out over its elements (totals, rule
 /// values, the places of its elements) still holds. (A process making a
@@ -333,11 +341,17 @@ fn stage_dimensions(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache
         }
         Op::AddElement { dimension, hierarchy, name, element_type } => {
             let trim = model.trim_text;
-            let d = dim_mut(model, dimension)?;
+            let (d, before) = dim_mut_noting(model, dimension)?;
             let h = hier_name(d, hierarchy);
             let name = if trim { name.trim() } else { name };
+            let (had, detached) = (d.id_capacity(), d.has_detached());
             let replaced = d.release_retyped(&h, name, *element_type);
             let added = d.add_element(&h, name, *element_type).map(drop);
+            // (An element the dimension did not have, by a name it did not
+            // have: what the others mean is as it was.)
+            if added.is_ok() && !detached && d.id_capacity() == had + 1 {
+                d.only_named(before, &[[crate::dimension::name_hash(name), 0]]);
+            }
             purge_dead(model, dimension, replaced.into_iter().collect(), effects);
             added?;
         }
@@ -395,9 +409,13 @@ fn stage_dimensions(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache
             d.place_elements(&h, places)?;
         }
         Op::AddEdge { dimension, hierarchy, parent, child, weight } => {
-            let d = dim_mut(model, dimension)?;
+            let (d, before) = dim_mut_noting(model, dimension)?;
             let h = hier_name(d, hierarchy);
-            if let Some(converted) = d.add_edge(&h, parent, child, *weight)? {
+            let converted = d.add_edge(&h, parent, child, *weight)?;
+            if converted.is_none() {
+                d.only_named(before, &[]);
+            }
+            if let Some(converted) = converted {
                 // The former leaf is now consolidated: its stored numeric
                 // cells can no longer be addressed.
                 purge_dead(model, dimension, vec![converted], effects);
@@ -409,9 +427,10 @@ fn stage_dimensions(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache
             d.remove_edge(&h, parent, child)?;
         }
         Op::UpdateEdge { dimension, hierarchy, parent, child, weight } => {
-            let d = dim_mut(model, dimension)?;
+            let (d, before) = dim_mut_noting(model, dimension)?;
             let h = hier_name(d, hierarchy);
             d.set_edge_weight(&h, parent, child, *weight)?;
+            d.only_named(before, &[]);
         }
         Op::CreateSubset { dimension, hierarchy, name, expression, elements } => {
             let d = dim_mut_keeping_version(model, dimension)?;
@@ -502,10 +521,15 @@ fn stage_dimensions(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache
                 Some(AttrValue::Text(t)) if model.trim_text => Some(AttrValue::Text(t.trim().to_string())),
                 value => value.clone(),
             };
-            let d = dim_mut(model, dimension)?;
+            let (d, before) = dim_mut_noting(model, dimension)?;
             let h = hier_name(d, hierarchy);
             let id = d.lookup(&h, element)?;
+            let was = d.alias_given(id, attribute);
             d.set_attribute(id, attribute, value, keep_zero)?;
+            match [was, d.alias_given(id, attribute)] {
+                [0, 0] => d.only_named(before, &[]),
+                names => d.only_named(before, &[names]),
+            }
         }
         _ => unreachable!("stage_dimensions is given only its own operations"),
     }
@@ -1806,7 +1830,8 @@ pub(super) fn write_attribute_cells(model: &mut Model, dim: &str, cells: &[CellW
             }
         }
     }
-    let d = dim_mut(model, dim)?;
+    let (d, before) = dim_mut_noting(model, dim)?;
+    let mut names = Vec::new();
     for cell in cells {
         if cell.coords.len() != 2 {
             return Err(Error::WrongArity { expected: 2, got: cell.coords.len() });
@@ -1821,8 +1846,11 @@ pub(super) fn write_attribute_cells(model: &mut Model, dim: &str, cells: &[CellW
             CellValue::String(s) if trim => AttrValue::Text(s.trim().to_string()),
             CellValue::String(s) => AttrValue::Text(s.clone()),
         };
+        let was = d.alias_given(id, &attr);
         d.set_attribute(id, &attr, Some(value), keep_zero)?;
+        names.extend(Some([was, d.alias_given(id, &attr)]).filter(|n| *n != [0, 0]));
     }
+    d.only_named(before, &names);
     Ok(())
 }
 

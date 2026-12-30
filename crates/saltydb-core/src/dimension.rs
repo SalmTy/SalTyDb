@@ -1214,6 +1214,8 @@ pub struct Dimension {
     detached: FxHashMap<(NameKey, NameKey), ElementId>,
     /// Changes whenever the dimension changes (cache validity).
     version: u64,
+    /// What its names mean, for what was worked out from them.
+    names: names::Names,
     /// The rules of its attribute cube, which may give aliases.
     pub(crate) ruled: Option<Arc<crate::rules::CubeRules>>,
 }
@@ -1266,10 +1268,11 @@ impl Dimension {
         self.version
     }
 
-    /// Marks the dimension as changed. (What its hierarchies worked out is
-    /// forgotten by each change itself: see `forget`.)
+    /// Marks the dimension as changed, and what any of its names means with
+    /// it. (What its hierarchies worked out is forgotten by each change
+    /// itself: see `forget`.)
     pub(crate) fn touch(&mut self) {
-        self.version = next_version();
+        self.touch_noting();
     }
 
     /// A dimension changed again (inside one transaction, say) is changed
@@ -1283,6 +1286,7 @@ impl Dimension {
 
     /// A dimension with nothing in it, not even a hierarchy.
     fn bare(name: String) -> Self {
+        let version = next_version();
         Dimension {
             name,
             pool: PartVec::default(),
@@ -1292,7 +1296,8 @@ impl Dimension {
             attr_values: FxHashMap::default(),
             aliases: PartMap::default(),
             detached: FxHashMap::default(),
-            version: next_version(),
+            version,
+            names: names::Names::new(version),
             leaf_lists: LeafLists::default(),
             ruled: None,
         }
@@ -2226,6 +2231,8 @@ impl ElementFn {
 }
 
 mod mutations;
+mod names;
+pub(crate) use names::{name_hash, Names};
 
 #[cfg(test)]
 mod tests;

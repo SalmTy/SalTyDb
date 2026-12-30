@@ -9,40 +9,68 @@ pub(super) const GENERATION_DOMAIN: u64 = 0xA5A5_0000_0000_0000;
 
 /// What the rules of a cube lead to: every cube read through `DB`,
 /// directly or through those cubes' rules, and every dimension their
-/// functions name (`None`: a dimension name is computed).
+/// functions name (`None`: a dimension name is computed). Told from the texts
+/// of the rules (`Facts`), whether or not they compile: rules that do not
+/// calculate nothing, and what they name is followed for nothing. (So it does
+/// not hang on which elements there are, as whether rules compile does.)
 pub(super) struct Reach {
     pub(super) cubes: Vec<String>,
-    /// Whether the rules of the cube or of one of these hold a condition
-    /// that reads cells (see `Compiled::cell_conditions`).
-    pub(super) cell_conditions: bool,
+    /// Where each of those stands among the model's cubes (`None`: there is
+    /// none of the name).
+    places: Vec<Option<usize>>,
     /// Whether the rules of the cube or of one of these read the clock
     /// (see `Compiled::clock`).
     pub(super) clock: bool,
     pub(super) dims: Option<Vec<String>>,
+    /// The dimensions of the cube and of these cubes, and `dims`: each once.
+    over: Vec<NameKey>,
+    /// Which cube has which of those dimensions, and which rules.
+    shape: u64,
 }
 
-/// A model, cube and rules: what `REACH` and `STRUCTURES` are kept by.
+impl Reach {
+    /// The cubes, in their order, as `model` has them: the one the reach was
+    /// asked of.
+    fn cubes_of<'m>(&'m self, model: &'m Model) -> impl Iterator<Item = Option<&'m Arc<Cube>>> {
+        self.places.iter().map(|at| at.and_then(|at| model.cubes.get_index(at)).map(|(_, c)| c))
+    }
+}
+
+/// Which cubes there are over which dimensions, which rules they have and
+/// which of those give attributes, and the rules of the cube asked about: all
+/// that `REACH` depends on, each part by a number of the process's own (see
+/// `model::kept`). It is the same after an element is added, an attribute set
+/// or a cell written, and in the copy of a model a transaction stages, until
+/// a cube or rules are changed in it: it has other numbers from then on, and
+/// nothing else ever has those.
+type LinksKey = (u64, u64, u64);
+
+fn links_key(model: &Model, id: u64) -> LinksKey {
+    (model.rules.stamp(), model.cubes.shape(), id)
+}
+
+/// A model, cube and rules: what `STRUCTURES` is kept by. (The generation: of
+/// a database's own count where the model is published, so with the cube's
+/// own number, which no other database's cube has; and one of the process's
+/// where it is staged, another at every change, so with every state of every
+/// dimension.)
 type RulesKey = (u64, usize, u64);
 
 type Memo<K, V> = std::thread::LocalKey<std::cell::RefCell<FxHashMap<K, V>>>;
 
 thread_local! {
-    /// What rules lead to, per model generation (`None`: a cube name is
-    /// computed, so any cube may be read).
-    static REACH: std::cell::RefCell<FxHashMap<RulesKey, Option<Arc<Reach>>>> = std::cell::RefCell::new(FxHashMap::default());
+    /// What rules lead to (`None`: a cube name is computed, so any cube may
+    /// be read).
+    static REACH: std::cell::RefCell<FxHashMap<LinksKey, Option<Arc<Reach>>>> = std::cell::RefCell::new(FxHashMap::default());
     /// `rules_structure` per model generation.
-    static STRUCTURES: std::cell::RefCell<FxHashMap<RulesKey, u64>> = std::cell::RefCell::new(FxHashMap::default());
+    static STRUCTURES: std::cell::RefCell<FxHashMap<RulesKey, Structure>> = std::cell::RefCell::new(FxHashMap::default());
     /// Whether rules of the model may read the clock, for rules that may
-    /// read any cube (see `any_clock`), per model generation.
-    static ANY_CLOCK: std::cell::RefCell<FxHashMap<RulesKey, bool>> = std::cell::RefCell::new(FxHashMap::default());
+    /// read any cube (see `any_clock`), by which rules there are.
+    static ANY_CLOCK: std::cell::RefCell<FxHashMap<u64, bool>> = std::cell::RefCell::new(FxHashMap::default());
 }
 
-/// Entries kept in each of those (older generations pile up).
+/// Entries kept in each of those (older ones pile up).
 const REACH_ENTRIES: usize = 4096;
-
-fn rules_key(model: &Model, cube: &Cube) -> RulesKey {
-    (model.generation, cube.instance() as usize, model.cube_rules(cube).map_or(0, |r| r.id))
-}
 
 /// What `work` gives, kept in `table` under `key` (on this thread).
 fn memo<K: std::hash::Hash + Eq, V: Clone>(table: &'static Memo<K, V>, key: K, work: impl FnOnce() -> V) -> V {
@@ -363,90 +391,213 @@ pub(crate) fn cubes_and_dimensions_reached(model: &Model, cube: &Cube) -> Option
 /// The cubes and dimensions the values of a cube's rules depend on, through
 /// the rules of every cube they read (`None`: any cube).
 pub(super) fn reach(model: &Model, cube: &Cube, compiled: &Compiled) -> Option<Arc<Reach>> {
-    memo(&REACH, rules_key(model, cube), || {
-        let mut cubes: Vec<String> = Vec::new();
-        let mut cell_conditions = compiled.cell_conditions;
-        let mut clock = compiled.clock;
-        let mut dims: Option<Vec<String>> = compiled.dims_read.clone();
-        let mut todo: Vec<String> = compiled.deps.clone()?;
-        let mut seen: FxHashSet<NameKey> = FxHashSet::default();
-        seen.insert(NameKey::new(cube.name()));
-        // Attributes read are cells of their cube where rules give them.
-        let attributes = |of: &Option<Vec<String>>, todo: &mut Vec<String>| -> Option<()> {
-            if !model.has_attribute_rules() {
-                return Some(());
-            }
-            let ruled = |d: &&Arc<Dimension>| model.rules_of_attribute(d, None).is_some();
-            let dims = of.as_ref()?.iter().filter_map(|d| model.dimension(d).ok()).filter(ruled);
-            todo.extend(dims.map(|d| format!("{}{}", crate::cube::ATTRIBUTES_PREFIX, d.name())));
-            Some(())
-        };
-        attributes(&compiled.dims_read, &mut todo)?;
-        while let Some(name) = todo.pop() {
-            if !seen.insert(NameKey::new(&name)) {
-                continue;
-            }
-            // Rules that do not compile are inactive: the cube reads as stored.
-            let rules = model.cube(&name).ok().and_then(|c| model.cube_rules(c).map(|r| r.any_compiled(model, c)));
-            if let Some(Ok(other)) = rules.as_deref() {
-                todo.extend(other.deps.clone()?);
-                cell_conditions |= other.cell_conditions;
-                clock |= other.clock;
-                attributes(&other.dims_read, &mut todo)?;
-                dims = match (dims, &other.dims_read) {
-                    (Some(mut d), Some(more)) => {
-                        d.extend(more.iter().cloned());
-                        Some(d)
-                    }
-                    _ => None,
-                };
-            }
-            cubes.push(name);
+    match model.cube_rules(cube) {
+        Some(rules) => reach_with(model, cube, rules),
+        // (Rules the model does not have: as they are compiled.)
+        None => {
+            let dims = compiled.dims_read.clone();
+            find_reach(model, cube, 0, compiled.deps.clone()?, compiled.clock, dims).map(Arc::new)
         }
-        Some(Arc::new(Reach { cubes, cell_conditions, clock, dims }))
+    }
+}
+
+fn reach_with(model: &Model, cube: &Cube, rules: &CubeRules) -> Option<Arc<Reach>> {
+    memo(&REACH, links_key(model, rules.id), || {
+        // (A text that cannot be read gives nothing.)
+        let none = Facts::default();
+        let f = rules.facts(cube).unwrap_or(&none);
+        let dims = (!f.any_dim).then(|| f.dims.clone());
+        let cubes = (!f.any_cube).then(|| f.cubes.clone())?;
+        find_reach(model, cube, rules.id, cubes, f.clock, dims).map(Arc::new)
     })
 }
 
-/// Changes whenever the structure rules results depend on changes: which
-/// cubes the rules lead to, the dimensions of the cube and of the cubes its rules lead to, the
-/// dimensions those rules name, and the rules of those cubes. Falls back to
-/// the model generation when rules compute cube or dimension names.
-pub(super) fn rules_structure(model: &Model, cube: &Cube, compiled: &Compiled) -> u64 {
-    memo(&STRUCTURES, rules_key(model, cube), || structure_of(model, cube, compiled))
+fn find_reach(
+    model: &Model,
+    cube: &Cube,
+    id: u64,
+    mut todo: Vec<String>,
+    mut clock: bool,
+    mut dims: Option<Vec<String>>,
+) -> Option<Reach> {
+    let mut cubes: Vec<String> = Vec::new();
+    let mut places = Vec::new();
+    let mut seen: FxHashSet<NameKey> = FxHashSet::default();
+    seen.insert(cube.key().clone());
+    let mut over = Over::default();
+    over.cube(cube, id);
+    // Attributes read are cells of their cube where rules give them.
+    let attributes = |of: Option<&[String]>, todo: &mut Vec<String>| -> Option<()> {
+        if !model.has_attribute_rules() {
+            return Some(());
+        }
+        let ruled = |d: &&Arc<Dimension>| model.rules_of_attribute(d, None).is_some();
+        let dims = of?.iter().filter_map(|d| model.dimension(d).ok()).filter(ruled);
+        todo.extend(dims.map(|d| format!("{}{}", crate::cube::ATTRIBUTES_PREFIX, d.name())));
+        Some(())
+    };
+    attributes(dims.as_deref(), &mut todo)?;
+    while let Some(name) = todo.pop() {
+        let key = NameKey::new(&name);
+        if seen.contains(&key) {
+            continue;
+        }
+        let place = model.cubes.get_index_of(&key);
+        seen.insert(key);
+        match place.and_then(|at| model.cubes.get_index(at)) {
+            Some((_, c)) => {
+                let rules = model.cube_rules(c);
+                over.cube(c, rules.map_or(0, |r| r.id));
+                if let Some(f) = rules.and_then(|r| r.facts(c)) {
+                    if f.any_cube {
+                        return None;
+                    }
+                    todo.extend(f.cubes.iter().cloned());
+                    clock |= f.clock;
+                    attributes((!f.any_dim).then_some(&f.dims), &mut todo)?;
+                    match &mut dims {
+                        Some(d) if !f.any_dim => d.extend(f.dims.iter().cloned()),
+                        dims => *dims = None,
+                    }
+                }
+            }
+            None => over.missing(),
+        }
+        cubes.push(name);
+        places.push(place);
+    }
+    if let Some(dims) = &mut dims {
+        let mut had: FxHashSet<NameKey> = FxHashSet::default();
+        dims.retain(|d| had.insert(NameKey::new(d)));
+        dims.iter().for_each(|d| over.dimension(NameKey::new(d)));
+    }
+    stats::bump(|s| {
+        s.reaches_found += 1;
+        s.reach_cubes += cubes.len() as u64;
+    });
+    Some(Reach { cubes, places, clock, dims, over: over.dims, shape: over.shape })
 }
 
-fn structure_of(model: &Model, cube: &Cube, compiled: &Compiled) -> u64 {
-    (|| {
-        let reach = reach(model, cube, compiled)?;
-        let dims_read = reach.dims.as_ref()?;
-        let mut parts: Vec<u64> = Vec::new();
-        let cube_part = |c: &Cube, parts: &mut Vec<u64>| -> bool {
-            let Ok(dims) = model.cube_dims(c) else { return false };
-            // (Which cube it is: one deleted and made again, written as
-            // often, has the versions of the first and other cells, and what
-            // was kept to be brought up to date took it as unchanged.)
-            parts.push(c.instance());
-            parts.push(crate::model::structure_stamp(&dims));
-            parts.push(model.cube_rules(c).map_or(0, |r| r.id));
-            true
-        };
-        if !cube_part(cube, &mut parts) {
-            return None;
-        }
-        for d in &reach.cubes {
-            match model.cube(d) {
-                Ok(c) => {
-                    cube_part(c, &mut parts);
-                }
-                Err(_) => parts.push(u64::MAX),
-            }
-        }
-        for d in dims_read {
-            parts.push(model.dimension(d).map_or(u64::MAX, |d| d.version()));
-        }
-        Some(parts.iter().fold(0x7a11_57c0_u64, |acc, x| acc.wrapping_mul(1_000_003).wrapping_add(*x)))
-    })()
-    .unwrap_or(model.generation ^ GENERATION_DOMAIN)
+/// Puts together `Reach::over` and `Reach::shape`.
+#[derive(Default)]
+struct Over {
+    dims: Vec<NameKey>,
+    places: FxHashMap<NameKey, u64>,
+    shape: u64,
+}
+
+impl Over {
+    fn dimension(&mut self, name: NameKey) {
+        let next = self.dims.len() as u64;
+        let at = *self.places.entry(name).or_insert_with_key(|k| {
+            self.dims.push(k.clone());
+            next
+        });
+        self.shape = mix_version(self.shape, at);
+    }
+
+    /// (Its dimensions by their place in the list, and where they end.)
+    fn cube(&mut self, cube: &Cube, rules: u64) {
+        cube.dimensions().iter().for_each(|d| self.dimension(NameKey::new(d)));
+        self.shape = mix_version(mix_version(self.shape, u64::MAX), rules);
+    }
+
+    fn missing(&mut self) {
+        self.shape = mix_version(self.shape, u64::MAX - 1);
+    }
+}
+
+/// Changes whenever the structure rules results depend on changes: the
+/// dimensions of the cube and of the cubes its rules lead to, the
+/// dimensions those rules name, and the rules of those cubes. Falls back to
+/// the model generation when rules compute cube or dimension names.
+///
+/// Put together from what it depends on alone: the versions of those
+/// dimensions, each looked at once (a dimension's version is of one state of
+/// one dimension of the process), which cube has which of them and which
+/// rules (`Reach::shape`), and which cubes these are (one deleted and made
+/// again, written as often, has the versions of the first and other cells, and
+/// what was kept to be brought up to date took it as unchanged). So a model staged, rolled back or of another
+/// database has another as soon as one of those is another, and the same
+/// where none is. Where rules give one of those dimensions aliases, which
+/// model of the database they come from is part of it
+/// (`Dimension::aliases_from`): a staged model and the same one published
+/// do not find the same ones.
+pub(super) fn rules_structure(model: &Model, cube: &Cube, compiled: &Compiled) -> u64 {
+    match model.cube_rules(cube) {
+        Some(rules) => structure_with(model, cube, rules),
+        None => structure_of(model, cube, reach(model, cube, compiled)).now(model),
+    }
+}
+
+/// `rules_structure` of a cube with these rules.
+pub(super) fn structure_with(model: &Model, cube: &Cube, rules: &CubeRules) -> u64 {
+    structure_kept(model, cube, rules).now(model)
+}
+
+/// `structure_with` but for the aliases that rules give: for what gives
+/// them, which goes by the names and the aliases written.
+pub(super) fn structure_as_written(model: &Model, cube: &Cube, rules: &CubeRules) -> u64 {
+    structure_kept(model, cube, rules).written
+}
+
+fn structure_kept(model: &Model, cube: &Cube, rules: &CubeRules) -> Structure {
+    let key = (model.generation, cube.instance() as usize, rules.id);
+    memo(&STRUCTURES, key, || structure_of(model, cube, reach_with(model, cube, rules)))
+}
+
+/// The structure rules depend on, as one model has it.
+#[derive(Clone)]
+struct Structure {
+    written: u64,
+    /// The dimensions among them whose elements rules give aliases, if any.
+    /// Those are looked up in the database's model of the moment, not in the
+    /// one asked about, so which that is is asked each time.
+    aliased: Option<Arc<Vec<NameKey>>>,
+}
+
+impl Structure {
+    fn now(&self, model: &Model) -> u64 {
+        let from = |d| model.dimensions.get(d)?.ruled.as_ref().map(|r| r.published_at());
+        self.aliased.iter().flat_map(|a| a.iter()).fold(self.written, |s, d| mix_version(s, from(d).unwrap_or(0)))
+    }
+}
+
+fn structure_of(model: &Model, cube: &Cube, reach: Option<Arc<Reach>>) -> Structure {
+    let known = reach.as_ref().filter(|r| r.dims.is_some());
+    stats::bump(|s| {
+        s.structures_found += 1;
+        s.structure_dims += known.map_or(0, |r| r.over.len() as u64);
+    });
+    let gives = |d: &Dimension| d.aliases_from() != 0;
+    let Some(reach) = known else {
+        // (Any dimension may be asked for a name.)
+        let dims = model.attribute_rules.keys().filter(|k| model.dimensions.get(*k).is_some_and(|d| gives(d)));
+        return Structure { written: model.generation ^ GENERATION_DOMAIN, aliased: some_of(dims.cloned()) };
+    };
+    let version = |d| model.dimensions.get(d).map_or(u64::MAX, |d| d.version());
+    let cubes = std::iter::once(cube.instance()).chain(reach.cubes_of(model).map(|c| c.map_or(0, |c| c.instance())));
+    let shape = cubes.fold(mix_version(0x7a11_57c0, reach.shape), mix_version);
+    let written = reach.over.iter().fold(shape, |s, d| mix_version(s, version(d)));
+    let aliased = reach.over.iter().filter(|k| model.dimensions.get(*k).is_some_and(|d| gives(d)));
+    Structure { written, aliased: some_of(aliased.cloned()) }
+}
+
+fn some_of(names: impl Iterator<Item = NameKey>) -> Option<Arc<Vec<NameKey>>> {
+    let names: Vec<NameKey> = names.collect();
+    (!names.is_empty()).then(|| Arc::new(names))
+}
+
+/// Whether a statement of the cube's rules, or of the rules of a cube they
+/// lead to, holds a condition that reads cells (see
+/// `Compiled::cell_conditions`), or that is not known.
+pub(super) fn conditions_read_cells(model: &Model, cube: &Cube, compiled: &Compiled) -> bool {
+    let Some(reach) = reach(model, cube, compiled) else { return true };
+    let of = |c: &Arc<Cube>| {
+        let rules = model.cube_rules(c).map(|r| r.compiled(model, c));
+        rules.is_some_and(|r| r.as_ref().as_ref().is_ok_and(|c| c.cell_conditions))
+    };
+    compiled.cell_conditions || reach.cubes_of(model).flatten().any(of)
 }
 
 /// The data versions this thread reads of the cubes a cube's rules lead to
@@ -454,7 +605,7 @@ fn structure_of(model: &Model, cube: &Cube, compiled: &Compiled) -> u64 {
 /// compute cube names.
 pub(super) fn dependency_versions(model: &Model, cube: &Cube, compiled: &Compiled) -> Vec<u64> {
     match reach(model, cube, compiled) {
-        Some(reach) => reach.cubes.iter().map(|d| model.cube(d).map_or(MISSING_CUBE, |c| c.read_version())).collect(),
+        Some(reach) => reach.cubes_of(model).map(|c| c.map_or(MISSING_CUBE, |c| c.read_version())).collect(),
         None => model.cubes().map(|c| c.read_version()).collect(),
     }
 }
@@ -471,10 +622,8 @@ const MISSING_CUBE: u64 = crate::cube::PRIVATE_VERSIONS_FROM - 1;
 /// function of the clock called anywhere in it, in a comment or a quoted
 /// name too. (By the text, not compiled: rules of every cube were compiled
 /// for it otherwise.)
-fn any_clock(model: &Model, cube: &Cube) -> bool {
-    // (By the cube too: the generation is a database's own count, and two
-    // databases on one thread may be at the same one.)
-    memo(&ANY_CLOCK, rules_key(model, cube), || model.rules.values().any(|r| names_the_clock(&r.text)))
+fn any_clock(model: &Model) -> bool {
+    memo(&ANY_CLOCK, model.rules.stamp(), || model.rules.values().any(|r| names_the_clock(&r.text)))
 }
 
 /// The functions of the clock: what a rule calling one of them reads
@@ -515,7 +664,7 @@ pub(super) fn dependency_stamp(model: &Model, cube: &Cube, compiled: &Compiled) 
     // back as it was 50 ms later, until the next write.)
     // (What the rules reach found once for both.)
     let reach = reach(model, cube, compiled);
-    if reach.as_ref().map_or_else(|| any_clock(model, cube), |r| r.clock) {
+    if reach.as_ref().map_or_else(|| any_clock(model), |r| r.clock) {
         return UNCACHEABLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     // The versions mixed, each through every bit, and kept below the stamps
@@ -532,9 +681,8 @@ pub(super) fn dependency_stamp(model: &Model, cube: &Cube, compiled: &Compiled) 
     let start = mix_version(0x5174_d0b5, cube.read_version());
     let mixed = match reach {
         Some(reach) => {
-            let found = |d: &String| model.cube(d).ok();
             let versions =
-                reach.cubes.iter().map(|d| found(d).map_or((MISSING_CUBE, 0), |c| (c.read_version(), c.instance())));
+                reach.cubes_of(model).map(|c| c.map_or((MISSING_CUBE, 0), |c| (c.read_version(), c.instance())));
             let mut read: smallvec::SmallVec<[(u64, u64); 16]> = versions.collect();
             let mixed = read.iter().fold(start, |m, (v, _)| mix_version(m, *v));
             read.drain(..).fold(mixed, |m, (_, i)| mix_version(m, i))

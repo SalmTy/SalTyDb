@@ -394,6 +394,8 @@ struct Fleet {
     replicas: u32,
     snapshot_every: u64,
     sync: SyncMode,
+    /// `Engine.LockLeaseSeconds` (0: as it is by default).
+    lease: u64,
     /// The leaves of Region (`model`).
     leaves: AtomicUsize,
     slots: Vec<Mutex<Option<Arc<Node>>>>,
@@ -445,6 +447,7 @@ impl Fleet {
             replicas,
             snapshot_every: 0,
             sync: SyncMode::Never,
+            lease: 0,
             leaves: AtomicUsize::new(0),
             slots: (0..MAX).map(|_| Mutex::new(None)).collect(),
             began: Instant::now(),
@@ -460,6 +463,9 @@ impl Fleet {
         let mut cfg = Config::default();
         let mut db = DatabaseConfig::in_dir("SalTyDB", self.folder(me));
         db.storage.sync_mode = self.sync;
+        if self.lease > 0 {
+            db.engine.lock_lease_seconds = self.lease;
+        }
         cfg.databases = vec![db];
         cfg.cluster = Some(ClusterConfig {
             node_id: IDS[me].into(),
@@ -2177,6 +2183,82 @@ fn a_leader_whose_links_go_silent() {
     fleet.mend_all();
     ledger.check(&fleet, "K0");
     assert!(made > 10, "few writes were made: {made}");
+}
+
+/// A transaction owns cubes at the leaders of two other nodes, and one of
+/// them goes silent: its links stay open and nothing passes, for four leases.
+/// The cubes at the other are the transaction's all the while, and what it
+/// writes there is taken. With a copy of each shard on one node nobody takes
+/// the silent one's place; with one on every node the next leader has its
+/// cubes owned as they were. (The renewals of all of them were one round, and
+/// the round waited for the silent one: the others' leases ran out.)
+fn holds_outlast_a_leader_gone_silent(replicas: u32) {
+    let mut fleet = Fleet::new(3, replicas);
+    fleet.lease = 3;
+    fleet.model(3, 6, 10);
+    let cubes: Vec<(String, u32, usize)> = (0..6)
+        .map(|k| {
+            let (cube, shard) = (format!("K{k}"), fleet.shard(&format!("K{k}")));
+            (cube, shard, fleet.leader(Some(shard)))
+        })
+        .collect();
+    // The silent one, the other leader, and the node the transaction is of
+    // (which may lead shards too).
+    let led = |n: usize| cubes.iter().filter(move |(_, _, l)| *l == n);
+    let mut leaders: Vec<usize> = (0..3).filter(|n| led(*n).count() > 0).collect();
+    assert!(leaders.len() > 1, "one node leads every shard: {cubes:?}");
+    let silent = leaders.pop().unwrap();
+    let other = leaders.pop().unwrap();
+    let home = 3 - silent - other;
+    let db = fleet.n(home).db();
+    let mut tx = db.begin();
+    for (cube, ..) in led(silent).chain(led(other)) {
+        tx.lock_cube(cube).unwrap();
+    }
+    let owner = |n: usize, cube: &str, shard: u32| {
+        let owned = fleet.n(n).db().owners_of_shard(shard).owned;
+        owned.into_iter().find(|(c, _, left)| c == cube && *left > 0).map(|(_, tx, _)| tx)
+    };
+    let me = owner(other, &led(other).next().unwrap().0, led(other).next().unwrap().1);
+    assert!(me.is_some());
+    for o in fleet.others(silent) {
+        fleet.stall(silent, o, true);
+    }
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_secs(12) {
+        for (cube, shard, _) in led(other) {
+            assert_eq!(owner(other, cube, *shard), me, "{cube}, {:?} after the silence began", began.elapsed());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if replicas == 3 {
+        for (cube, shard, _) in led(silent) {
+            let next = || fleet.others(silent).into_iter().find(|n| fleet.n(*n).leads(Some(*shard)));
+            wait_until("the next leader to have the cube owned", || {
+                next().is_some_and(|n| owner(n, cube, *shard) == me)
+            });
+        }
+    }
+    let kept = &led(other).next().unwrap().0;
+    let model = tx.model();
+    let coords = model.resolve(model.cube(kept).unwrap(), &["R1".into(), "Sales".into()]).unwrap();
+    tx.write_one(kept, coords, CellValue::Number(7.0), false).unwrap();
+    fleet.mend_all();
+    tx.commit().unwrap();
+    fleet.all_read(kept, "R1", "Sales", json!(7));
+    // Let go of as it ends: the next writer has the cube.
+    let (s, v) = fleet.n(silent).write(kept, "R2", "Sales", 8.0);
+    assert!((200..300).contains(&s), "{s} {v}");
+}
+
+#[test]
+fn holds_outlast_a_leader_gone_silent_that_nobody_replaces() {
+    holds_outlast_a_leader_gone_silent(1);
+}
+
+#[test]
+fn holds_outlast_a_leader_gone_silent_that_another_replaces() {
+    holds_outlast_a_leader_gone_silent(3);
 }
 
 // ---------------------------------------------------------------------------

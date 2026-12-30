@@ -10,7 +10,11 @@ use crate::name::names_equal;
 #[derive(Debug)]
 pub struct CubeRules {
     pub text: String,
-    pub(super) compiled: RwLock<Option<(u64, Arc<std::result::Result<Compiled, RuleError>>)>>,
+    /// The rules compiled: as asked for last on a model of the database, and
+    /// on one of a transaction or a sandbox (see `compiled`).
+    pub(super) compiled: RwLock<[Option<Kept>; 2]>,
+    /// What the text names (`None`: it cannot be read as rules).
+    facts: std::sync::OnceLock<Option<Facts>>,
     /// Unique per rules text instance (cache validity).
     pub(super) id: u64,
     /// What the areas of its text statements name (see `gives_attribute`).
@@ -18,6 +22,9 @@ pub struct CubeRules {
     /// Of an attribute cube's rules: the database's model, and the aliases
     /// they gave with what they were worked out from (see `alias`).
     published: RwLock<std::sync::Weak<Model>>,
+    /// Which model of the database that is (its generation and one; 0: none
+    /// yet).
+    published_at: std::sync::atomic::AtomicU64,
     aliases: RwLock<Option<(u64, Arc<FxHashMap<NameKey, ElementId>>)>>,
 }
 
@@ -55,16 +62,36 @@ impl CubeRules {
     fn with_id(text: String, id: u64) -> Arc<CubeRules> {
         Arc::new(CubeRules {
             text,
-            compiled: RwLock::new(None),
+            compiled: Default::default(),
+            facts: Default::default(),
             id,
             named: Default::default(),
             published: Default::default(),
+            published_at: Default::default(),
             aliases: Default::default(),
         })
     }
 
     pub(crate) fn publish(&self, model: &Arc<Model>) {
         *self.published.write() = Arc::downgrade(model);
+        // (After it: who sees the number is given the aliases of that model,
+        // or of a later one, and asks again by the next number.)
+        self.published_at.store(model.generation + 1, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Says which model of the database the aliases these rules give are
+    /// worked out from (see `alias`). It is another whenever one is
+    /// published, whatever changed: they may read any cube of it.
+    pub(crate) fn published_at(&self) -> u64 {
+        self.published_at.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The alias attributes of the dimension that these rules, its attribute
+    /// cube's, may give.
+    pub(crate) fn aliases_given<'d>(&'d self, d: &'d Dimension) -> impl Iterator<Item = &'d str> {
+        let given =
+            |a: &&crate::dimension::AttributeDef| a.kind == AttributeKind::Alias && self.gives_attribute(d, &a.name);
+        d.attributes().filter(given).map(|a| a.name.as_str())
     }
 
     /// The element an attribute cube's rules give an alias of this name, in
@@ -79,11 +106,7 @@ impl CubeRules {
         let model = self.published.read().upgrade()?;
         let (key, _) = model.attribute_rules.iter().find(|(_, r)| r.id == self.id)?;
         let d = model.dimensions.get(key)?;
-        let of: Vec<&str> = d
-            .attributes()
-            .filter(|a| a.kind == AttributeKind::Alias && self.gives_attribute(d, &a.name))
-            .map(|a| a.name.as_str())
-            .collect();
+        let of: Vec<&str> = self.aliases_given(d).collect();
         if of.is_empty() {
             return None;
         }
@@ -91,7 +114,7 @@ impl CubeRules {
         let compiled = model.compiled_attribute_rules(cube)?;
         let compiled = compiled.as_ref().as_ref().ok()?;
         let read = dependency_stamp(&model, cube, compiled);
-        let stamp = mix_version(rules_structure(&model, cube, compiled), read);
+        let stamp = mix_version(structure_as_written(&model, cube, self), read);
         let name = NameKey::new(name);
         if let Some((at, aliases)) = self.aliases.read().as_ref() {
             if *at == stamp {
@@ -134,23 +157,49 @@ impl CubeRules {
         })
     }
 
+    /// What the text names, as rules of `cube`: theirs. (Its dimensions tell
+    /// where a `!name` ends, and a cube of other dimensions has rules of its
+    /// own.)
+    pub(super) fn facts(&self, cube: &Cube) -> Option<&Facts> {
+        self.facts.get_or_init(|| Facts::of(&self.text, cube.dimensions())).as_ref()
+    }
+
     /// Compiled rules for a model snapshot (compile errors make the rules
     /// inactive, as in the reference server).
+    ///
+    /// They are kept by the structure of all they lead to
+    /// (`rules_structure`), and where that is another, taken over if what
+    /// their compilation was told by the model is as it was (see `Told`):
+    /// an element added is none of the rules' unless they ask for its name.
+    /// (Rules of 500 statements were compiled again, 6 ms, for every element
+    /// a load added before it wrote the element's cell.) Both go by the model
+    /// the aliases given by rules come from too (`published_at`): that is
+    /// the database's, not the one compiled for, so rules compiled in the
+    /// transaction that adds an element do not find the alias it is given
+    /// by rules, and do once it is committed.
+    ///
+    /// Two are kept: one for the models of the database and one for those
+    /// staged or shown in a sandbox. A long load goes on from its own, and
+    /// those who read the cube meanwhile from theirs.
     pub fn compiled(&self, model: &Model, cube: &Cube) -> Arc<std::result::Result<Compiled, RuleError>> {
-        // Compiled rules depend on the rule text (fixed per CubeRules) and the
-        // structure of the dimensions they resolve: reuse them while that
-        // structure is unchanged.
-        let key = |c: &std::result::Result<Compiled, RuleError>| match c {
-            Ok(c) => rules_structure(model, cube, c),
-            Err(_) => model.generation ^ GENERATION_DOMAIN,
-        };
-        if let Some((k, c)) = self.compiled.read().as_ref() {
-            if *k == key(c) {
-                return c.clone();
+        let key = structure_with(model, cube, self);
+        let staged = model.generation >= crate::database::SCRATCH_FROM;
+        let held = {
+            let kept = self.compiled.read();
+            if let Some(k) = kept.iter().flatten().find(|k| k.key == key) {
+                return k.compiled.clone();
             }
-        }
-        let c = Arc::new(compile(&self.text, model, cube));
-        if stats::tracing() {
+            let order = if staged { [1, 0] } else { [0, 1] };
+            let holds = |k: &&Kept| k.told.hold(model, self.facts(cube));
+            order.into_iter().filter_map(|i| kept[i].as_ref()).find(holds).map(|k| k.compiled.clone())
+        };
+        let told = Told::of(model, cube, self.facts(cube));
+        let fresh = held.is_none();
+        let c = held.unwrap_or_else(|| {
+            stats::bump(|s| s.rules_compiled += 1);
+            Arc::new(compile(&self.text, model, cube))
+        });
+        if fresh && stats::tracing() {
             if let Ok(compiled) = c.as_ref() {
                 for s in describe(cube, compiled) {
                     crate::diag!(
@@ -164,26 +213,15 @@ impl CubeRules {
                 }
             }
         }
-        *self.compiled.write() = Some((key(&c), c.clone()));
-        c
-    }
-
-    /// The compiled rules at hand, whatever structure they were compiled
-    /// for (what they read by name is the same): for following rules from
-    /// cube to cube without validating each one.
-    pub(super) fn any_compiled(&self, model: &Model, cube: &Cube) -> Arc<std::result::Result<Compiled, RuleError>> {
-        if let Some((_, c)) = self.compiled.read().as_ref() {
-            return c.clone();
+        let mut kept = self.compiled.write();
+        if fresh && !staged {
+            // (What a transaction left behind goes with what it began on.)
+            kept[1] = None;
         }
-        let c = Arc::new(compile(&self.text, model, cube));
-        // Not validated: `compiled` computes the key when it is asked.
-        *self.compiled.write() = Some((UNVALIDATED, c.clone()));
+        kept[usize::from(staged)] = Some(Kept { key, told, compiled: c.clone() });
         c
     }
 }
-
-/// The key of compiled rules whose structure has not been worked out.
-pub(super) const UNVALIDATED: u64 = 0x5EED_0000_0000_0001;
 
 // ---------------------------------------------------------------------------
 // Compilation
@@ -822,7 +860,7 @@ impl Func {
     }
 
     /// Whether its first argument names a dimension.
-    fn names_a_dimension(self) -> bool {
+    pub(super) fn names_a_dimension(self) -> bool {
         matches!(
             self.kind,
             FuncKind::Attribute { .. }
@@ -1247,7 +1285,7 @@ impl Compiler<'_> {
 
 /// The element functions that take a hierarchy of its own: the function
 /// asked of `Dimension:Hierarchy`, and how many arguments they take.
-fn per_hierarchy(name: &str) -> Option<(&'static str, usize)> {
+pub(super) fn per_hierarchy(name: &str) -> Option<(&'static str, usize)> {
     Some(match name {
         "ELEMENTLEVEL" => ("ELLEV", 3),
         "ELEMENTCOMPONENT" => ("ELCOMP", 4),

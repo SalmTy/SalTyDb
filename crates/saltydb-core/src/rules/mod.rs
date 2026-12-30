@@ -12,7 +12,8 @@
 //! every leaf in their area within the consolidation.
 //!
 //! Compiled rules are cached by the structure they depend on (`rules_structure`:
-//! the rules text and the dimensions they read), not per model generation;
+//! the rules text and the dimensions they read), not per model generation, and
+//! outlast changes of it that give no name they ask for another meaning;
 //! consolidations of ruled cubes are cached per cube and updated as the cells
 //! they read change (incrementally, where a change can be followed).
 
@@ -175,6 +176,16 @@ pub mod stats {
         /// Listings of keys that had to be sorted (not made in order).
         pub listings_sorted: u64,
         pub ns_cache: u64,
+        /// Rules compiled (not found kept, nor taken over).
+        pub rules_compiled: u64,
+        /// What a cube's rules lead to found out (`deps::reach`), and the
+        /// cubes gone through for it.
+        pub reaches_found: u64,
+        pub reach_cubes: u64,
+        /// The structure rules depend on put together (`rules_structure`),
+        /// and the dimensions looked at for it.
+        pub structures_found: u64,
+        pub structure_dims: u64,
         pub ns_pred: u64,
         pub pred_evals: u64,
         /// Dense cells per (cube, rule line).
@@ -493,6 +504,9 @@ pub use remote::*;
 
 mod compile;
 pub use compile::*;
+
+mod facts;
+use facts::*;
 
 mod eval;
 pub use eval::*;

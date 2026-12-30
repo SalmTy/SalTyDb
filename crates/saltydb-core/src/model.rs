@@ -4,6 +4,8 @@
 //! transactions build a new `Model` (sharing unchanged dimensions and cubes
 //! through `Arc`) and publish it atomically.
 
+mod kept;
+
 use std::sync::Arc;
 
 use indexmap::IndexMap;
@@ -14,9 +16,6 @@ use crate::dimension::{AttrValue, AttributeKind, Dimension, ElementId};
 use crate::name::NameKey;
 use crate::value::CellValue;
 use crate::{Error, Result};
-use rustc_hash::FxHashMap;
-
-mod cubes;
 
 /// A user's private subsets of one hierarchy, by name.
 pub(crate) type OwnSubsets = IndexMap<NameKey, Arc<crate::dimension::Subset>, FxBuildHasher>;
@@ -28,9 +27,9 @@ pub struct Model {
     /// The cluster's nodes and shard placement, once set through the catalog.
     pub cluster: Option<crate::config::ClusterMembership>,
     pub(crate) dimensions: IndexMap<NameKey, Arc<Dimension>, FxBuildHasher>,
-    pub(crate) cubes: cubes::Cubes,
+    pub(crate) cubes: kept::Cubes,
     /// Rules per cube.
-    pub(crate) rules: IndexMap<NameKey, Arc<crate::rules::CubeRules>, FxBuildHasher>,
+    pub(crate) rules: kept::Rules,
     /// User accounts (see `security`).
     pub(crate) users: Arc<IndexMap<NameKey, crate::security::UserInfo, FxBuildHasher>>,
     /// Private views per (user, cube), in creation order.
@@ -74,7 +73,7 @@ pub struct Model {
     pub(crate) decisions_dropped: u64,
     /// The rules of attribute cubes, by the dimension whose attributes they
     /// give (kept from `rules`: see `note_attribute_rules`).
-    pub(crate) attribute_rules: Arc<FxHashMap<NameKey, Arc<crate::rules::CubeRules>>>,
+    pub(crate) attribute_rules: kept::AttributeRules,
     /// A numeric attribute value of 0 written is kept (the database's
     /// `Engine.KeepNumericAttributeZeros`, set when it publishes a model).
     pub(crate) keep_attribute_zeros: bool,
@@ -237,7 +236,9 @@ impl Model {
     /// Finds again which dimensions' attribute cubes have rules.
     pub(crate) fn note_attribute_rules(&mut self) {
         let of = |k: &NameKey| Some(NameKey::new(self.cubes.get(k)?.attribute_dimension()?));
-        self.attribute_rules = Arc::new(self.rules.iter().filter_map(|(k, r)| Some((of(k)?, r.clone()))).collect());
+        let given = self.rules.iter().filter_map(|(k, r)| Some((of(k)?, r.clone()))).collect();
+        self.attribute_rules = kept::AttributeRules::new(given);
+        self.rules.renew();
         for (k, d) in self.dimensions.iter_mut() {
             let rules = self.attribute_rules.get(k);
             if rules.map(Arc::as_ptr) != d.ruled.as_ref().map(Arc::as_ptr) {
