@@ -7,6 +7,23 @@
 use super::*;
 use crate::security::{CELL_SECURITY_PREFIX, CLIENTS, OVERLAY_PREFIX};
 
+/// Whether nothing here is asked of any of the operations: they write cells,
+/// add elements and edges, or set attributes, which is what a load is made
+/// of. (Any other is taken to be asked about: one that comes later is, until
+/// it is named here.)
+pub(super) fn ask_nothing(ops: &[Op]) -> bool {
+    ops.iter().all(|op| {
+        matches!(
+            op,
+            Op::WriteCells { .. }
+                | Op::IncrementCells { .. }
+                | Op::AddElement { .. }
+                | Op::AddEdge { .. }
+                | Op::SetAttribute { .. }
+        )
+    })
+}
+
 /// Refuses to sort, reorder or replace the structure of a dimension that is
 /// locked, and to delete it, or a cube that is. (`check_dimension_lock`
 /// refuses the changes of single elements.
@@ -252,6 +269,8 @@ pub(super) fn guards_left(cube: &str, named: impl Fn(&str) -> Option<String>, ne
 /// dimensions, restricted nothing.) Whoever may delete the cube deletes
 /// them with it: they are asked nothing about these.
 pub(super) fn with_guards_deleted(model: &Model, ops: Vec<Op>) -> Vec<Op> {
+    #[cfg(test)]
+    GONE_THROUGH.set(GONE_THROUGH.get() + ops.len());
     if !ops.iter().any(|op| matches!(op, Op::DeleteCube { .. })) {
         return ops;
     }
@@ -275,4 +294,105 @@ pub(super) fn with_guards_deleted(model: &Model, ops: Vec<Op>) -> Vec<Op> {
         }
     }
     out
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Operations of this thread that what is asked here was asked of.
+    static GONE_THROUGH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a load is made of is asked nothing where it comes in, however many
+    /// transactions and operations it is; it is what would have been left as it
+    /// is, also with locks, and beside an operation that is asked about it is
+    /// asked too.
+    #[test]
+    fn a_load_is_asked_nothing_where_it_comes_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = DatabaseConfig::in_dir("In", dir.path());
+        config.storage.sync_mode = SyncMode::Never;
+        let db = Database::open(config).unwrap();
+        let (hierarchy, of) = (String::new, || "D".to_string());
+        let element = |name: &str, element_type| Op::AddElement {
+            dimension: of(),
+            hierarchy: hierarchy(),
+            name: name.into(),
+            element_type,
+        };
+        let cells = || vec![CellWrite { coords: vec![0, 0], value: CellValue::Number(1.0) }];
+        let load = || {
+            vec![
+                element("new", ElementType::Numeric),
+                Op::AddEdge {
+                    dimension: of(),
+                    hierarchy: hierarchy(),
+                    parent: "All".into(),
+                    child: "new".into(),
+                    weight: 1.0,
+                },
+                Op::SetAttribute {
+                    dimension: of(),
+                    hierarchy: hierarchy(),
+                    element: "new".into(),
+                    attribute: "Rate".into(),
+                    value: Some(AttrValue::Number(2.0)),
+                },
+                Op::WriteCells { cube: "C".into(), cells: cells() },
+                Op::IncrementCells { cube: "C".into(), cells: cells() },
+            ]
+        };
+        db.execute(vec![
+            Op::CreateDimension { name: of() },
+            Op::CreateDimension { name: "E".into() },
+            Op::AddElement {
+                dimension: "E".into(),
+                hierarchy: hierarchy(),
+                name: "e".into(),
+                element_type: ElementType::Numeric,
+            },
+            element("a", ElementType::Numeric),
+            element("All", ElementType::Consolidated),
+            Op::AddAttribute { dimension: of(), name: "Rate".into(), kind: AttributeKind::Numeric },
+            Op::CreateCube { name: "C".into(), dimensions: vec![of(), "E".into()] },
+            Op::CreateCube { name: "Other".into(), dimensions: vec![of(), "E".into()] },
+            Op::CreateUser { name: "Rowan".into(), friendly_name: None, password_hash: None, enabled: true },
+        ])
+        .unwrap();
+        // (As they were asked: no refusal, and nothing beside them.)
+        db.execute(vec![Op::SetLock { target: LockTarget::Cube("Other".into()), owner: Some("Rowan".into()) }])
+            .unwrap();
+        let model = db.model();
+        let text = |ops: &[Op]| format!("{ops:?}");
+        assert!(ask_nothing(&load()));
+        keep_unlocked(&model, &load()).unwrap();
+        assert!(!load().iter().any(clears_accounts));
+        assert_eq!(text(&with_guards_deleted(&model, load())), text(&load()));
+        assert_eq!(text(&with_users_deleted(&model, load(), 1, 1).unwrap()), text(&load()));
+        // None of the others is taken for one.
+        let deletes = Op::DeleteCube { name: "Other".into() };
+        for op in [
+            deletes.clone(),
+            Op::ClearCube { cube: "C".into() },
+            Op::DeleteElement { dimension: of(), hierarchy: hierarchy(), name: "a".into() },
+            Op::DeleteUser { name: "Rowan".into() },
+        ] {
+            assert!(!ask_nothing(&[load().remove(0), op.clone()]), "{op:?}");
+        }
+        GONE_THROUGH.set(0);
+        let mut tx = db.begin();
+        tx.execute(load()).unwrap();
+        for _ in 0..1000 {
+            tx.execute(vec![Op::WriteCells { cube: "C".into(), cells: cells() }]).unwrap();
+        }
+        assert_eq!(GONE_THROUGH.get(), 0);
+        // (Locked, and amid a load.)
+        let refused = tx.execute(vec![Op::WriteCells { cube: "C".into(), cells: cells() }, deletes]);
+        assert!(matches!(refused, Err(Error::AccessDenied { .. })), "{refused:?}");
+        assert_eq!(GONE_THROUGH.get(), 2);
+        tx.commit().unwrap();
+    }
 }

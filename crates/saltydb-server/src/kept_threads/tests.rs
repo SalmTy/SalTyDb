@@ -18,6 +18,7 @@ const MAY_STAY: &[(&str, &str)] = &[
     ("saltydb-core/src/cube.rs STORED_NOW_READS", "a count for the tests"),
     ("saltydb-core/src/cube.rs INNER_READS_NS", "a time, taken off what a cube's caches are said to have cost"),
     ("saltydb-core/src/database/apply.rs BEFORE_PUBLISH", "a hook of the tests"),
+    ("saltydb-core/src/database/entering.rs GONE_THROUGH", "a count for the tests"),
     ("saltydb-core/src/database/moves.rs MOVING", "a hook of the tests"),
     ("saltydb-core/src/database/moves.rs PAGE", "a setting of the tests"),
     ("saltydb-core/src/database/transaction.rs PUBLISH_RESOLVED", "a hook of the tests"),
