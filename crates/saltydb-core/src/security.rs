@@ -2120,6 +2120,13 @@ mod users_tests {
             let checked = |d: &str| known.get(&NameKey::new(d)).map(|e| e.checked);
             assert_eq!((known.len(), checked(CLIENTS), checked("Gauge")), (2, Some(2 * n + 2), Some(n + 1)));
         }
+        // One look finds it once it is known: the dimension's name is put in
+        // its normalized form once an element.
+        let before = crate::name::KEYS_MADE.get();
+        for _ in 0..50 {
+            assert!(who.element_allows(&model, "Gauge", 0, Level::Write));
+        }
+        assert_eq!(crate::name::KEYS_MADE.get() - before, 50);
     }
 }
 

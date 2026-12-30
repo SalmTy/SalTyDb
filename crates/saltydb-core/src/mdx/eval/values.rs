@@ -147,6 +147,7 @@ impl<'a> Evaluator<'a> {
 
     #[inline(always)]
     fn eval_value(&mut self, e: &Expr, ctx: &[Mem]) -> Result<V> {
+        hiding::note_worked_out();
         if let Expr::Id(parts) = e {
             // (A member found before is no attribute: see `eval_scalar`.)
             if let Some(v) = self.attribute_shorthand(parts, ctx, true)? {

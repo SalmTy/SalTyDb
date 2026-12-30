@@ -137,6 +137,7 @@ impl<'a> Evaluator<'a> {
     /// alone is another: the cell is one the user may not read, and not
     /// the row's own in its place.
     pub(super) fn eval_hiding(&mut self, e: &Expr, ctx: &[Mem], limit: Option<usize>) -> Result<(V, bool)> {
+        hiding::note_asked_hiding();
         let before = self.met_hidden.replace(false);
         let v = self.eval(e, ctx, limit);
         let hidden = self.met_hidden.replace(before);
