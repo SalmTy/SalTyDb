@@ -36,7 +36,9 @@ use super::*;
 ///   `ReadCells` had it, and so the leaves beneath a cell (`LeafCells`); a
 ///   sandbox with an entry of the catalog as of which it was there; and a
 ///   query with whether its cells' rule flags and picklists are wanted, its
-///   cellset with whether they were left out.
+///   cellset with whether they were left out; and how far the catalog is
+///   committed, asked of its leader, which answers once a majority
+///   acknowledges it (`CatalogCommitted`).
 ///
 ///   Not a message, but a reason of its own to keep the nodes of releases
 ///   before it out: what a new cube of attributes gives the groups is worked
