@@ -23,11 +23,29 @@ pub struct Elsewhere {
     reads: AtomicUsize,
     calls: AtomicUsize,
     fault: Option<(usize, Fault, Token)>,
+    /// What every cell of the cube holds there, where not what it holds here.
+    holds: Option<AtomicUsize>,
 }
 
 impl Elsewhere {
     pub fn of(cube: &'static str) -> Elsewhere {
-        Elsewhere { cube, reads: AtomicUsize::new(0), calls: AtomicUsize::new(0), fault: None }
+        Elsewhere { cube, reads: AtomicUsize::new(0), calls: AtomicUsize::new(0), fault: None, holds: None }
+    }
+
+    /// A cube whose cells all hold `value` at the other node.
+    pub fn holding(cube: &'static str, value: usize) -> Elsewhere {
+        Elsewhere { holds: Some(AtomicUsize::new(value)), ..Elsewhere::of(cube) }
+    }
+
+    pub fn now_holding(&self, value: usize) {
+        self.holds.as_ref().unwrap().store(value, SeqCst);
+    }
+
+    fn cell(&self, model: &Model, cube: &Cube, coords: &[ElementId]) -> Result<CellValue> {
+        match self.holds.as_ref().filter(|_| cube.name() == self.cube) {
+            Some(value) => Ok(CellValue::Number(value.load(SeqCst) as f64)),
+            None => model.read_cell(cube, coords),
+        }
     }
 
     pub fn asked(&self) -> usize {
@@ -54,12 +72,12 @@ impl CellRouter for Elsewhere {
         if cube.name() == self.cube {
             self.reads.fetch_add(1, SeqCst);
         }
-        model.read_cell(cube, coords)
+        self.cell(model, cube, coords)
     }
 
     fn read_many(&self, model: &Model, cube: &Cube, coords: Places) -> Result<Vec<CellValue>> {
         self.call()?;
-        coords.rows().map(|c| model.read_cell(cube, c)).collect()
+        coords.rows().map(|c| self.cell(model, cube, c)).collect()
     }
 
     fn read_total(&self, model: &Model, cube: &Cube, at: &[ElementId], totals: &Totals) -> Result<CellValue> {

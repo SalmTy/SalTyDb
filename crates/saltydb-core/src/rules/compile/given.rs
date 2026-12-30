@@ -17,6 +17,14 @@ pub(super) struct Published {
 /// `CubeRules::published_at` of rules no model of a database has.
 const UNPUBLISHED: u64 = 1;
 
+/// In `CubeRules::published_at`: the aliases rest on cells that this node of
+/// a cluster may not have.
+const ELSEWHERE: u64 = 1 << 62;
+
+/// And in what a thread without a router is told of those: it reads this
+/// node's copies alone, and what it works out is no reader's.
+const HERE_ALONE: u64 = 1 << 63;
+
 /// And while aliases are worked out: rules give none then (see `ASKED`).
 const WORKING_OUT: u64 = u64::MAX;
 
@@ -55,14 +63,20 @@ impl CubeRules {
     /// While aliases are worked out it is one of its own: names are looked up
     /// without them then, and what is compiled and added up so is no reader's.
     /// (Rules of a cube that the aliases come from and that name one did not
-    /// compile there, and gave no cell to anybody from then on.)
+    /// compile there, and gave no cell to anybody from then on.) So it is, on
+    /// a cluster, on a thread that asks no other node, where the aliases rest
+    /// on cells of another: an entry of the catalog is applied on one.
     pub(crate) fn published_at(&self) -> u64 {
         if working_out_aliases() {
             return WORKING_OUT;
         }
-        match self.published_at.load(std::sync::atomic::Ordering::Acquire) {
+        let at = match self.published_at.load(std::sync::atomic::Ordering::Acquire) {
             0 => self.find_published_at(),
             at => at,
+        };
+        match at & ELSEWHERE != 0 && !is_routed() {
+            true => at | HERE_ALONE,
+            false => at,
         }
     }
 
@@ -84,7 +98,8 @@ impl CubeRules {
                 return at;
             }
             if rested.is_none() || rested != published.rested {
-                (published.rested, published.number) = (rested, NEXT.fetch_add(1, Ordering::Relaxed));
+                let apart = if self.aliases_rest_here(&model) { 0 } else { ELSEWHERE };
+                (published.rested, published.number) = (rested, NEXT.fetch_add(1, Ordering::Relaxed) | apart);
             }
             self.published_at.store(published.number, Ordering::Release);
             return published.number;
@@ -97,6 +112,17 @@ impl CubeRules {
         let (key, _) = model.attribute_rules.iter().find(|(_, r)| r.id == self.id)?;
         let cube = model.attribute_cube(model.dimensions.get(key)?).ok()?;
         Some(mix_version(structure_as_written(model, cube, self), data_behind(model, cube, self)?))
+    }
+
+    /// Whether every node of the cluster (or the only one there is) has the
+    /// cells the aliases rest on in `model`.
+    fn aliases_rest_here(&self, model: &Model) -> bool {
+        let of = || {
+            let (key, _) = model.attribute_rules.iter().find(|(_, r)| r.id == self.id)?;
+            let cube = model.attribute_cube(model.dimensions.get(key)?).ok()?;
+            Some(reach_with(model, cube, self)?.cubes_of(model).flatten().all(|c| on_every_node(model, c)))
+        };
+        model.cluster.is_none() || of().unwrap_or(false)
     }
 
     /// The alias attributes of the dimension that these rules, its attribute
@@ -152,4 +178,19 @@ impl CubeRules {
         }
         found
     }
+}
+
+/// Whether the aliases that rules give may come from the cells of one of
+/// `cubes`, of `model`: a change of the model that writes them as well is
+/// published once they are in. (Published before, its sandboxes were looked
+/// through, and rules compiled for every reader, by the aliases of before the
+/// write, until the model changed again.)
+pub(crate) fn aliases_come_from(model: &Model, cubes: &[Arc<Cube>]) -> bool {
+    model.attribute_rules.iter().any(|(key, rules)| {
+        let Some(d) = model.dimensions.get(key).filter(|d| d.gives_aliases()) else { return false };
+        let Ok(cube) = model.attribute_cube(d) else { return false };
+        let Some(reach) = reach_with(model, cube, rules) else { return !cubes.is_empty() };
+        let found = reach.cubes_of(model).flatten().any(|c| cubes.iter().any(|w| w.instance() == c.instance()));
+        found
+    })
 }

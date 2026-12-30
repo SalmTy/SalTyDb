@@ -154,8 +154,10 @@ struct Checked {
     /// The versions of the cube's dimensions.
     dims: Vec<u64>,
     /// The aliases that rules give the names in its rules (see
-    /// `rules::aliases_behind`).
-    aliases: u64,
+    /// `rules::aliases_behind`); `None`: not the same on every node of the
+    /// cluster, so the cells are not checked against the rules (see
+    /// `fitted`).
+    aliases: Option<u64>,
 }
 
 impl Checked {
@@ -164,7 +166,7 @@ impl Checked {
         Some(Checked {
             rules: model.cube_rules(cube).cloned(),
             dims: dims.iter().map(|d| d.version()).collect(),
-            aliases: crate::rules::aliases_behind(model, cube),
+            aliases: crate::rules::aliases_settled(model, cube).then(|| crate::rules::aliases_behind(model, cube)),
         })
     }
 
@@ -692,7 +694,10 @@ fn fit(
 /// `None` where every one does as it is.
 fn fitted(model: &Model, cube: &Cube, cells: &Overlay, locks: bool) -> Option<Overlay> {
     let Ok(dims) = model.cube_dims(cube) else { return Some(Overlay::default()) };
-    let compiled = model.compiled_rules(cube);
+    // (Which cells rules calculate goes by the aliases they name. Where those
+    // come from cells, the nodes of a cluster see them at other times or not
+    // at all: every cell is kept, as where a rule has a condition.)
+    let compiled = crate::rules::aliases_settled(model, cube).then(|| model.compiled_rules(cube)).flatten();
     let rules = compiled.as_deref().and_then(|c| c.as_ref().ok());
     // Where locks hold: the cube's, or its elements' (by place).
     let mut locked: Vec<(usize, ElementId)> = Vec::new();

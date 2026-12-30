@@ -167,3 +167,138 @@ fn an_alias_that_comes_from_another_node_is_found_while_cells_are_read_ahead() {
         clean();
     }
 }
+
+/// `first` is q1's where Z holds something at (q1, v), q2's until then.
+const MOVED_BY_A_CELL: &str =
+    "['Also'] = S: IF(DB('Z', 'q1', 'v') > 0, IF(!Q @= 'q1', 'first', ''), IF(!Q @= 'q2', 'first', ''));";
+/// `first` is q1's where Z holds something at (q1, v), and nobody's until then.
+const GIVEN_BY_A_CELL: &str = "['Also'] = S: IF(!Q @= 'q1' & DB('Z', !Q, 'v') > 0, 'first', '');";
+
+/// A change of the model that writes the cell the alias comes from as well:
+/// the rules that name the alias, and a sandbox's cells of their cube, go by
+/// the cell as it is written, not by what it held as the model was published.
+#[test]
+fn an_alias_follows_the_cell_written_in_the_change_that_publishes_the_model() {
+    let text = "['first', 'w'] = N: 3;";
+    // (With a rule that gave q2's cell until then, the sandbox had none there;
+    // with none, it keeps the one it has.)
+    for (given, before) in [(GIVEN_BY_A_CELL, text), (MOVED_BY_A_CELL, text), (MOVED_BY_A_CELL, "")] {
+        let ruled = given == MOVED_BY_A_CELL && !before.is_empty();
+        for change in [
+            vec![element("n1"), edge("QT", "n1", 1.0)],
+            vec![rules("X", "['first', 'w'] = N: 1 + 2;")],
+            vec![Op::CreateDimension { name: "Other".into() }],
+            // (Beside this the cells commit as cells alone do.)
+            vec![Op::CreateSubset {
+                dimension: "Q".into(),
+                hierarchy: String::new(),
+                name: "Some".into(),
+                expression: None,
+                elements: vec!["q1".into()],
+            }],
+        ] {
+            let kit = aliased("Together", given);
+            planned(&kit);
+            kit.run(vec![rules("X", before)]);
+            // (Compiled for readers before the change, too.)
+            assert_eq!(kit.query("X", ["q2", "w"]), if ruled { 3.0 } else { 0.0 });
+            let cell = crate::kit::write(&kit.db.model(), "Z", ["q1", "v"], 1.0);
+            let change = if before.is_empty() { [change, vec![rules("X", text)]].concat() } else { change };
+            kit.run([change.clone(), vec![cell]].concat());
+            let shown = |db: &saltydb_core::Database, when: &str| {
+                let model = db.model();
+                let base = ["q1", "q2", "QT"].map(|q| read(&model, "X", [q, "w"]));
+                assert_eq!(base, [3.0, 0.0, 3.0], "{when}: {given} {change:?}");
+                let kept = if ruled { ([3.0, 0.0], 0) } else { ([3.0, 7.0], 1) };
+                assert_eq!(plan(db), kept, "{when}: {given} {change:?}");
+            };
+            shown(&kit.db, "at once");
+            clean();
+            shown(&kit.reopened().db, "replayed");
+            clean();
+        }
+    }
+}
+
+/// A query that goes on at the cells of before a write compiles rules anew,
+/// the model having changed: an alias the write gave is found all the same,
+/// for they are everybody's, and stay for as long as nothing the alias rests
+/// on changes again.
+#[test]
+fn rules_compiled_amid_a_query_of_before_know_the_aliases_of_now() {
+    let kit = aliased("Before", GIVEN_BY_A_CELL);
+    kit.run(vec![rules("X", "['first', 'w'] = N: 3;\n['w'] = N: 1;"), rules("Y", "['w'] = N: DB('X', !Q, 'w');")]);
+    let model = kit.db.model();
+    let cubes: Vec<_> = model.cubes().cloned().collect();
+    {
+        let _snapshot = saltydb_core::cube::Snapshot::take(&cubes);
+        kit.put("Z", ["q1", "v"], 1.0);
+        kit.run(vec![Op::CreateDimension { name: "Other".into() }]);
+        read(&model, "Y", ["q1", "w"]);
+        // The query's own cells are those of its snapshot still.
+        assert_eq!(read(&model, "Z", ["q1", "v"]), 0.0);
+    }
+    let shown = || {
+        assert_eq!(["q1", "q2", "QT"].map(|q| kit.query("X", [q, "w"])), [3.0, 1.0, 4.0]);
+        assert_eq!(["q1", "q2", "QT"].map(|q| kit.query("Y", [q, "w"])), [3.0, 1.0, 4.0]);
+    };
+    shown();
+    kit.run(vec![Op::CreateDimension { name: "Another".into() }]);
+    shown();
+    clean();
+}
+
+/// On a node of a cluster that does not hold the cells an alias comes from:
+/// what it works out by itself (as it applies a change of the model to its
+/// sandboxes, or writes one) is not what those who ask the other node are
+/// given, and takes no sandbox cell away.
+#[test]
+fn rules_compiled_without_the_node_that_has_an_aliass_cells_are_no_readers() {
+    for given in [GIVEN_BY_A_CELL, MOVED_BY_A_CELL] {
+        let kit = aliased("Apart", given);
+        let node = |id| saltydb_core::MemberNode { id, name: format!("n{id}"), address: String::new() };
+        let membership = saltydb_core::ClusterMembership {
+            cluster: 1,
+            next: 3,
+            nodes: vec![node(1), node(2)],
+            shards: vec![vec![2]],
+            lost: Vec::new(),
+        };
+        planned(&kit);
+        kit.run(vec![Op::SetClusterMembership { membership }, rules("X", "['first', 'w'] = N: 3;")]);
+        // (Z holds 1 there and nothing here.)
+        let there = crate::faults::Elsewhere::holding("Z", 1);
+        let asked =
+            |f: &dyn Fn()| saltydb_core::rules::with_router(&there, || saltydb_core::rules::with_remote_memo(f));
+        for step in 0..3 {
+            asked(&|| {
+                assert_eq!(["q1", "q2", "QT"].map(|q| kit.query("X", [q, "w"])), [3.0, 0.0, 3.0], "{given} {step}");
+                assert_eq!(plan(&kit.db), ([3.0, 7.0], 2), "{given} {step}");
+            });
+            clean();
+            // (Neither has the other's rules compiled again.)
+            kit.query("X", ["q1", "w"]);
+            saltydb_core::rules::stats::take();
+            asked(&|| assert_eq!(kit.query("X", ["q1", "w"]), 3.0));
+            kit.query("X", ["q1", "w"]);
+            assert_eq!(saltydb_core::rules::stats::take().rules_compiled, 0, "{given} {step}");
+            kit.run(vec![Op::CreateDimension { name: format!("Other{step}") }]);
+            // (A write checked against the rules, and a read, by this node alone.)
+            kit.put("X", ["q1", "v"], f64::from(step));
+            kit.query("X", ["q1", "w"]);
+        }
+        // A query that was told the cells of before a write there, and has the
+        // rules compiled after it.
+        there.now_holding(0);
+        let before = if given == GIVEN_BY_A_CELL { 0.0 } else { 3.0 };
+        kit.run(vec![Op::CreateDimension { name: "Before".into() }]);
+        asked(&|| {
+            assert_eq!(["q1", "q2"].map(|q| kit.query("X", [q, "w"])), [0.0, before], "{given}");
+            there.now_holding(1);
+            kit.run(vec![Op::CreateDimension { name: "After".into() }]);
+            kit.query("X", ["q1", "w"]);
+        });
+        asked(&|| assert_eq!(["q1", "q2"].map(|q| kit.query("X", [q, "w"])), [3.0, 0.0], "{given}"));
+        clean();
+    }
+}

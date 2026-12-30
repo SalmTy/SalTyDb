@@ -1012,15 +1012,14 @@ impl Transaction<'_> {
                 // (One across every cube the commit writes.)
                 let applying = crate::cube::Applying::begin();
                 // (Published from before the cells are in, with the gate
-                // shared from there, as a model change publishes its own.)
-                if let Some(next) = published {
-                    db.publish(next);
+                // shared from there, as a model change publishes its own; and
+                // as there, after them where aliases may come from them.)
+                let (mut published, mut shared, mut alone) = (published, shared, alone);
+                let last = published.as_ref().is_some_and(|m| crate::rules::aliases_come_from(m, &written));
+                if !last {
+                    published.take().into_iter().for_each(|next| db.publish(next));
+                    shared = shared.or_else(|| alone.take().map(parking_lot::RwLockWriteGuard::downgrade));
                 }
-                let gate = match (shared, alone) {
-                    (Some(shared), _) => shared,
-                    (None, Some(alone)) => parking_lot::RwLockWriteGuard::downgrade(alone),
-                    (None, None) => unreachable!("the gate is held one way or the other"),
-                };
                 for cube in cleared {
                     Effect::Clear { cube }.apply(now, &db.shards);
                 }
@@ -1054,12 +1053,13 @@ impl Transaction<'_> {
                         }
                     }
                 }
+                published.into_iter().for_each(|next| db.publish(next));
                 drop(applying);
                 drop(paused);
                 if cells >= SETTLE_CELLS {
                     written.iter().for_each(|c| c.settle());
                 }
-                drop(gate);
+                drop((shared, alone));
                 db.notify_catalog();
                 // On disk before it is acknowledged, with the locks released.
                 db.wal.wait_durable(lsn)?;
@@ -1280,18 +1280,26 @@ impl Transaction<'_> {
         // queries reading them) wait for the locks. (The gate was held alone
         // for the cells too, and a process that changed a dimension and
         // wrote a million cells held off every writer of the database while
-        // they went in: architecture A10.)
+        // they went in: architecture A10.) But where rules give aliases by
+        // cells that are written: the model is published by them.
         let mut written: Vec<Arc<Cube>> = effects.iter().map(|e| e.cube().clone()).collect();
         Cube::in_lock_order(&mut written);
         let paused = Cube::lock_writers(&written);
         // (Applying from before the model is published: a query taking the
         // new model meanwhile waits for the cells too.)
         let applying = crate::cube::Applying::begin();
-        db.publish(model);
-        // (Shared until the cells are in: a checkpoint, which takes the gate
-        // alone, finds them all.)
-        let gate = parking_lot::RwLockWriteGuard::downgrade(gate);
-        Effect::apply_all(effects, now, &db.shards);
+        let gate = if crate::rules::aliases_come_from(&model, &written) {
+            Effect::apply_all(effects, now, &db.shards);
+            db.publish(model);
+            parking_lot::RwLockWriteGuard::downgrade(gate)
+        } else {
+            db.publish(model);
+            // (Shared until the cells are in: a checkpoint, which takes the
+            // gate alone, finds them all.)
+            let gate = parking_lot::RwLockWriteGuard::downgrade(gate);
+            Effect::apply_all(effects, now, &db.shards);
+            gate
+        };
         drop(applying);
         drop(paused);
         drop(gate);

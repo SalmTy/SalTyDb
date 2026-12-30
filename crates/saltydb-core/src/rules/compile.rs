@@ -109,12 +109,19 @@ impl CubeRules {
     ///
     /// Three are kept: one for the models of the database, one for those
     /// staged or shown in a sandbox, and one for the work on aliases that come
-    /// from the cube (see `published_at`). A long load goes on from its own,
-    /// and those who read the cube meanwhile from theirs.
+    /// from the cube and for that of a cluster's node by itself (see
+    /// `published_at`). A long load goes on from its own, and those who read
+    /// the cube meanwhile from theirs.
+    ///
+    /// They are everybody's, so the aliases they name are looked up in the
+    /// cells of now, whatever snapshot the query that has them compiled reads.
+    /// (By a query of before a write that gave an alias, they were compiled
+    /// without it, and stayed so.)
     pub fn compiled(&self, model: &Model, cube: &Cube) -> Arc<std::result::Result<Compiled, RuleError>> {
         let key = structure_with(model, cube, self);
         let staged = model.generation >= crate::database::SCRATCH_FROM;
-        let own = if working_out_aliases() { 2 } else { usize::from(staged) };
+        let alone = || model.cluster.is_some() && model.has_attribute_rules() && !is_routed();
+        let own = if working_out_aliases() || alone() { 2 } else { usize::from(staged) };
         let held = {
             let kept = self.compiled.read();
             if let Some(k) = kept.iter().flatten().find(|k| k.key == key) {
@@ -128,7 +135,14 @@ impl CubeRules {
         let fresh = held.is_none();
         let c = held.unwrap_or_else(|| {
             stats::bump(|s| s.rules_compiled += 1);
-            Arc::new(compile(&self.text, model, cube))
+            let _now = crate::cube::reading_at(Vec::new());
+            let compiled = || Arc::new(compile(&self.text, model, cube));
+            // (Nor are cells of other nodes those the query was told before.)
+            if remembering() {
+                with_remote_memo(compiled)
+            } else {
+                compiled()
+            }
         });
         if fresh && stats::tracing() {
             if let Ok(compiled) = c.as_ref() {
@@ -2372,4 +2386,4 @@ pub use diagnose::*;
 mod given;
 use given::Published;
 pub(super) use given::ASKED;
-pub(crate) use given::{as_working_out_aliases, working_out_aliases};
+pub(crate) use given::{aliases_come_from, as_working_out_aliases, working_out_aliases};

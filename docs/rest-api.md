@@ -894,7 +894,8 @@ made (its element was deleted or became a consolidation, a rule now calculates i
 the data) is dropped from the sandbox for good: it is not shown or published, and it does not
 come back when the rule or the consolidation is taken away again. A cell that a rule
 calculates only while a condition holds (a statement with `STET`, or with `CONTINUE` where no
-statement after it calculates the cell whatever the data) stays: while the rule calculates it
+statement after it calculates the cell whatever the data) stays, as does, on a cluster, one of a
+cube whose rules name aliases that rules give by the cells of a cube: while the rule calculates it
 a read shows the rule's value, the sandbox refuses a new write of the cell, and publishing
 leaves it out (below). A cell whose element is locked stays in the sandbox and is not shown
 while the lock lasts; publishing it is refused while the lock lasts. Deleting a cube drops its

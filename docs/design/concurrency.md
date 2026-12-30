@@ -134,19 +134,28 @@ Why no model is given what is another's:
   so does a write. An alias that comes from a cell written later is found by compiled rules at the next
   change of the model, of whatever kind, not at the write. Where it cannot be told (the clock; a cube of
   a shard that not every node of a cluster holds) the number is another in every model.
+* Compiled rules are everybody's, so what compiles them looks aliases up in the cells of now, also amid
+  a query that reads an older snapshot or was told cells of other nodes before. A change of the model
+  that writes cells the aliases may come from as well is published once they are in, the gate held
+  alone until then, not before them (`aliases_come_from`). And a thread of a cluster's node without a router (one that
+  applies the catalog's entries) has a number of its own where the aliases rest on another node's
+  cells: it reads this node's copies alone, and what it compiles is no reader's.
 * While aliases are worked out (`ASKED`, carried to the threads that do part of it) names are looked up
   without those that rules give, and the number is one of its own: what is compiled and added up then is
   not found by who reads the same cubes, and has a place of its own. The cells read are not left to
   the evaluation in which the alias was asked for, either.
 * A model's aliases are its own before its sandboxes are looked through (`Database::publish`, and as
-  recovery replays a change): which changed cells a rule calculates is asked by them.
+  recovery replays a change): which changed cells a rule calculates is asked by them. On a cluster they
+  are not asked where cells of a cube give the aliases (`aliases_settled`): the nodes have those at
+  different moments, and would keep different cells. All are kept, and a read shows the rule's value.
 * Values (totals, sets of cells, leaves) are kept by the structure and the data's versions, as they
   were: an element added is another structure to them.
 
 What it holds: per thread at most 4,096 entries of each table, and none is added by a step of a load
 but in `STRUCTURES` (32 bytes); per cube with rules three compiled forms at most, most often one
   shared (the database's models have one place, those staged or shown in a sandbox another, so that a
-  long load and the readers beside it do not take turns compiling, and the work on aliases the third).
+  long load and the readers beside it do not take turns compiling, and the work on aliases, with that
+  of a cluster's node by itself, the third).
 
 `core/tests/load_work.rs` counts the work of such loads, `core/tests/thread_leaks/links.rs` reads models
 that differ in one part of a key alone, and `core/tests/load_in_turns.rs` measures them.

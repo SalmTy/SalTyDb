@@ -31,7 +31,7 @@ pub(super) struct Reach {
 impl Reach {
     /// The cubes, in their order, as `model` has them: the one the reach was
     /// asked of.
-    fn cubes_of<'m>(&'m self, model: &'m Model) -> impl Iterator<Item = Option<&'m Arc<Cube>>> {
+    pub(super) fn cubes_of<'m>(&'m self, model: &'m Model) -> impl Iterator<Item = Option<&'m Arc<Cube>>> {
         self.places.iter().map(|at| at.and_then(|at| model.cubes.get_index(at)).map(|(_, c)| c))
     }
 }
@@ -401,7 +401,7 @@ pub(super) fn reach(model: &Model, cube: &Cube, compiled: &Compiled) -> Option<A
     }
 }
 
-fn reach_with(model: &Model, cube: &Cube, rules: &CubeRules) -> Option<Arc<Reach>> {
+pub(super) fn reach_with(model: &Model, cube: &Cube, rules: &CubeRules) -> Option<Arc<Reach>> {
     memo(&REACH, links_key(model, rules.id), || {
         // (A text that cannot be read gives nothing.)
         let none = Facts::default();
@@ -597,6 +597,35 @@ pub(crate) fn aliases_behind(model: &Model, cube: &Cube) -> u64 {
     Structure { written: 0, ..kept }.now(model)
 }
 
+/// Whether every node of the cluster (or the only one there is) has the
+/// cube's cells.
+pub(super) fn on_every_node(model: &Model, cube: &Cube) -> bool {
+    let Some(m) = &model.cluster else { return true };
+    let on = m.shards.get(cube.shard() as usize);
+    cube.attribute_dimension().is_some() || on.is_some_and(|on| m.nodes.iter().all(|n| on.contains(&n.id)))
+}
+
+/// Whether the aliases that rules give the dimensions a cube's rules lead to
+/// are the same on every node that has `model`, and as its log is read
+/// again: always but on a cluster, and there where no cube's cells give them.
+/// (Those come by the logs of their shards, sooner or later than the
+/// catalog's, or are at another node alone.)
+pub(crate) fn aliases_settled(model: &Model, cube: &Cube) -> bool {
+    if model.cluster.is_none() || !model.has_attribute_rules() {
+        return true;
+    }
+    let Some(rules) = model.cube_rules(cube) else { return true };
+    let settled = |key: &NameKey| {
+        let given = model.dimensions.get(key).zip(model.attribute_rules.get(key));
+        let Some((cube, rules)) = given.and_then(|(d, r)| Some((model.attribute_cube(d).ok()?, r))) else {
+            return true;
+        };
+        let reach = reach_with(model, cube, rules).filter(|r| !r.clock);
+        reach.is_some_and(|r| r.cubes_of(model).flatten().all(|c| c.attribute_dimension().is_some()))
+    };
+    structure_kept(model, cube, rules).aliased.is_none_or(|dims| dims.iter().all(settled))
+}
+
 /// Another number once a cell is written, or was before the model was made,
 /// of a cube that the rules of an attribute cube lead to (the attributes are
 /// the dimensions': see `structure_as_written`). `None` where cells may
@@ -606,14 +635,9 @@ pub(super) fn data_behind(model: &Model, cube: &Cube, rules: &CubeRules) -> Opti
     if reach.clock {
         return None;
     }
-    let here = |c: &Cube| {
-        let Some(m) = &model.cluster else { return true };
-        let on = m.shards.get(c.shard() as usize);
-        c.attribute_dimension().is_some() || on.is_some_and(|on| m.nodes.iter().all(|n| on.contains(&n.id)))
-    };
     let mut data = 0;
     for c in reach.cubes_of(model).flatten() {
-        if !here(c) {
+        if !on_every_node(model, c) {
             return None;
         }
         data = mix_version(data, c.data_version());
