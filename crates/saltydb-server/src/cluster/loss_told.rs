@@ -136,7 +136,7 @@ impl Cluster {
                 "Something answers at {at}, where node {name} was, and does not say who it is (asked by node {by}: {why}). It may be node {name}: stop it. If the address belongs to something else now, make it unreachable from every node while this runs (a firewall rule)."
             ),
             Found::Asked(ago) => format!(
-                "Node {name} sent a request to node {by} {ago} s ago: it works and is cut off from some nodes. Stop it, then send the request again."
+                "Node {name} sent a request to node {by} {ago} s ago: it works and is cut off from some nodes. Stop it, then send the request again (at once, where it was stopped just now)."
             ),
         }
     }

@@ -219,7 +219,7 @@ fn a_copy_that_may_lack_something_needs_the_longer_sentence() {
     write(&b, "P", "K0", 8.0);
     wait_long("no doubt", || cluster(&a).copies_here().copies.iter().all(|c| c.doubt.is_none()), || said(&[&a, &b]));
     assert!(!log.with_file_name("cut").exists());
-    stopped(b);
+    lose(b);
     let e = refused(&[&a], 400, || declare(&a, 2, LONGER));
     assert!(e.contains(&format!("\"Confirm\": \"{SENTENCE}\"")), "{e}");
     declare(&a, 2, SENTENCE).unwrap();

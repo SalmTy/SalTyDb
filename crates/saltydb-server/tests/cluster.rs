@@ -631,19 +631,42 @@ fn replicas_serve_reads_after_the_writes_they_saw() {
     wait_until("catalog replication", || {
         nodes.iter().all(|n| n.db().visible_catalog() == nodes[0].db().visible_catalog())
     });
-    // The bootstrap node leads the shard: the other two are replicas. A
-    // write through a replica, then a read through it right away, sees the
+    // A write through a replica, then a read through it right away, sees the
     // write (the replica waits for its copy to apply what it forwarded).
+    // Whichever node leads the shard: node a starts the shard's group, and
+    // loses it to an election now and then on a slow machine. (The test went
+    // through b and c, one of which led it then: half the reads were the
+    // leader's.) So with a leading it, and with c.
     let q = "SELECT {[Region].[Region].[Total]} ON 0 FROM [C0] WHERE ([Measure].[Measure].[Sales])";
-    for i in 1..=20 {
-        let via = &nodes[1 + i % 2];
-        via.ok("POST", concat!("/Cubes('C0')/", schema_alias!(), ".Update"), update("North", i as f64));
-        assert_eq!(via.mdx(q), vec![json!(i)], "write {i} read back through the node it went through");
+    let shard = nodes[0].db().model().cube("C0").unwrap().shard();
+    let leads = |n: &Node| n.db().leads(n.db().model().cube("C0").unwrap());
+    let served = || nodes.iter().map(|n| n.db().reads_served_by_replicas()).sum::<u64>();
+    for (round, leader) in [0, 2].into_iter().enumerate() {
+        let hold = |held: bool| {
+            for n in (0..3).filter(|n| *n != leader) {
+                nodes[n].registry.cluster().unwrap().hold("SalTyDB", Some(shard), held).unwrap();
+            }
+        };
+        let applied = |n: &Node| n.db().applied_lsn(Some(shard));
+        wait_until("the same log on every node", || nodes.iter().all(|n| applied(n) == applied(&nodes[0])));
+        hold(true);
+        wait_until("the chosen node to lead the shard", || leads(&nodes[leader]));
+        hold(false);
+        let before = served();
+        for i in 1..=20 {
+            let value = round * 100 + i;
+            let copies: Vec<&Node> = nodes.iter().filter(|n| !leads(n)).collect();
+            let via = copies[i % copies.len()];
+            via.ok_again("POST", concat!("/Cubes('C0')/", schema_alias!(), ".Update"), update("North", value as f64));
+            assert_eq!(via.mdx(q), vec![json!(value)], "write {value} read back through the node it went through");
+        }
+        let replica_reads = served() - before;
+        assert!(replica_reads >= 15, "node {leader} leads: reads answered by replicas: {replica_reads}");
+        // And every node, whichever the last write went through.
+        for n in &nodes {
+            assert_eq!(n.mdx(q), vec![json!(round * 100 + 20)]);
+        }
     }
-    let replica_reads: u64 = nodes[1..].iter().map(|n| n.db().reads_served_by_replicas()).sum();
-    assert!(replica_reads >= 15, "reads answered by replicas: {replica_reads}");
-    // A node that saw no write still serves its replica's state.
-    assert_eq!(nodes[0].mdx(q), vec![json!(20)]);
     for n in nodes {
         n.stop();
     }
@@ -1977,10 +2000,13 @@ fn leader_failover_keeps_the_cluster_writable() {
     let stored = |n: &Node| n.db().model().cube("C0").unwrap().stored_cells().0;
     wait_until("shard replication", || nodes.iter().all(|n| stored(n) == 1));
 
-    // Stop the node leading both the catalog and C0's shard (the bootstrap
-    // node leads both initially).
+    // Stop the node leading C0's shard (node a at first, which leads the
+    // catalog too, unless either was lost to an election meanwhile).
     let mut nodes = nodes;
-    let leader = nodes.remove(0);
+    let leads = |n: &Node| n.db().leads(n.db().model().cube("C0").unwrap());
+    wait_until("a leader of the shard", || nodes.iter().any(leads));
+    let was = nodes.iter().position(leads).unwrap_or(0);
+    let leader = nodes.remove(was);
     leader.stop();
     let started = Instant::now();
     nodes[0].ok("POST", concat!("/Cubes('C0')/", schema_alias!(), ".Update"), update("South", 6.0));
@@ -1992,7 +2018,7 @@ fn leader_failover_keeps_the_cluster_writable() {
     assert!(nodes[0].db().model().dimension("Version").is_ok());
 
     // The old leader rejoins as a follower and catches up.
-    let a = cl.start(0, dir.path());
+    let a = cl.start(was, dir.path());
     wait_until("rejoin", || a.db().visible_catalog() == nodes[0].db().visible_catalog() && stored(&a) == 2);
     assert_eq!(a.mdx(q), vec![json!(10)]);
     let _ = shard;

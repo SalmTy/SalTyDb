@@ -185,8 +185,14 @@ fn a_cluster_of_two_goes_on_with_the_node_that_is_left() {
     assert_eq!((&again_["Done"], groups_of(&again_).len()), (&Value::Bool(true), 0), "{again_}");
     assert!(cluster(&a).membership().node(number).is_some(), "the new node was taken for the lost one");
 
-    // Now the first one. (Node b was never started again: no doubt.)
+    // Now the first one. (Node b was never started again: no doubt.) It asked
+    // for something a moment before it stopped, and is declared lost at once:
+    // the look for it, of ten seconds outside the tests, outlasts the second
+    // the last look goes back by. (With the tests' shorter one, the node was
+    // taken to run still, where it had asked within that second.)
+    cluster(&b).look_for_only(Some(Duration::from_millis(1500)));
     stopped(a);
+    cluster(&b).heard_from(1, true);
     let e = refused(&[&b], 400, || cluster(&b).declare_lost(&ask("b", None, None)));
     assert!(e.contains("This is node b itself"), "{e}");
     let done = cluster(&b).declare_lost(&ask("a", Some(1), Some("a is lost for good"))).unwrap();
