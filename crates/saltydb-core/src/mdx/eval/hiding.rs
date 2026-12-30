@@ -29,6 +29,7 @@ impl<'a> Evaluator<'a> {
     /// `v`, worked out in a function over a set: where it is a hidden
     /// cell's, so is the function at `key`, and the set need not be gone
     /// through again at the query's other cells.
+    #[inline]
     pub(super) fn keep_hidden<T>(&mut self, key: Option<&KeptKey>, v: Result<T>) -> Result<T> {
         if v.is_err() && self.hid && self.collecting.is_none() {
             if let Some(key) = key {
