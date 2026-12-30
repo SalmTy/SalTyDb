@@ -23,7 +23,7 @@ pub use saltydb_core::ti::process;
 pub use chore::{execute_chore, TaskOutcome};
 pub use parse::{CompileError, Procedure};
 pub use run::{
-    check, execute, execute_definition, DrillReturn, Env, ErrorLog, Hooks, Outcome, Status, COMMAND_ENVIRONMENT,
+    check, execute, execute_definition, Acting, DrillReturn, Env, ErrorLog, Hooks, Outcome, Status, COMMAND_ENVIRONMENT,
 };
 pub use saltydb_core::ti::{
     Chore, ChorePatch, ChoreTask, DataSource, ParamValue, Parameter, Process, ProcessPatch, SourceValue, VarKind,

@@ -672,6 +672,7 @@ fn cube_action(
         // Statements that compile but are likely programmed wrong (see
         // `rules::warnings`), in the shape of the rule errors.
         "saltydb.rulewarnings" => {
+            super::writes::may_change_model()?;
             let warnings = match model.cube_rules(cube) {
                 Some(r) => saltydb_core::rules::warnings(&r.text, model, cube),
                 None => Vec::new(),
@@ -707,7 +708,9 @@ fn cube_action(
         }
         // The bytes a cell would take with the cube's dimensions in other
         // orders (see `Cube::order_advice`): advice, nothing changes.
+        // (It names every dimension of the cube, one hidden from the caller too.)
         "saltydb.storageadvice" => {
+            super::writes::may_change_model()?;
             let dims = cube.dimensions();
             let Some(advice) = cube.order_advice() else {
                 return Ok(Reply::json(200, json!({ "value": [] })));

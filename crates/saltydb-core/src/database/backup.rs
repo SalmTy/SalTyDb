@@ -28,7 +28,7 @@ pub const MANIFEST: &str = "backup.json";
 const FORMAT: u32 = 1;
 /// The data folder's directories of the other names of a backup's files
 /// (removed when the database opens, should a backup have stopped half way).
-pub(super) const STAGING_PREFIX: &str = "backup-staging-";
+pub(crate) const STAGING_PREFIX: &str = "backup-staging-";
 /// The extension of a backup being written.
 const PARTIAL: &str = "partial";
 

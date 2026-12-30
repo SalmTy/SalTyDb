@@ -544,24 +544,61 @@ pub fn verify(path: &std::path::Path) -> std::result::Result<usize, String> {
     Ok(count)
 }
 
+/// Whom a thread's changes are recorded for: the user, and the administrator
+/// who acts as them, where somebody does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Actor {
+    pub(crate) user: String,
+    pub(crate) by: Option<String>,
+}
+
 thread_local! {
-    static ACTOR: RefCell<Option<String>> = const { RefCell::new(None) };
+    static ACTOR: RefCell<Option<Actor>> = const { RefCell::new(None) };
 }
 
 /// Runs `f` with this thread's changes recorded for `user`.
 pub fn act_as<T>(user: &str, f: impl FnOnce() -> T) -> T {
-    crate::scoped_ref(&ACTOR, Some(user.to_string()), f)
+    act_for(user, None, f)
+}
+
+/// Runs `f` with this thread's changes recorded for `user`; the audit log
+/// names `by` with each, the administrator who acts as them.
+pub fn act_for<T>(user: &str, by: Option<&str>, f: impl FnOnce() -> T) -> T {
+    crate::scoped_ref(&ACTOR, Some(Actor { user: user.to_string(), by: by.map(str::to_string) }), f)
 }
 
 /// The user this thread acts for, if it was told (`act_as`).
 pub fn acting() -> Option<String> {
+    ACTOR.with(|a| a.borrow().as_ref().map(|a| a.user.clone()))
+}
+
+/// Whom this thread acts for, to be carried to another (`installed`).
+pub(crate) fn carried() -> Option<Actor> {
     ACTOR.with(|a| a.borrow().clone())
 }
 
-/// Makes `user` the one this thread acts for, or nobody, until the guard is
+/// Makes `actor` the one this thread acts for, or nobody, until the guard is
 /// dropped.
-pub(crate) fn installed(user: Option<String>) -> crate::ScopedRef<Option<String>> {
-    crate::ScopedRef::set(&ACTOR, user)
+pub(crate) fn installed(actor: Option<Actor>) -> crate::ScopedRef<Option<Actor>> {
+    crate::ScopedRef::set(&ACTOR, actor)
+}
+
+/// What an entry of `user` says of a change made by `by`, who acts as them.
+pub fn said_by(description: String, user: &str, by: Option<&str>) -> String {
+    match by {
+        Some(by) => format!("{description} (by '{by}', acting as '{user}')"),
+        None => description,
+    }
+}
+
+/// The description of an entry of `user` this thread writes: with who acts
+/// as them, where somebody does.
+pub(crate) fn said_here(description: String, user: &str) -> String {
+    let by = ACTOR.with(|a| {
+        let actor = a.borrow();
+        actor.as_ref().filter(|a| crate::name::names_equal(&a.user, user)).and_then(|a| a.by.clone())
+    });
+    said_by(description, user, by.as_deref())
 }
 
 /// Runs `f` acting for `user` when there is one (work handed to another

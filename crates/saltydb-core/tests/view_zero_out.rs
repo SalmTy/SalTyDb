@@ -74,6 +74,7 @@ fn env(dir: &Path, user: &str) -> ti::Env {
         user: user.into(),
         max_depth: 16,
         security_access: true,
+        acting: None,
         hash_password: None,
         verify_password: None,
         sandbox: None,

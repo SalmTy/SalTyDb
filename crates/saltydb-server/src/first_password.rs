@@ -438,7 +438,7 @@ mod tests {
         let node = |id: &str| {
             let text = format!(
                 r#"{{ "Databases": [{{ "Name": "d", "Security": {{ "Mode": "Basic", "AdminPassword": "{PASSWORD}" }} }}],
-                     "Cluster": {{ "NodeId": "{id}", "CatalogNode": "a", "Secret": "quay-secret",
+                     "Cluster": {{ "NodeId": "{id}", "CatalogNode": "a", "Secret": "a-quay-secret-that-nobody-would-guess",
                                   "Nodes": [{{ "Id": "a", "Address": "127.0.0.1:7101" }}, {{ "Id": "b", "Address": "127.0.0.1:7102" }}] }} }}"#
             );
             let path = dir.path().join(format!("{id}.json"));

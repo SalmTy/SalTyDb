@@ -161,6 +161,14 @@ fn change(db: &dyn Backend, svc: &Services, body: &[u8]) -> R<()> {
     if !principal().can_operate() {
         return Err(Reply::error(403, "278", "Only an operations administrator changes the server's configuration."));
     }
+    // (What can change is the server's, for every database of it.)
+    if !crate::logs::runs_the_server(svc) {
+        return Err(Reply::error(
+            403,
+            "63",
+            "The configuration is the server's: it is changed by an operations administrator of its default database.",
+        ));
+    }
     if !crate::rest::signed_in_lately(db, svc) {
         return Err(saltydb_core::Error::sign_in_again("A change to the configuration").into());
     }
@@ -190,7 +198,7 @@ fn change(db: &dyn Backend, svc: &Services, body: &[u8]) -> R<()> {
     if let Some(n) = readers {
         let before = svc.batch_readers.swap(n, std::sync::atomic::Ordering::Relaxed);
         // (In the audit log, as changes of the model are: regulatory R15.)
-        if let Some(d) = db.database() {
+        if let Some(d) = db.settings_of() {
             d.audit_event(
                 &svc.identity.user,
                 "Configuration",

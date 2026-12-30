@@ -96,6 +96,10 @@ pub(crate) fn run_env(
         user: user.to_string(),
         max_depth: cfg.processes.max_nesting,
         security_access,
+        acting: asked_by.and_then(|svc| {
+            let by = svc.means.acting()?.to_string();
+            Some(ti::Acting { by, manages_security: svc.means.manages_security(&db.model()) })
+        }),
         hash_password: Some(crate::auth::hash_password),
         verify_password: Some(crate::auth::verify_password),
         sandbox: None,
@@ -104,7 +108,8 @@ pub(crate) fn run_env(
             directory,
             threads: logs.threads.clone(),
             database: db.name().to_string(),
-            keeps_own_password: asked_by.is_some_and(|svc| svc.means.own_token()),
+            keeps_own_password: asked_by
+                .is_some_and(|svc| svc.means.own_token() || crate::rest::without_password(db, svc)),
         })),
         allow_commands: cfg.processes.allow_execute_command,
         commands_inherit_environment: cfg.processes.execute_command_inherits_environment,
@@ -294,10 +299,7 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
                     match action.as_str() {
                         "execute" => {
                             let outcome = run(db, svc, &p, &v)?;
-                            if let Some(log) = &outcome.log {
-                                svc.error_logs.add(log);
-                            }
-                            execute_reply(&outcome)
+                            execute_reply(svc, &outcome)
                         }
                         "executewithreturn" => {
                             let outcome = run(db, svc, &p, &v)?;
@@ -330,10 +332,7 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
             let def = v.get("Process").ok_or_else(|| bad_request("'Process' is required"))?;
             let p = parse_unbound(def)?;
             let outcome = run(db, svc, &p, &v)?;
-            if let Some(log) = &outcome.log {
-                svc.error_logs.add(log);
-            }
-            execute_reply(&outcome)
+            execute_reply(svc, &outcome)
         }
         ("compileprocess", "POST", None, 1) => {
             require_admin()?;
@@ -446,17 +445,29 @@ fn environment(db: &Arc<Database>, svc: &Services) -> ti::Env {
 /// that was aborted (a process that does not compile too) or rolled back
 /// is an error, with the lines of its log, as on the reference server. (It
 /// was a success whatever came of it.)
-fn execute_reply(outcome: &ti::Outcome) -> R<Reply> {
+/// The lines are an administrator's to read, as the log is when it is asked
+/// for: they show the records of the source and names of elements. Anybody
+/// else is told which log it is.
+fn execute_reply(svc: &Services, outcome: &ti::Outcome) -> R<Reply> {
+    let log = outcome.log.as_ref().map(|log| svc.error_logs.add(log));
     let message = match outcome.status {
         ti::Status::Aborted => "ProcessAborted",
         ti::Status::RollbackCalled => "ProcessRollbackCalled",
         _ => return Ok(Reply::no_content()),
     };
-    let lines: String = outcome.log.iter().flat_map(|l| &l.lines).flat_map(|l| [l.as_str(), "\r\n"]).collect();
+    let lines: String = match principal().admin {
+        true => outcome.log.iter().flat_map(|l| &l.lines).flat_map(|l| [l.as_str(), "\r\n"]).collect(),
+        false => log.as_deref().map(for_administrators).unwrap_or_default(),
+    };
     Err(Reply::json(
         400,
         json!({ "error": { "code": "278", "message": message, "details": { "ProcessError": lines } } }),
     ))
+}
+
+/// What somebody who may not read a run's log is told of it.
+pub(crate) fn for_administrators(log: &str) -> String {
+    format!("What went wrong is in the error log {log}, which administrators read.")
 }
 
 fn result_reply(prefix: &str, svc: &Services, outcome: &ti::Outcome, opts: &QueryOptions) -> Reply {

@@ -129,6 +129,16 @@ pub const COMMAND_ENVIRONMENT: &[&str] =
 #[cfg(not(windows))]
 pub const COMMAND_ENVIRONMENT: &[&str] = &["PATH", "LANG", "TMPDIR"];
 
+/// Who acts as the user a process runs for.
+#[derive(Debug, Clone)]
+pub struct Acting {
+    pub by: String,
+    /// Whether they manage security themselves: otherwise the run changes
+    /// none, whatever `HasSecurityAccess` its processes have (a data
+    /// administrator gave itself any right by a process the user may run).
+    pub manages_security: bool,
+}
+
 /// Execution settings.
 #[derive(Debug, Clone)]
 pub struct Env {
@@ -143,6 +153,9 @@ pub struct Env {
     /// process may when it has `HasSecurityAccess` itself, whatever the
     /// process that called it has, as on the reference server.
     pub security_access: bool,
+    /// The administrator who acts as `user`, where somebody does: the audit
+    /// log names them with what the run changes.
+    pub acting: Option<Acting>,
     /// Hashes passwords for `AssignClientPassword` (the server's scheme).
     pub hash_password: Option<fn(&str) -> String>,
     /// Checks a password against a hash (`Security.PasswordHistory`).
@@ -176,6 +189,7 @@ impl Env {
             user: user.into(),
             max_depth: 64,
             security_access: true,
+            acting: None,
             hash_password: None,
             verify_password: None,
             sandbox: None,
@@ -233,14 +247,25 @@ impl Env {
         Ok(plain)
     }
 
-    /// Opens a file `resolve` gave, to read.
+    /// [`Env::resolve`], for a file to be read, written or deleted: none of
+    /// those a database keeps in its data folder (see
+    /// `saltydb_core::own_files`), wherever processes may go otherwise.
+    pub fn resolve_file(&self, file: &str) -> std::result::Result<PathBuf, String> {
+        let path = self.resolve(file)?;
+        match saltydb_core::own_files::is_own(&path) {
+            true => Err(format!("\"{file}\" is one of the database's own files, which processes do not reach")),
+            false => Ok(path),
+        }
+    }
+
+    /// Opens a file `resolve_file` gave, to read.
     pub fn open_read(&self, path: &Path) -> std::io::Result<File> {
         let file = File::open(path)?;
         self.opened_inside(&file, path)?;
         Ok(file)
     }
 
-    /// Opens a file `resolve` gave, to write it afresh. (Emptied once it is
+    /// Opens a file `resolve_file` gave, to write it afresh. (Emptied once it is
     /// known where it is, not as it is opened.)
     pub fn open_write(&self, path: &Path) -> std::io::Result<File> {
         let file = OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
@@ -250,21 +275,24 @@ impl Env {
     }
 
     /// Whether the file that was opened is in the directory processes are
-    /// kept to, by where the open file is, not by its name: `resolve`
+    /// kept to, and none of a database's own, by where the open file is, not
+    /// by its name: `resolve`
     /// looks at the name before the file is opened, and a link put in the
     /// name's place between the two led out of the directory (by anything
     /// that can make links there). An open file is where it is whatever
     /// its name becomes.
     pub fn opened_inside(&self, file: &File, named: &Path) -> std::io::Result<()> {
+        let refusal = |why: &str| {
+            let why = format!("\"{}\" is {why}", named.display());
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, why)
+        };
+        if saltydb_core::own_files::is_own(opened_path(file).as_deref().unwrap_or(named)) {
+            return Err(refusal("one of the database's own files, which processes do not reach"));
+        }
         if self.files_anywhere {
             return Ok(());
         }
-        let refused = || {
-            std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!("\"{}\" is outside the directory processes may use", named.display()),
-            )
-        };
+        let refused = || refusal("outside the directory processes may use");
         let root = std::fs::canonicalize(&self.file_root).map_err(|_| refused())?;
         let real = match opened_path(file) {
             Some(real) => real,
@@ -276,6 +304,78 @@ impl Env {
             true => Ok(()),
             false => Err(refused()),
         }
+    }
+}
+
+/// The program a command line starts, as the audit log names it: its first
+/// word, but for what a shell takes before it as settings of the program's
+/// environment (`NAME=value`, the value a password as likely as not).
+pub(crate) fn program_of(command: &str) -> String {
+    let mut rest = command.trim_start();
+    loop {
+        let word = first_word(rest);
+        let name = word.split('=').next().unwrap_or_default();
+        let name = name.strip_suffix('+').unwrap_or(name);
+        let named = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !(named && word.contains('=')) {
+            return word.chars().take(120).collect();
+        }
+        rest = rest[word.len()..].trim_start();
+        if rest.is_empty() {
+            return "(settings of the environment alone)".into();
+        }
+    }
+}
+
+/// The first word of a command line as a shell parts it: a space in quotes,
+/// after a backslash or inside `$(...)` parts nothing.
+fn first_word(line: &str) -> &str {
+    let (mut quote, mut escaped, mut depth) = (None, false, 0usize);
+    let mut before = ' ';
+    for (at, c) in line.char_indices() {
+        match (quote, c) {
+            _ if escaped => escaped = false,
+            (Some('\''), '\'') => quote = None,
+            (Some('\''), _) => {}
+            (_, '\\') if !cfg!(windows) => escaped = true,
+            (Some(q), c) if q == c => quote = None,
+            (None, '"' | '\'' | '`') => quote = Some(c),
+            (None, '(') if depth > 0 || before == '$' => depth += 1,
+            (None, ')') => depth = depth.saturating_sub(1),
+            (None, c) if depth == 0 && (c.is_whitespace() || matches!(c, ';' | '&' | '|')) => return &line[..at],
+            _ => {}
+        }
+        before = c;
+    }
+    line
+}
+
+#[cfg(test)]
+mod program_tests {
+    use super::program_of;
+
+    #[test]
+    fn the_program_of_a_command_line_is_named_without_what_is_set_for_it() {
+        for (line, program) in [
+            ("psql -h db", "psql"),
+            ("  /usr/bin/curl -u me:pw x", "/usr/bin/curl"),
+            ("PGPASSWORD=s3cret psql -h db", "psql"),
+            ("PGPASSWORD='s3 cret' LANG=C psql", "psql"),
+            ("PGPASSWORD=\"s3 'cret\"x psql", "psql"),
+            ("A+=s3cret psql", "psql"),
+            ("PGPASSWORD=$(cat 's3 cret' | tr a b) psql", "psql"),
+            ("PGPASSWORD=`cat s3cret` psql", "psql"),
+            ("PGPASSWORD=s3cret", "(settings of the environment alone)"),
+            ("load.exe x=s3cret", "load.exe"),
+            ("./a=b/run", "./a=b/run"),
+            ("", ""),
+        ] {
+            assert_eq!(program_of(line), program, "{line}");
+        }
+        // (What follows a setting that ends its command is no program's name.)
+        assert!(!program_of("PGPASSWORD=s3cret; psql").contains("s3cret"));
+        #[cfg(not(windows))]
+        assert_eq!(program_of(r"PGPASSWORD=s3\ cret psql"), "psql");
     }
 }
 
@@ -338,7 +438,7 @@ pub fn execute_definition(
 
 /// Runs `f` with the changes it commits logged for the run's user.
 fn as_user<T>(env: &Env, f: impl FnOnce() -> T) -> T {
-    saltydb_core::audit::act_as(&env.user, f)
+    saltydb_core::audit::act_for(&env.user, env.acting.as_ref().map(|a| a.by.as_str()), f)
 }
 
 /// Runs a chore task: like a top-level run, except that an abort keeps the
@@ -1068,7 +1168,8 @@ impl<'db> Run<'db, '_> {
         compiled: Option<Arc<Program>>,
         args: &[(String, ParamValue)],
     ) -> Result<Outcome> {
-        let caller = self.set_security(self.env.security_access || process.has_security_access);
+        let may = self.env.acting.as_ref().is_none_or(|a| a.manages_security);
+        let caller = self.set_security(self.env.security_access || may && process.has_security_access);
         let outcome = self.process_program(process, compiled, args);
         self.set_security(caller);
         outcome

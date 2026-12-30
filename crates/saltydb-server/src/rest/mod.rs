@@ -32,6 +32,7 @@ mod admin;
 mod body;
 mod cells;
 pub(crate) mod credentials;
+pub(crate) use credentials::without_password;
 mod elsewhere;
 pub(crate) mod ended;
 mod graph;
@@ -492,7 +493,7 @@ pub(crate) fn sign_in_again_reply(message: String) -> Reply {
 /// memberships, the elements, hierarchies and attributes of `}Clients`
 /// and `}Groups`, the security cubes), a token given up excepted, and
 /// the cells and rules of every other control cube, the attribute cubes
-/// excepted. Names are compared as the model finds them (case and spaces
+/// excepted; and processes and chores saved, changed or activated. Names are compared as the model finds them (case and spaces
 /// ignored): an operation names its cube or dimension as its writer
 /// spelled it.
 pub(crate) fn needs_fresh_sign_in(op: &Op) -> bool {
@@ -506,6 +507,10 @@ pub(crate) fn needs_fresh_sign_in(op: &Op) -> bool {
         | Op::CreateGroup { .. }
         | Op::DeleteGroup { .. }
         | Op::CreateApiToken { .. } => true,
+        // (What a chore runs on its schedule has every right and nobody's
+        // sign-in: a process saved to change security, and a chore to run
+        // it, went round the rest.)
+        Op::SetProcess { .. } | Op::PatchProcess { .. } | Op::SetChore { .. } | Op::PatchChore { .. } => true,
         // (A control cube's rules decide its cells as much as a write does.)
         Op::WriteCells { cube, .. }
         | Op::SandboxWrite { cube, .. }
@@ -1485,7 +1490,7 @@ pub fn dispatch(db: &mut dyn Backend, svc: &Services, req: &Request) -> Reply {
     // audit log (an access trail lists denials as well as sign-ins).
     if reply.denied {
         if let Some(own) = db.database() {
-            crate::auth::audit_refusal(own, &svc.identity.user, req.method, req.path);
+            crate::auth::audit_refusal(own, &svc.identity.user, svc.means.acting(), req.method, req.path);
         }
     }
     match behind {
@@ -1590,7 +1595,7 @@ fn dispatch_once(db: &mut dyn Backend, svc: &Services, req: &Request) -> Reply {
     // Changes are logged for the request's user.
     let user = secured.principal.user.clone();
     let (mut reply, not_read) = noting_not_read(|| {
-        saltydb_core::audit::act_as(&user, || match sandbox_of(&secured, req) {
+        saltydb_core::audit::act_for(&user, svc.means.acting(), || match sandbox_of(&secured, req) {
             Ok(None) => run(&mut secured),
             Ok(Some((owner, name))) => run(&mut Sandboxed { inner: &mut secured, owner, name }),
             Err(reply) => reply,
@@ -2288,6 +2293,7 @@ fn patch_entity(db: &mut dyn Backend, model: &Arc<Model>, node: Node, call: &Cal
             earlier_kept: 0,
         };
         credentials::may_change(&*db, svc, model, &set)?;
+        credentials::first_password_is_given(&*db, svc, &u.name)?;
         // (An application token of theirs alone sets none: who found one
         // had the user by it, for good.)
         credentials::ask_current(&*db, svc, u, current.as_ref(), svc.means.own_token(), "change it")?;

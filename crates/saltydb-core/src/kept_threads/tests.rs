@@ -16,7 +16,7 @@ use std::time::Duration;
 pub(crate) type Row = (&'static str, fn(&mut dyn FnMut() -> Result<()>) -> Result<()>);
 
 const ROWS: &[Row] = &[
-    ("ACTOR", |f| crate::audit::act_as("rowan", f)),
+    ("ACTOR", |f| crate::audit::act_for("rowan", Some("ash"), f)),
     ("CURRENT", |f| {
         let _token = crate::cancel::installed(Some(crate::cancel::Token::new()));
         let _unreached = crate::unreached::Unreached::default().installed();
@@ -310,8 +310,14 @@ impl crate::rules::CellRouter for Shared {
 const CONTEXTS: &[Context] = &[
     Context {
         name: "user",
-        with: |n, f| crate::audit::act_as(["rowan", "sorrel"][n], f),
-        seen: || crate::audit::acting().map(|u| usize::from(u != "rowan")),
+        // (The first with somebody who acts as the user: with that user alone.)
+        with: |n, f| crate::audit::act_for(["rowan", "sorrel"][n], [Some("ash"), None][n], f),
+        seen: || {
+            let actor = crate::audit::carried()?;
+            let first = actor.user == "rowan";
+            assert_eq!(actor.by.as_deref(), first.then_some("ash"), "who acts, of {}'s work", actor.user);
+            Some(usize::from(!first))
+        },
     },
     Context {
         name: "token",

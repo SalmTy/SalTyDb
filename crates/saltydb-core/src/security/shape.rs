@@ -17,6 +17,11 @@ use super::*;
 /// the groups.)
 pub fn keep_shape<'m>(op: &crate::Op, cubes: impl Fn(&str) -> Option<&'m [String]>) -> crate::Result<()> {
     let crate::Op::CreateCube { name, dimensions } = op else { return Ok(()) };
+    if let Some(cube) = guards_control(name) {
+        return Err(crate::Error::invalid(format!(
+            "'{name}' is not made: '{cube}' is a control cube, whose cells go by no cell security and no security overlay, so it would restrict nothing"
+        )));
+    }
     if let Some((wanted, _)) = misshapen(name, dimensions, &cubes) {
         return Err(crate::Error::invalid(format!("the dimensions of '{name}' are {wanted}")));
     }
@@ -31,6 +36,14 @@ pub fn keep_shape<'m>(op: &crate::Op, cubes: impl Fn(&str) -> Option<&'m [String
         }
     }
     Ok(())
+}
+
+/// The control cube a cube is named as the cell security or the overlay of,
+/// if it is.
+fn guards_control(name: &str) -> Option<String> {
+    let key = NameKey::new(name);
+    let of = |prefix: &str| key.as_str().strip_prefix(NameKey::new(prefix).as_str()).map(str::to_string);
+    [CELL_SECURITY_PREFIX, OVERLAY_PREFIX].iter().find_map(|p| of(p)).filter(|cube| cube.starts_with('}'))
 }
 
 /// What is wrong with the dimensions of a security cube: those it is read
@@ -79,6 +92,13 @@ fn misshapen<'m>(
 pub fn misshapen_cubes(model: &Model) -> Vec<(String, String)> {
     let dimensions = |c: &str| model.cube(c).ok().map(|c| c.dimensions());
     let wrong = |cube: &std::sync::Arc<Cube>| {
+        if guards_control(cube.name()).is_some() {
+            let what = format!(
+                "'{}' is of a control cube, whose cells go by no cell security and no security overlay: it restricts nothing, whatever is written in it. Delete it, and set the group's right on the cube in {CUBE_SECURITY}.",
+                cube.name()
+            );
+            return Some((cube.name().to_string(), what));
+        }
         let (wanted, misplaced) = misshapen(cube.name(), cube.dimensions(), dimensions)?;
         let effect = match misplaced {
             true => "rights are read by position, so what is written in it holds for other names or for none",

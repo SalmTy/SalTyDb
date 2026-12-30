@@ -606,7 +606,8 @@ fn run_group(
             // (Written once the transaction is over: see `rest::dispatch`,
             // which writes the refusals of requests outside one.)
             if error.denied {
-                crate::auth::audit_refusal(db, &svc.identity.user, &group[at].method, &group[at].url);
+                let by = svc.means.acting();
+                crate::auth::audit_refusal(db, &svc.identity.user, by, &group[at].method, &group[at].url);
             }
             group
                 .iter()
@@ -624,7 +625,9 @@ fn run_group(
                 })
                 .collect()
         }
-        None => match txn.commit() {
+        // (For the request's user, as each request of it ran: the logs named
+        // nobody, or `Admin`, for what a change set changed.)
+        None => match saltydb_core::audit::act_for(&svc.identity.user, svc.means.acting(), || txn.commit()) {
             Ok(_) => {
                 on_sessions.end(true);
                 replies

@@ -41,10 +41,9 @@ impl<'db> Run<'db, '_> {
     /// waiting for it when `wait` is set.
     pub(super) fn execute_command(&mut self, process: &str, command: &str, wait: bool) -> Flow<Val> {
         // In the audit log: who had which process start which program, as
-        // the server's account, or try to. The program alone (the command
-        // line's first word) and the line's length: a command line may hold
-        // a password. (Nothing recorded it.)
-        let program: String = command.split_whitespace().next().unwrap_or("").chars().take(120).collect();
+        // the server's account, or try to. The program alone and the line's
+        // length: a command line may hold a password.
+        let program = program_of(command);
         let note = |what: &str| {
             self.tx.database().audit_event(
                 &self.env.user,
@@ -775,13 +774,18 @@ impl<'db> Run<'db, '_> {
         self.env.resolve(file).map_err(Signal::Minor)
     }
 
+    /// The path of a file to be written or deleted.
+    pub(super) fn path_of_file(&self, file: &str) -> Flow<PathBuf> {
+        self.env.resolve_file(file).map_err(Signal::Minor)
+    }
+
     /// Returns the buffered writer for `file`, opening and caching its
     /// resolved path on the first write of the procedure.
     pub(super) fn file_writer<'a>(&self, f: &'a mut Frame<'_>, file: &str) -> Flow<&'a mut BufWriter<File>> {
         let p = match f.file_paths.get(file) {
             Some(p) => p.clone(),
             None => {
-                let p = self.path(file)?;
+                let p = self.path_of_file(file)?;
                 f.file_paths.insert(file.to_string(), p.clone());
                 p
             }

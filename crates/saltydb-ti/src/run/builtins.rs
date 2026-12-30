@@ -171,7 +171,7 @@ impl<'db> Run<'db, '_> {
             }
             Builtin::AsciiDelete => {
                 let name = s(0);
-                let p = self.path(&name)?;
+                let p = self.path_of_file(&name)?;
                 f.files.remove(&p);
                 f.file_paths.retain(|_, cached| *cached != p);
                 let _ = std::fs::remove_file(p);
@@ -707,7 +707,7 @@ impl<'db> Run<'db, '_> {
                 Ok(nth_described(theirs, n(0), &delim))
             }
             Builtin::RuleLoadFromFile => {
-                let path = self.path(&s(1))?;
+                let path = self.path_of_file(&s(1))?;
                 let text = self
                     .env
                     .open_read(&path)
@@ -746,7 +746,7 @@ impl<'db> Run<'db, '_> {
             Builtin::AssignClientPassword => {
                 let kept = self.env.hooks.as_ref().is_some_and(|h| h.keeps_own_password());
                 if kept && names_equal(&s(0), &self.env.user) {
-                    return minor("Signed in with an application token, a user's password is not set by a process.");
+                    return minor("A user signed in with an application token, or without a password, does not set their own by a process.");
                 }
                 let Some(hash) = self.env.hash_password else { return minor("Passwords cannot be set here") };
                 let min = self.tx.database().config().security.password_minimum_length;

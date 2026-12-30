@@ -110,6 +110,16 @@ impl DatabaseConfig {
                         self.name
                     )));
                 }
+                // (Whoever can change what comes back signs in as anybody.)
+                if let Some(url) = o.jwks_url.as_deref().filter(|_| o.jwks_file.is_none()) {
+                    let in_clear = !url.trim_start().to_ascii_lowercase().starts_with("https://");
+                    if in_clear && !loopback_host(url_host(url.trim_start())) {
+                        return Err(Error::Config(format!(
+                            "database {:?}: Security.OAuth.JwksUrl is not an https:// address and leads to another machine: whoever is on the way could put in keys of their own and sign in as anybody (use https://, or keep the key set in a file and name it in Security.OAuth.JwksFile)",
+                            self.name
+                        )));
+                    }
+                }
             }
         }
         Ok(())
@@ -563,10 +573,9 @@ impl ClusterConfig {
             (Some(_), false) => return Err(Error::Config("Cluster takes Secret or SecretFile, not both".into())),
             // (Read, and its length looked at, when the server starts.)
             (Some(_), true) => {}
-            (None, _) if self.secret.len() < 8 => {
-                return Err(Error::Config("Cluster.Secret must be at least 8 characters".into()));
-            }
-            (None, _) => {}
+            // (A sealed one is looked at once it is opened.)
+            (None, _) if saltydb_core::secrets::is_sealed(&self.secret) => {}
+            (None, _) => self.long_enough("Cluster.Secret must be")?,
         }
         // What the nodes send each other is the data: not in clear between
         // machines, unless that is asked for.
@@ -578,6 +587,20 @@ impl ClusterConfig {
             }
         }
         Ok(())
+    }
+
+    /// Whether the secret is as long as it has to be; `what` begins what is
+    /// said where it is not.
+    fn long_enough(&self, what: &str) -> Result<()> {
+        let least = if self.tls.is_some() { 8 } else { SECRET_WITHOUT_TLS };
+        if self.secret.chars().count() >= least {
+            return Ok(());
+        }
+        let why = match self.tls.is_some() {
+            true => "",
+            false => " where the nodes speak without TLS: whoever reaches a node's port is answered with a proof made with it, and tries short ones on a machine of their own (make one with `openssl rand -hex 32`, the same for every node)",
+        };
+        Err(Error::Config(format!("{what} at least {least} characters{why}")))
     }
 
     /// Whether a node at this address may be one of the cluster's: any
@@ -598,6 +621,9 @@ impl ClusterConfig {
     }
 }
 
+/// Characters of a cluster's secret where its nodes speak without TLS.
+const SECRET_WITHOUT_TLS: usize = 32;
+
 /// Whether a peer address (`host:port`) is this machine's own.
 fn loopback_address(address: &str) -> bool {
     let address = address.trim();
@@ -610,7 +636,7 @@ fn loopback_address(address: &str) -> bool {
 
 /// Whether a host (a name, an address, an IPv6 address in brackets or not)
 /// is this machine's own.
-fn loopback_host(host: &str) -> bool {
+pub(crate) fn loopback_host(host: &str) -> bool {
     let host = host.trim();
     let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
     host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|a| a.is_loopback())
@@ -1192,11 +1218,8 @@ impl Config {
                     .map_err(|e| Error::Config(format!("Cluster.SecretFile: cannot read {}: {e}", file.display())))?
                     .trim()
                     .to_string();
-                if c.secret.len() < 8 {
-                    return Err(Error::Config(format!(
-                        "Cluster.SecretFile: the secret in {} must be at least 8 characters",
-                        file.display()
-                    )));
+                if !saltydb_core::secrets::is_sealed(&c.secret) {
+                    c.long_enough(&format!("Cluster.SecretFile: the secret in {} must be", file.display()))?;
                 }
             }
         }
@@ -1268,6 +1291,7 @@ impl Config {
         };
         if let Some(c) = self.cluster.as_mut() {
             open("Cluster.Secret", &mut c.secret)?;
+            c.long_enough("Cluster.Secret must be")?;
         }
         if let Some(e) = self.reporting.email.as_mut() {
             open("Reporting.Email.Password", &mut e.password)?;
@@ -1448,15 +1472,19 @@ RCPT TO:<x@y>"],"From":"a@b","Server":"m"}}}"#,
         let missing = cfg.clone().read_secret_files().unwrap_err().to_string();
         assert!(missing.contains("Cluster.SecretFile") && missing.contains("cluster.secret"), "{missing}");
         std::fs::write(dir.path().join("cluster.secret"), "short\n").unwrap();
-        assert!(cfg.clone().read_secret_files().unwrap_err().to_string().contains("at least 8 characters"));
-        std::fs::write(dir.path().join("cluster.secret"), "a-secret-nobody-guesses\r\nand a note below it\n").unwrap();
+        assert!(cfg.clone().read_secret_files().unwrap_err().to_string().contains("at least 32 characters"));
+        std::fs::write(
+            dir.path().join("cluster.secret"),
+            "a-secret-nobody-guesses-however-long\r\nand a note below it\n",
+        )
+        .unwrap();
         let no_headers = cfg.clone().read_secret_files().unwrap_err().to_string();
         assert!(no_headers.contains("Reporting.Webhook.HeadersFile"), "{no_headers}");
         std::fs::write(dir.path().join("hook.json"), r#"["not", "an object"]"#).unwrap();
         assert!(cfg.clone().read_secret_files().unwrap_err().to_string().contains("not a JSON object"));
         std::fs::write(dir.path().join("hook.json"), r#"{"Authorization":"Bearer t0ken"}"#).unwrap();
         cfg.read_secret_files().unwrap();
-        assert_eq!(cfg.cluster.as_ref().unwrap().secret, "a-secret-nobody-guesses");
+        assert_eq!(cfg.cluster.as_ref().unwrap().secret, "a-secret-nobody-guesses-however-long");
         let headers = &cfg.reporting.webhook.as_ref().unwrap().headers;
         assert_eq!(headers.get("Authorization").map(String::as_str), Some("Bearer t0ken"));
         assert_eq!(headers.get("X-Kind").map(String::as_str), Some("fault"), "beside the ones written out");
@@ -1465,10 +1493,78 @@ RCPT TO:<x@y>"],"From":"a@b","Server":"m"}}}"#,
             serde_json::to_string(&Config::from_json(&cluster(r#""SecretFile":"cluster.secret","#)).unwrap()).unwrap();
         assert!(written.contains("SecretFile") && !written.contains("\"Secret\""), "{written}");
         // Given both ways, or not at all.
-        let both = Config::from_json(&cluster(r#""Secret":"0123456789abcdef","SecretFile":"cluster.secret","#));
+        let both = Config::from_json(&cluster(
+            r#""Secret":"0123456789abcdef0123456789abcdef","SecretFile":"cluster.secret","#,
+        ));
         assert!(both.is_err_and(|e| e.to_string().contains("Secret or SecretFile, not both")));
-        assert!(Config::from_json(&cluster("")).is_err_and(|e| e.to_string().contains("at least 8 characters")));
-        assert!(Config::from_json(&cluster(r#""Secret":"0123456789abcdef","#)).is_ok());
+        assert!(Config::from_json(&cluster("")).is_err_and(|e| e.to_string().contains("at least 32 characters")));
+        assert!(Config::from_json(&cluster(r#""Secret":"0123456789abcdef0123456789abcdef","#)).is_ok());
+    }
+
+    /// Without TLS the secret is 32 characters at least, however it is given:
+    /// in the file, in a file of its own or sealed; with TLS 8.
+    #[test]
+    fn a_clusters_secret_is_long_without_tls() {
+        let cluster = |secret: &str, more: &str| {
+            Config::from_json(&format!(
+                r#"{{ "Databases": [{{ "Name": "d" }}], "Cluster": {{ "NodeId": "a", "CatalogNode": "a", {secret}, {more} "Nodes": [{{ "Id": "a", "Address": "127.0.0.1:7101" }}] }} }}"#
+            ))
+        };
+        let tls = r#""Tls": { "CertificateFile": "n.pem", "KeyFile": "n.key", "CaFile": "ca.pem" },"#;
+        let short = r#""Secret": "thirty-one-characters-are-short""#;
+        let refused = cluster(short, "").unwrap_err().to_string();
+        assert!(refused.contains("at least 32 characters") && refused.contains("without TLS"), "{refused}");
+        assert!(cluster(short, r#""AllowUnencrypted": true,"#).is_err());
+        assert!(cluster(short, tls).is_ok());
+        assert!(cluster(r#""Secret": "thirty-two-characters-are-enough""#, "").is_ok());
+        let seven = cluster(r#""Secret": "seven-c""#, tls).unwrap_err().to_string();
+        assert!(seven.contains("at least 8 characters") && !seven.contains("without TLS"), "{seven}");
+        // Its own file, and a value opened after the file was read.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("s"), "thirty-one-characters-are-short\n").unwrap();
+        let of_file = |more: &str| {
+            let mut cfg = cluster(r#""SecretFile": "s""#, more).unwrap();
+            cfg.resolve_paths(dir.path());
+            cfg.read_secret_files()
+        };
+        assert!(of_file("").unwrap_err().to_string().contains("at least 32 characters") && of_file(tls).is_ok());
+        let mut opened = cluster(r#""Secret": "thirty-two-characters-are-enough""#, "").unwrap();
+        assert!(opened.open_sealed().is_ok());
+        opened.cluster.as_mut().unwrap().secret = "short, as it was sealed".into();
+        assert!(opened.open_sealed().unwrap_err().to_string().contains("at least 32 characters"));
+    }
+
+    /// The provider's keys come over https, or from this machine or a file.
+    #[test]
+    fn a_key_set_in_clear_from_another_machine_is_refused() {
+        let with = |mode: &str, keys: &str| {
+            Config::from_json(&format!(
+                r#"{{ "Databases": [{{ "Name": "d", "Security": {{ "Mode": "{mode}", "OAuth": {{ "Issuer": "i", "Audience": "a", {keys} }} }} }}] }}"#
+            ))
+        };
+        for bad in [
+            "http://id.example.org/keys",
+            "HTTP://id.example.org/keys",
+            "http://localhost@id.example.org/",
+            "id.example.org/keys",
+            " http://10.0.0.7/keys",
+        ] {
+            for mode in ["OAuth", "Mixed"] {
+                let refused = with(mode, &format!(r#""JwksUrl": "{bad}""#)).unwrap_err().to_string();
+                assert!(refused.contains("Security.OAuth.JwksUrl") && refused.contains("JwksFile"), "{refused}");
+            }
+        }
+        for good in [
+            "https://id.example.org/keys",
+            "HTTPS://id.example.org/keys",
+            "http://127.0.0.1:9/keys",
+            "http://[::1]/keys",
+            "http://localhost:8080/keys",
+        ] {
+            assert!(with("OAuth", &format!(r#""JwksUrl": "{good}""#)).is_ok(), "{good}");
+        }
+        assert!(with("Mixed", r#""JwksFile": "keys.json""#).is_ok());
+        assert!(with("Basic", r#""JwksUrl": "http://id.example.org/keys""#).is_ok(), "not used");
     }
 
     #[test]
@@ -1541,7 +1637,7 @@ RCPT TO:<x@y>"],"From":"a@b","Server":"m"}}}"#,
                 nodes.iter().enumerate().map(|(i, a)| format!(r#"{{ "Id": "n{i}", "Address": "{a}" }}"#)).collect();
             Config::from_json(&format!(
                 r#"{{ "Databases": [{{ "Name": "d" }}],
-                     "Cluster": {{ "NodeId": "n0", "CatalogNode": "n0", "Secret": "quay-secret"{more}, "Nodes": [{}] }} }}"#,
+                     "Cluster": {{ "NodeId": "n0", "CatalogNode": "n0", "Secret": "a-quay-secret-that-nobody-would-guess"{more}, "Nodes": [{}] }} }}"#,
                 nodes.join(", ")
             ))
         };
@@ -1590,7 +1686,7 @@ RCPT TO:<x@y>"],"From":"a@b","Server":"m"}}}"#,
     fn replicas_spread_over_failure_domains() {
         let cluster = |nodes: &str, replicas: u32| -> ClusterConfig {
             let cfg = Config::from_json(&format!(
-                r#"{{"Cluster":{{"NodeId":"a","CatalogNode":"a","Secret":"0123456789abcdef","Replicas":{replicas},"Nodes":[{nodes}]}},
+                r#"{{"Cluster":{{"NodeId":"a","CatalogNode":"a","Secret":"0123456789abcdef0123456789abcdef","Replicas":{replicas},"Nodes":[{nodes}]}},
                     "Databases":[{{"Name":"P","Storage":{{"DataDirectory":"x"}}}}]}}"#
             ))
             .unwrap();
@@ -1775,7 +1871,7 @@ RCPT TO:<x@y>"],"From":"a@b","Server":"m"}}}"#,
         let db = |section: &str| format!(r#"{{"Databases":[{{"Name":"d",{section}}}]}}"#);
         let cluster = |more: &str| {
             format!(
-                r#"{{"Cluster":{{"NodeId":"a","CatalogNode":"a","Secret":"0123456789abcdef",{more}"Nodes":[{{"Id":"a","Address":"127.0.0.1:1"}}]}}}}"#
+                r#"{{"Cluster":{{"NodeId":"a","CatalogNode":"a","Secret":"0123456789abcdef0123456789abcdef",{more}"Nodes":[{{"Id":"a","Address":"127.0.0.1:1"}}]}}}}"#
             )
         };
         for (text, error) in [

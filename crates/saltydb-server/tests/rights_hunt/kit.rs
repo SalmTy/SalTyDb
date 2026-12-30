@@ -139,6 +139,11 @@ pub fn note(text: &str, at: &[(&str, &str)]) -> Value {
 impl Server {
     /// Databases whose users sign in with passwords, each as `tune` has it.
     pub fn start(names: &[&str], tune: impl Fn(&mut DatabaseConfig)) -> Server {
+        Server::start_as(names, tune, |_| {})
+    }
+
+    /// [`Server::start`], the server itself as `whole` has it.
+    pub fn start_as(names: &[&str], tune: impl Fn(&mut DatabaseConfig), whole: impl FnOnce(&mut Config)) -> Server {
         let dir = tempfile::tempdir().unwrap();
         let databases = names
             .iter()
@@ -152,7 +157,9 @@ impl Server {
                 d
             })
             .collect();
-        Server::of(dir, Config { databases, ..Config::default() })
+        let mut config = Config { databases, ..Config::default() };
+        whole(&mut config);
+        Server::of(dir, config)
     }
 
     fn of(dir: tempfile::TempDir, config: Config) -> Server {
@@ -293,6 +300,18 @@ impl Server {
 
     pub fn get(&self, who: &str, path: &str) -> Answer {
         self.by(who, "GET", path, Value::Null)
+    }
+
+    /// The audit log's entries, oldest first: the user, the object and what
+    /// was done.
+    pub fn audited(&self, db: &str) -> Vec<(String, String, String)> {
+        let entries = self.registry.get(db).unwrap().audit_log(|_| true);
+        entries.into_iter().map(|e| (e.user, e.object_name, e.description)).collect()
+    }
+
+    /// The folder of a database.
+    pub fn folder(&self, db: &str) -> std::path::PathBuf {
+        self.registry.get(db).unwrap().config().storage.data_directory.clone()
     }
 
     /// The names of a collection as a user reads it.

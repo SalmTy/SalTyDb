@@ -6,14 +6,19 @@ use super::*;
 use crate::auth::Means;
 
 /// Whether an operation gives a way to sign in as a user, or says who a
-/// user is: what an administrator who acts as a user does not do with the
+/// user is or who may do what: what an administrator who acts as a user does not do with the
 /// user's rights but with their own.
 fn is_the_users_own(op: &Op) -> bool {
-    use saltydb_core::security::{is_security_attribute_cube, touches_security};
+    use saltydb_core::security::{is_security_attribute_cube, is_security_cube, touches_security};
     match op {
         Op::UpdateUser { password_hash, .. } => password_hash.is_some(),
         Op::CreateApiToken { .. } => true,
-        Op::WriteCells { cube, .. } => is_security_attribute_cube(cube),
+        // (Who may do what beside: the user may write a cube of rights or
+        // the memberships, and gave them to whoever acts.)
+        Op::WriteCells { cube, .. }
+        | Op::SandboxWrite { cube, .. }
+        | Op::IncrementCells { cube, .. }
+        | Op::ClearCube { cube } => is_security_cube(cube) || is_security_attribute_cube(cube),
         Op::AddAttribute { .. } | Op::PlaceAttribute { .. } | Op::DeleteAttribute { .. } | Op::SetAttribute { .. } => {
             touches_security(op)
         }
@@ -33,7 +38,7 @@ pub(crate) fn check_acting(model: &Model, means: Option<&Means>, ops: &[Op]) -> 
     match means.filter(|m| m.acting().is_some()) {
         Some(means) if !means.manages_security(model) => Err(Error::denied_as(
             Denial::NoAdmin,
-            "Acting as another user, only a security administrator sets their password, makes tokens for them or writes the attributes of users and groups.",
+            "Acting as another user, only a security administrator sets their password, makes tokens for them or writes the security cubes and the attributes of users and groups.",
         )),
         _ => Ok(()),
     }
@@ -57,6 +62,31 @@ pub(super) fn check_giving_up(db: &dyn Backend, svc: Option<&Services>, ops: &[O
             Err(Error::sign_in_again("A change to a user's tokens"))
         }
         _ => Ok(()),
+    }
+}
+
+/// Whether the request is of a user who has no password (a provider's token
+/// made them), signed in themselves. (Without security nobody signed in.)
+pub(crate) fn without_password(db: &Database, svc: &Services) -> bool {
+    crate::config::secured(db)
+        && svc.means.acting().is_none()
+        && db.model().user(&svc.identity.user).is_some_and(|u| u.password_hash.is_none())
+}
+
+/// Refuses a user without a password one of their own making, whatever
+/// `Security.PasswordChangeNeedsCurrent` says: they sign in elsewhere, and
+/// with a password here went on once their account there was closed (or
+/// whoever had a token of theirs did, for good). Somebody else gives them
+/// one.
+pub(super) fn first_password_is_given(db: &dyn Backend, svc: &Services, user: &str) -> R<()> {
+    let own = user.eq_ignore_ascii_case(&svc.identity.user);
+    match own && db.settings_of().is_some_and(|db| without_password(db, svc)) {
+        true => Err(Reply::error(
+            403,
+            "278",
+            "You have no password here: you sign in through your identity provider. A security administrator can give you one.",
+        )),
+        false => Ok(()),
     }
 }
 

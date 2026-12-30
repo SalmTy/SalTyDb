@@ -144,6 +144,7 @@ fn env(dir: &Path) -> ti::Env {
         user: "admin".into(),
         max_depth: 16,
         security_access: true,
+        acting: None,
         hash_password: None,
         verify_password: None,
         sandbox: None,

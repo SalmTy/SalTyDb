@@ -1134,3 +1134,80 @@ fn a_group_a_token_gives_has_the_user_who_asks_too() {
         }
     }
 }
+
+/// A token that names no issuer is nobody's: it was taken for one of the
+/// issuer configured, whatever else the key signs.
+#[test]
+fn a_token_without_an_issuer_is_refused() {
+    let authority = Authority::start();
+    let key = rsa("n1", true);
+    let all = providers();
+    let p = all.iter().find(|p| p.name == "Okta").unwrap();
+    let jwks_url = authority.publish_provider(p.issuer, p.jwks_path, std::slice::from_ref(&key.jwk));
+    let site = Site::start(SecurityMode::Mixed, oauth_for(p, jwks_url), &[GROUP]);
+    let mut claims = (p.claims)(p, &[GROUP]);
+    assert_eq!(site.who(&token(Algorithm::RS256, &key, &claims)).0, 200);
+    for none in [None, Some(Value::Null), Some(json!(""))] {
+        claims.as_object_mut().unwrap().remove("iss");
+        if let Some(none) = none {
+            claims["iss"] = none;
+        }
+        assert_eq!(site.who(&token(Algorithm::RS256, &key, &claims)).0, 401, "{claims}");
+    }
+}
+
+/// A provider's user has no password and gives themselves none, in a request
+/// of their own, in a change set or by a process they may run: they signed in
+/// with it once their account at the provider was closed. An administrator
+/// gives them one, and they change that as any user does.
+#[test]
+fn a_providers_user_makes_no_password_of_their_own() {
+    let authority = Authority::start();
+    let key = rsa("p1", true);
+    let all = providers();
+    let p = all.iter().find(|p| p.name == "Okta").unwrap();
+    let jwks_url = authority.publish_provider(p.issuer, p.jwks_path, std::slice::from_ref(&key.jwk));
+    let site = Site::start(SecurityMode::Mixed, oauth_for(p, jwks_url), &[GROUP]);
+    let theirs = token(Algorithm::RS256, &key, &(p.claims)(p, &[GROUP]));
+    let as_them = |method: &str, path: &str, body: Value| send(&site.base, &theirs, method, path, body);
+    let basic = |password: &str| {
+        let pair = format!("{}:{password}", p.signs_in_as);
+        site.who(&format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(pair))).0
+    };
+    let set = json!({ "Password": "mine-from-now-on" });
+    let own = format!("Users('{}')", p.signs_in_as);
+    for path in ["ActiveUser", own.as_str()] {
+        let r = as_them("PATCH", path, set.clone());
+        assert!(r.status == 403 && r.text.contains("no password here"), "{path}: {} {}", r.status, r.text);
+    }
+    let batch = json!({ "requests": [{ "id": "1", "atomicityGroup": "g", "method": "PATCH", "url": "ActiveUser",
+        "headers": { "Content-Type": "application/json" }, "body": set }] });
+    assert_eq!(as_them("POST", "$batch", batch).json()["responses"][0]["status"], json!(403));
+    let ok = |a: Answer| assert!(a.status < 300, "{} {}", a.status, a.text);
+    let gives = format!("AssignClientPassword('{}', 'mine-from-now-on');", p.signs_in_as);
+    ok(site.as_admin(
+        "POST",
+        "Processes",
+        json!({ "Name": "own", "HasSecurityAccess": true, "PrologProcedure": gives }),
+    ));
+    ok(site.as_admin(
+        "POST",
+        "Cubes",
+        json!({ "Name": "}ProcessSecurity", "Dimensions@odata.bind": ["Dimensions('}Processes')", "Dimensions('}Groups')"] }),
+    ));
+    ok(site.as_admin(
+        "POST",
+        concat!("Cubes('%7DProcessSecurity')/", schema_alias!(), ".UpdateCells"),
+        json!({ "Updates": [{ "Tuple": ["own", GROUP], "Value": "READ" }] }),
+    ));
+    let run = as_them("POST", concat!("Processes('own')/", schema_alias!(), ".ExecuteWithReturn"), json!({}));
+    assert_eq!(run.json()["ProcessExecuteStatusCode"], "HasMinorErrors", "{}", run.text);
+    assert_eq!((basic("mine-from-now-on"), site.who(&theirs).0), (401, 200));
+    // Given one, by whom it is theirs to give: the user is this database's own.
+    ok(site.as_admin("PATCH", &own, json!({ "Password": "given-by-the-administrator" })));
+    assert_eq!((basic("given-by-the-administrator"), site.who(&theirs).0), (200, 401));
+    let pair = format!("{}:given-by-the-administrator", p.signs_in_as);
+    let signed = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(pair));
+    ok(send(&site.base, &signed, "PATCH", "ActiveUser", set));
+    assert_eq!(basic("mine-from-now-on"), 200);
+}

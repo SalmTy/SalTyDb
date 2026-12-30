@@ -747,7 +747,7 @@ fn may_sign_in(db: &Arc<Database>, user: &saltydb_core::security::UserInfo, from
                     "the only administrator's password is older than Security.PasswordMaxAgeDays: let in"
                 );
             } else {
-                if first_sign_in_lately(db, &user.name, from, "an expired password") {
+                if first_sign_in_lately(db, &user.name, &format!("an expired password from {from}")) {
                     let n = cfg.password_max_age_days;
                     db.audit_event(
                         &user.name,
@@ -955,10 +955,24 @@ pub(crate) fn same_text(a: &str, b: &str) -> bool {
     a.as_bytes().ct_eq(b.as_bytes()).into()
 }
 
+/// The keys as they were fetched, and when (milliseconds since the Unix
+/// epoch).
+struct Kept {
+    set: jsonwebtoken::jwk::JwkSet,
+    at: u64,
+}
+
+impl Kept {
+    fn older_than(&self, age: Duration) -> bool {
+        // (Also where the clock was put back.)
+        u128::from(epoch_ms().abs_diff(self.at)) >= age.as_millis()
+    }
+}
+
 /// JSON Web Key Set cache for bearer tokens.
 #[derive(Default)]
 pub struct Jwks {
-    keys: RwLock<Option<jsonwebtoken::jwk::JwkSet>>,
+    keys: RwLock<Option<Kept>>,
     /// When the keys were last fetched because a token named a key that is
     /// not among them.
     refetched: Mutex<Option<Instant>>,
@@ -987,18 +1001,47 @@ const JWKS_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 /// The pause before that second try.
 const JWKS_FETCH_PAUSE: Duration = Duration::from_millis(250);
 
+/// Keys are fetched anew once they are this old, and taken no more a day
+/// after they were fetched: a provider that takes a key back (it was stolen)
+/// says so by leaving it out. (They were kept until a token named a key
+/// that was not among them.) Between the two they are taken while the
+/// provider does not answer.
+const JWKS_FRESH: Duration = Duration::from_secs(12 * 3600);
+const JWKS_LAST: Duration = Duration::from_secs(24 * 3600);
+
 impl Jwks {
+    /// The keys, fetched where there are none, where they are old, or where a
+    /// token names one that is not among them (`force`).
     fn load(&self, cfg: &crate::config::OAuthConfig, force: bool) -> Result<jsonwebtoken::jwk::JwkSet, String> {
+        let mut kept = None;
         if let Some(k) = self.keys.read().as_ref() {
-            if !force {
-                return Ok(k.clone());
+            if !k.older_than(JWKS_FRESH) {
+                if !force {
+                    return Ok(k.set.clone());
+                }
+                let mut last = self.refetched.lock();
+                if last.is_some_and(|t| t.elapsed() < JWKS_REFETCH_EVERY) {
+                    return Ok(k.set.clone());
+                }
+                *last = Some(Instant::now());
+            } else if !k.older_than(JWKS_LAST) {
+                kept = Some(k.set.clone());
             }
-            let mut last = self.refetched.lock();
-            if last.is_some_and(|t| t.elapsed() < JWKS_REFETCH_EVERY) {
-                return Ok(k.clone());
-            }
-            *last = Some(Instant::now());
         }
+        match (self.fetched(cfg), kept) {
+            (Err(why), Some(kept)) => {
+                tracing::warn!(
+                    error = why,
+                    "the identity provider's keys could not be fetched anew: those of before are taken, a day at most"
+                );
+                Ok(kept)
+            }
+            (fetched, _) => fetched,
+        }
+    }
+
+    /// Fetches the keys and keeps them, not at once again after a failure.
+    fn fetched(&self, cfg: &crate::config::OAuthConfig) -> Result<jsonwebtoken::jwk::JwkSet, String> {
         // A provider that does not answer is not asked again with every
         // token sent meanwhile (each such request waited for it, on a
         // thread of its own; security L7). (A file is read every time.)
@@ -1017,7 +1060,7 @@ impl Jwks {
             (Instant::now(), why.clone(), wait)
         });
         let set = fetched?;
-        *self.keys.write() = Some(set.clone());
+        *self.keys.write() = Some(Kept { set: set.clone(), at: epoch_ms() });
         Ok(set)
     }
 
@@ -1141,7 +1184,7 @@ pub fn authenticate(
             Err(reply) => {
                 if reply.status == 403 {
                     let target = headers.get(crate::compat::IMPERSONATE_HEADER).and_then(|v| v.to_str().ok());
-                    audit_refusal(db, &caller.user, "act as", target.unwrap_or_default().trim());
+                    audit_refusal(db, &caller.user, None, "act as", target.unwrap_or_default().trim());
                 }
                 return Outcome::Denied(reply);
             }
@@ -1191,8 +1234,11 @@ pub fn authenticate(
             };
             // A sign-in is a new session (a session's later requests, and a
             // token's, are not sign-ins of their own).
-            if opened && first_sign_in_lately(db, &identity.user, &from, how) {
-                db.audit_event(&identity.user, "User", &identity.user, format!("Signed in with {how} from {from}"));
+            // (By the administrator's credential, where one acts as the user.)
+            let by = means.acting();
+            let how = saltydb_core::audit::said_by(format!("Signed in with {how} from {from}"), &identity.user, by);
+            if opened && first_sign_in_lately(db, &identity.user, &how) {
+                db.audit_event(&identity.user, "User", &identity.user, how);
             }
             Outcome::Allowed { identity, means, new_session }
         }
@@ -1348,7 +1394,8 @@ static DENIALS: std::sync::LazyLock<Mutex<Refusals>> = std::sync::LazyLock::new(
 
 /// Writes a refused request (`403`) to the audit log: who, what was asked
 /// (the method and the path, or what was asked for otherwise) and of what.
-pub fn audit_refusal(db: &Database, user: &str, method: &str, path: &str) {
+/// `by`: the administrator who acts as the user, if one does.
+pub fn audit_refusal(db: &Database, user: &str, by: Option<&str>, method: &str, path: &str) {
     let place = db.config().storage.data_directory.to_string_lossy().into_owned();
     let (written, before) = DENIALS.lock().refused(&place, NameKey::new(user).as_str(), Instant::now());
     for (who, more) in before {
@@ -1356,7 +1403,8 @@ pub fn audit_refusal(db: &Database, user: &str, method: &str, path: &str) {
     }
     if written {
         let path = path.trim_start_matches('/');
-        db.audit_event(user, "Request", path, format!("Refused: {method} {path}"));
+        let said = saltydb_core::audit::said_by(format!("Refused: {method} {path}"), user, by);
+        db.audit_event(user, "Request", path, said);
     }
 }
 
@@ -1364,14 +1412,14 @@ pub fn audit_refusal(db: &Database, user: &str, method: &str, path: &str) {
 /// means, in five minutes. A client that sends its password with every
 /// request and keeps no cookie opens a session each time: each was a line
 /// of the audit log (a thousand requests a second, 13 GB a day).
-fn first_sign_in_lately(db: &Database, user: &str, from: &str, how: &str) -> bool {
-    type Key = (String, NameKey, String, String);
+fn first_sign_in_lately(db: &Database, user: &str, how: &str) -> bool {
+    type Key = (String, NameKey, String);
     static RECENT: std::sync::LazyLock<Mutex<HashMap<Key, Instant>>> = std::sync::LazyLock::new(Default::default);
     const AGAIN_AFTER: Duration = Duration::from_secs(300);
     let now = Instant::now();
     // (By the database's folder: two databases of one name are not one.)
     let place = db.config().storage.data_directory.to_string_lossy().into_owned();
-    let key = (place, NameKey::new(user), from.to_string(), how.to_string());
+    let key = (place, NameKey::new(user), how.to_string());
     let mut recent = RECENT.lock();
     if recent.len() > 10_000 {
         recent.retain(|_, at| now.duration_since(*at) < AGAIN_AFTER);
@@ -1497,6 +1545,9 @@ fn basic(db: &Arc<Database>, value: &str, peer: Option<std::net::IpAddr>) -> Opt
         Some(u) => {
             if !u.enabled {
                 spend_a_check(password);
+                // (Held off as any name is: one never held off was a
+                // disabled user's.)
+                guessed_wrong(who);
                 return None;
             }
             let verified = match u.password_hash.as_deref() {
@@ -1638,6 +1689,8 @@ fn bearer(db: &Arc<Database>, jwks: &Jwks, token: &str) -> Option<(Identity, Mea
     };
     let mut validation = jsonwebtoken::Validation::new(header.alg);
     validation.set_issuer(&[cfg.issuer.as_str()]);
+    // (One that names no issuer was taken for this one's.)
+    validation.set_required_spec_claims(&["exp", "iss"]);
     validation.leeway = TOKEN_LEEWAY;
     // (A token that is not valid yet is not taken before its time.)
     validation.validate_nbf = true;
@@ -1988,6 +2041,34 @@ mod tests {
             assert!(jwks.load(&cfg, false).is_err());
             assert!(jwks.failed.lock().as_ref().is_some_and(|(at, ..)| *at > earlier), "asked again after a while");
         }
+    }
+
+    /// Keys are fetched anew once half a day old, whatever the tokens name: one
+    /// the provider took back is taken no more. While the provider does not
+    /// answer those of before are, and none a day after they were fetched.
+    #[test]
+    fn keys_are_fetched_anew_as_they_age() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("jwks.json");
+        let cfg = crate::config::OAuthConfig { jwks_file: Some(file.clone()), ..Default::default() };
+        let set = |kid: &str| format!(r#"{{"keys":[{{"kty":"oct","kid":"{kid}","k":"c2VjcmV0"}}]}}"#);
+        let jwks = Jwks::default();
+        let hours = |h: u64| jwks.keys.write().as_mut().unwrap().at = epoch_ms() - h * 3_600_000 - 1;
+        let has = |kid: &str| jwks.load(&cfg, false).is_ok_and(|s| s.find(kid).is_some());
+        std::fs::write(&file, set("stolen")).unwrap();
+        assert!(has("stolen"));
+        std::fs::write(&file, set("next")).unwrap();
+        hours(11);
+        assert!(has("stolen"), "not fetched with every token");
+        hours(12);
+        assert!(!has("stolen") && has("next"), "taken back, and taken still");
+        std::fs::remove_file(&file).unwrap();
+        hours(23);
+        assert!(has("next"), "the provider does not answer for a while");
+        hours(24);
+        assert!(!has("next"), "a day later nothing says that they are good");
+        std::fs::write(&file, set("next")).unwrap();
+        assert!(has("next"));
     }
 
     /// A key set's address on this machine that gives `answers` in turn to

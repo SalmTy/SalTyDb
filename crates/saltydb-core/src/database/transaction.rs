@@ -967,6 +967,8 @@ impl Transaction<'_> {
                 let clears: Vec<Op> = cleared.iter().map(|c| Op::ClearCube { cube: c.name().to_string() }).collect();
                 written.extend(cleared.iter().cloned());
                 Cube::in_lock_order(&mut written);
+                let entries =
+                    audited::entries_of_cells(db, &self.model, &self.ops, &written, &cleared, [&streamed, &added]);
                 // Logged and applied under the written cubes' commit locks:
                 // snapshots see all of the transaction or none of it.
                 let paused = Cube::lock_writers(&written);
@@ -1065,9 +1067,12 @@ impl Transaction<'_> {
                 db.notify_catalog();
                 // On disk before it is acknowledged, with the locks released.
                 db.wal.wait_durable(lsn)?;
+                let mut entries = entries;
                 if views {
-                    audit_model_changes(db, &self.ops, now);
+                    let views = self.ops.iter().filter(|o| o.leaves_cells());
+                    entries.extend(audited::entries(db, views, &self.model));
                 }
+                audited::write(db, entries, now);
                 return match failed {
                     Some(e) => Err(e),
                     None => Ok(lsn),
@@ -1304,10 +1309,11 @@ impl Transaction<'_> {
         };
         drop(applying);
         drop(paused);
+        let entries = audited::entries(db, &self.ops, &db.model());
         drop(gate);
         db.notify_catalog();
         db.wal.wait_durable(lsn)?;
-        audit_model_changes(db, &self.ops, now);
+        audited::write(db, entries, now);
         super::report_left_out(left_out.take());
         Ok(lsn)
     }
@@ -1320,25 +1326,6 @@ pub(super) fn chunks<I: Iterator>(mut items: I, size: usize) -> impl Iterator<It
         let part: Vec<I::Item> = items.by_ref().take(size).collect();
         (!part.is_empty()).then_some(part)
     })
-}
-
-/// The audit log's entries of a committed model change (`Engine.AuditLog`).
-fn audit_model_changes(db: &Database, ops: &[Op], now: u64) {
-    if !db.config.engine.audit_log {
-        return;
-    }
-    let user = crate::audit::actor();
-    db.audit.append(grouped_ops(ops).into_iter().map(|(object_type, object_name, description)| {
-        crate::audit::AuditEntry {
-            id: 0,
-            time: now,
-            user: user.clone(),
-            description,
-            object_type: object_type.to_string(),
-            object_name,
-            hash: String::new(),
-        }
-    }));
 }
 
 /// Commits that staged their operations again as a model change does
@@ -1959,182 +1946,6 @@ impl Drop for Transaction<'_> {
     }
 }
 
-/// A change's description with what it names (in quotes) left out: changes
-/// of one kind to one object read the same.
-fn kind_of(description: &str) -> String {
-    let mut out = String::with_capacity(description.len());
-    let mut quoted = false;
-    for ch in description.chars() {
-        if ch == '\'' {
-            quoted = !quoted;
-            out.push(ch);
-        } else if !quoted {
-            out.push(ch);
-        }
-    }
-    out
-}
-
-/// A transaction's audit entries, the changes of one kind to one object as
-/// one entry: "Element 'a' added, and 199 more of the same kind". (A
-/// process building a dimension of 100,000 elements wrote 200,000 entries,
-/// each written out and hashed: 3.4 times the time the build took without
-/// the log.)
-#[cfg(test)]
-fn grouped(entries: impl Iterator<Item = (&'static str, String, String)>) -> Vec<(&'static str, String, String)> {
-    let mut groups = Groups::default();
-    for entry in entries {
-        groups.add(entry);
-    }
-    groups.entries()
-}
-
-/// The audit entries of a transaction's operations, grouped (see
-/// `grouped`). The operations a large build is made of (elements, edges,
-/// attributes of a dimension) are counted by their kind and dimension
-/// without being written out: only the first of each group is. (Written
-/// out each, a dimension of 200,000 elements took a quarter longer to
-/// build.)
-fn grouped_ops(ops: &[Op]) -> Vec<(&'static str, String, String)> {
-    let mut groups = Groups::default();
-    // The group of a kind of operation on a dimension, once known.
-    let mut known: std::collections::HashMap<(u8, &str), usize> = std::collections::HashMap::new();
-    for op in ops {
-        let quick = match op {
-            Op::AddElement { dimension, .. } => Some((0, dimension.as_str())),
-            Op::DeleteElement { dimension, .. } | Op::DetachElement { dimension, .. } => Some((1, dimension.as_str())),
-            Op::AddEdge { dimension, .. } => Some((2, dimension.as_str())),
-            Op::DeleteEdge { dimension, .. } => Some((3, dimension.as_str())),
-            Op::AddAttribute { dimension, .. } => Some((4, dimension.as_str())),
-            Op::DeleteAttribute { dimension, .. } => Some((5, dimension.as_str())),
-            _ => None,
-        };
-        if let Some(&group) = quick.and_then(|q| known.get(&q)) {
-            groups.out[group].4 += 1;
-            continue;
-        }
-        let Some(entry) = audit_of(op) else { continue };
-        let group = groups.add(entry);
-        if let Some(q) = quick {
-            known.insert(q, group);
-        }
-    }
-    groups.entries()
-}
-
-/// Audit entries by object and kind, wherever they come in the transaction
-/// (a dimension built adds an element, then its edge, then the next
-/// element), in the order each group was first seen.
-#[derive(Default)]
-struct Groups {
-    out: Vec<(&'static str, String, String, String, usize)>,
-    at: std::collections::HashMap<(&'static str, String, String), usize>,
-}
-
-impl Groups {
-    /// Counts an entry in its group, which is returned.
-    fn add(&mut self, (object_type, object_name, description): (&'static str, String, String)) -> usize {
-        let kind = kind_of(&description);
-        match self.at.entry((object_type, object_name.clone(), kind.clone())) {
-            std::collections::hash_map::Entry::Occupied(e) => {
-                self.out[*e.get()].4 += 1;
-                *e.get()
-            }
-            std::collections::hash_map::Entry::Vacant(e) => {
-                e.insert(self.out.len());
-                self.out.push((object_type, object_name, description, kind, 1));
-                self.out.len() - 1
-            }
-        }
-    }
-
-    fn entries(self) -> Vec<(&'static str, String, String)> {
-        self.out
-            .into_iter()
-            .map(|(t, n, d, _, count)| match count {
-                1 => (t, n, d),
-                _ => (t, n, format!("{d}, and {} more of the same kind", count - 1)),
-            })
-            .collect()
-    }
-}
-
-/// What the audit log says of a model change: the object's type, its name
-/// and what was done.
-pub(super) fn audit_of(op: &Op) -> Option<(&'static str, String, String)> {
-    Some(match op {
-        Op::CreateDimension { name } | Op::CreateEmptyDimension { name } => {
-            ("Dimension", name.clone(), "Dimension created".into())
-        }
-        Op::DeleteDimension { name } => ("Dimension", name.clone(), "Dimension deleted".into()),
-        Op::CreateHierarchy { dimension, name } => {
-            ("Hierarchy", format!("{dimension}:{name}"), "Hierarchy created".into())
-        }
-        Op::DeleteHierarchy { dimension, name } => {
-            ("Hierarchy", format!("{dimension}:{name}"), "Hierarchy deleted".into())
-        }
-        Op::ReplaceHierarchy { dimension, hierarchy, .. } => {
-            ("Hierarchy", format!("{dimension}:{hierarchy}"), "Hierarchy replaced".into())
-        }
-        Op::AddElement { dimension, name, .. } => ("Dimension", dimension.clone(), format!("Element '{name}' added")),
-        Op::DeleteElement { dimension, name, .. } | Op::DetachElement { dimension, name, .. } => {
-            ("Dimension", dimension.clone(), format!("Element '{name}' deleted"))
-        }
-        Op::AddEdge { dimension, parent, child, .. } => {
-            ("Dimension", dimension.clone(), format!("'{child}' added to '{parent}'"))
-        }
-        Op::DeleteEdge { dimension, parent, child, .. } => {
-            ("Dimension", dimension.clone(), format!("'{child}' removed from '{parent}'"))
-        }
-        Op::AddAttribute { dimension, name, .. } => {
-            ("Dimension", dimension.clone(), format!("Attribute '{name}' added"))
-        }
-        Op::DeleteAttribute { dimension, name } => {
-            ("Dimension", dimension.clone(), format!("Attribute '{name}' deleted"))
-        }
-        Op::CreateSubset { dimension, hierarchy, name, .. } => {
-            ("Subset", format!("{dimension}:{hierarchy}:{name}"), "Subset saved".into())
-        }
-        Op::DeleteSubset { dimension, hierarchy, name } => {
-            ("Subset", format!("{dimension}:{hierarchy}:{name}"), "Subset deleted".into())
-        }
-        Op::AddSubsetElements { dimension, hierarchy, name, .. }
-        | Op::RemoveSubsetElements { dimension, hierarchy, name, .. }
-        | Op::SetSubsetAll { dimension, hierarchy, name } => {
-            ("Subset", format!("{dimension}:{hierarchy}:{name}"), "Subset saved".into())
-        }
-        Op::CreateCube { name, .. } => ("Cube", name.clone(), "Cube created".into()),
-        Op::DeleteCube { name } => ("Cube", name.clone(), "Cube deleted".into()),
-        Op::SetRules { cube, rules } => {
-            ("Cube", cube.clone(), if rules.is_some() { "Rules saved".into() } else { "Rules deleted".into() })
-        }
-        Op::CreateView { cube, view } => ("View", format!("{cube}:{}", view.name), "View saved".into()),
-        Op::DeleteView { cube, name } => ("View", format!("{cube}:{name}"), "View deleted".into()),
-        Op::PatchView { cube, name, .. } => ("View", format!("{cube}:{name}"), "View saved".into()),
-        Op::SetProcess { process } => ("Process", process.name.clone(), "Process saved".into()),
-        Op::PatchProcess { name, .. } => ("Process", name.clone(), "Process saved".into()),
-        Op::DeleteProcess { name } => ("Process", name.clone(), "Process deleted".into()),
-        Op::SetChore { chore } => ("Chore", chore.name.clone(), "Chore saved".into()),
-        Op::PatchChore { name, .. } => ("Chore", name.clone(), "Chore saved".into()),
-        Op::DeleteChore { name } => ("Chore", name.clone(), "Chore deleted".into()),
-        Op::CreateUser { name, .. } => ("User", name.clone(), "User created".into()),
-        Op::UpdateUser { name, password_hash, .. } => (
-            "User",
-            name.clone(),
-            if password_hash.is_some() { "Password changed".into() } else { "User changed".into() },
-        ),
-        Op::DeleteUser { name } => ("User", name.clone(), "User deleted".into()),
-        Op::CreateApiToken { user, token } => {
-            ("User", user.clone(), format!("Application token '{}' created", token.name))
-        }
-        Op::DeleteApiToken { user, id } => ("User", user.clone(), format!("Application token {id} revoked")),
-        Op::SetUserGroups { user, groups } => ("User", user.clone(), format!("Groups set to {}", groups.join(", "))),
-        Op::CreateGroup { name } => ("Group", name.clone(), "Group created".into()),
-        Op::DeleteGroup { name } => ("Group", name.clone(), "Group deleted".into()),
-        _ => return None,
-    })
-}
-
 /// A cell change as a write-ahead log record holds it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LoggedChange {
@@ -2247,70 +2058,3 @@ pub(super) const COMMIT_PART_CELLS: usize = 1 << 16;
 /// A transaction that wrote this many cells was a load: the cubes it wrote
 /// are tidied when it commits (see [`Cube::settle`]).
 pub(super) const SETTLE_CELLS: usize = 1 << 14;
-
-#[cfg(test)]
-mod audit_grouping_tests {
-    use super::*;
-
-    /// A transaction's changes of one kind to one object are one audit
-    /// entry, however they interleave; other changes keep their own.
-    #[test]
-    fn like_changes_are_one_entry() {
-        let e = |t: &'static str, n: &str, d: &str| (t, n.to_string(), d.to_string());
-        let got = grouped(
-            vec![
-                e("Dimension", "Quay", "Element 'a' added"),
-                e("Dimension", "Quay", "Edge 'T' -> 'a' added"),
-                e("Dimension", "Quay", "Element 'b' added"),
-                e("Dimension", "Quay", "Edge 'T' -> 'b' added"),
-                e("Dimension", "Dock", "Element 'c' added"),
-                e("Cube", "Ledger", "Cube created"),
-            ]
-            .into_iter(),
-        );
-        let descriptions: Vec<&str> = got.iter().map(|(_, _, d)| d.as_str()).collect();
-        assert_eq!(
-            descriptions,
-            [
-                "Element 'a' added, and 1 more of the same kind",
-                "Edge 'T' -> 'a' added, and 1 more of the same kind",
-                "Element 'c' added",
-                "Cube created",
-            ]
-        );
-    }
-
-    /// Counting a build's operations by kind gives what writing each out
-    /// and grouping the entries gives.
-    #[test]
-    fn operations_are_grouped_as_their_entries_are() {
-        let element = |dimension: &str, name: &str| Op::AddElement {
-            dimension: dimension.into(),
-            hierarchy: String::new(),
-            name: name.into(),
-            element_type: crate::ElementType::Numeric,
-        };
-        let edge = |dimension: &str, child: &str| Op::AddEdge {
-            dimension: dimension.into(),
-            hierarchy: String::new(),
-            parent: "T".into(),
-            child: child.into(),
-            weight: 1.0,
-        };
-        let ops = vec![
-            Op::CreateDimension { name: "Quay".into() },
-            element("Quay", "a"),
-            edge("Quay", "a"),
-            Op::CreateDimension { name: "Dock".into() },
-            element("Dock", "c"),
-            element("Quay", "b"),
-            edge("Quay", "b"),
-            Op::CreateCube { name: "Ledger".into(), dimensions: vec!["Quay".into(), "Dock".into()] },
-            edge("Dock", "c"),
-            element("Quay", "d"),
-        ];
-        let counted = grouped_ops(&ops);
-        assert_eq!(counted, grouped(ops.iter().filter_map(audit_of)));
-        assert!(counted.iter().any(|(_, n, d)| n == "Quay" && d == "Element 'a' added, and 2 more of the same kind"));
-    }
-}

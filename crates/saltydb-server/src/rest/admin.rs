@@ -149,6 +149,16 @@ pub(super) fn forget_user(db: &mut dyn Backend, svc: &Services, body: &Value) ->
     if database.model().user(name).is_some() {
         return Err(bad_request(format!("'{name}' is a user: delete the user first")));
     }
+    // (The event log is the whole server's.)
+    for other in svc.config.databases.iter().filter(|d| NameKey::new(&d.name) != NameKey::new(database.name())) {
+        let there = (svc.resolve)(&other.name)?;
+        if there.model().user(name).is_some() {
+            return Err(bad_request(format!(
+                "'{name}' is a user of the database '{}' of this server, whose event log they share: it is not forgotten while they are",
+                other.name
+            )));
+        }
+    }
     let stand_in = format!("erased-{}", crate::auth::random_id(10, b"0123456789abcdef"));
     let key = NameKey::new(name);
     let is = |n: &str| NameKey::new(n) == key;

@@ -216,7 +216,7 @@ fn what_the_folder_has_of_the_lost_comes_after_what_the_catalogs_have() {
 /// So does one that lacks a database.
 #[test]
 fn another_node_that_is_silent_is_seen_to_first() {
-    let c = Cluster::new(super::tests::handshake_config("a", "a-secret-nobody-guesses"));
+    let c = Cluster::new(super::tests::handshake_config("a", "a-secret-nobody-guesses-however-long"));
     let of = |nodes: u64| ClusterMembership {
         cluster: 1,
         next: nodes + 1,
@@ -252,7 +252,7 @@ fn another_node_that_is_silent_is_seen_to_first() {
 /// their groups.
 #[test]
 fn a_node_is_named_by_the_number_a_group_counts() {
-    let c = Cluster::new(super::tests::handshake_config("a", "a-secret-nobody-guesses"));
+    let c = Cluster::new(super::tests::handshake_config("a", "a-secret-nobody-guesses-however-long"));
     let named = |id: NodeId, name: &str| MemberNode { id, name: name.into(), address: String::new() };
     let m = ClusterMembership {
         cluster: 1,
@@ -283,7 +283,7 @@ fn a_node_is_named_by_the_number_a_group_counts() {
 /// copy may lack the last changes, and nowhere else.
 #[test]
 fn the_sentence_says_what_is_risked() {
-    let c = Cluster::new(super::tests::handshake_config("a", "a-secret-nobody-guesses"));
+    let c = Cluster::new(super::tests::handshake_config("a", "a-secret-nobody-guesses-however-long"));
     let l = Lost { id: 2, name: "b".into() };
     let (short, long) = sentences("b");
     let of = |doubt| {

@@ -157,7 +157,7 @@ pub(crate) fn open(
     let name = var_text(vars, program, "DatasourceNameForServer");
     match kind.as_str() {
         "ASCII" | "CHARACTERDELIMITED" => {
-            let path = env.resolve(&name).map_err(|_| format!("Unable to open data source \"{name}\"."))?;
+            let path = env.resolve_file(&name).map_err(|_| format!("Unable to open data source \"{name}\"."))?;
             // Read a line at a time: the process holds one record of the
             // file, whatever its size.
             let file =

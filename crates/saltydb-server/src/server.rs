@@ -821,27 +821,6 @@ impl Work {
     }
 }
 
-/// Whether a request that changes something comes from a page of another
-/// site: it names an `Origin` that is neither the address it was sent to
-/// (`Host`) nor one the configuration allows. Programs send no `Origin`;
-/// browsers send one with every request that is not a plain read.
-fn cross_site(method: &str, headers: &HeaderMap, allowed: &[String]) -> bool {
-    if matches!(method, "GET" | "HEAD" | "OPTIONS") {
-        return false;
-    }
-    let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else { return false };
-    let origin = origin.trim().trim_end_matches('/').to_ascii_lowercase();
-    if allowed.contains(&origin) {
-        return false;
-    }
-    // (`null`, a page without an origin of its own, is no site of ours.)
-    let Some((_, authority)) = origin.split_once("://") else { return true };
-    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or_default().trim().to_ascii_lowercase();
-    // (A default port is left out by one and written by the other.)
-    let bare = |a: &str| a.trim_end_matches(":80").trim_end_matches(":443").to_string();
-    host.is_empty() || bare(authority) != bare(&host)
-}
-
 /// Answers a request. Over HTTPS every answer says to come back over HTTPS
 /// only, for a year (`Strict-Transport-Security`: a browser that was sent
 /// to the server in the clear once is not sent there in the clear again).
@@ -895,7 +874,7 @@ async fn respond(
     // A page of another site may not change anything here in its visitor's
     // name (a browser sends the visitor's session, or reaches a server
     // without security at all, with whatever a page asks it to send).
-    if cross_site(method, headers, &registry.allowed_origins) {
+    if origin::cross_site(method, headers, &registry.allowed_origins) {
         let refused = Reply::error(403, "278", "A request from a page of another site (its Origin) is refused.");
         return discarding(body, response_of(refused)).await;
     }
@@ -907,6 +886,14 @@ async fn respond(
                 discarding(body, response_of(missing)).await
             }
             Some((hosted, resource)) => {
+                // Where nobody signs in, a page must not pass for this server
+                // by a name of its own.
+                let open_to_all = registry.config.server.allow_unauthenticated_access;
+                if !open_to_all && !crate::config::secured(&hosted.db) {
+                    if let Some(host) = origin::another_name(head, &registry.config.server) {
+                        return discarding(body, response_of(origin::not_ours(&host))).await;
+                    }
+                }
                 // (Before who asks is looked at: the users of a database that
                 // is not there yet are those of an empty one.)
                 if registry.closed(hosted).is_some() {
@@ -929,7 +916,7 @@ async fn respond(
                 let (body, upload) = match crate::contents::prepare_upload(&hosted.db, &identity, method, resource) {
                     Some(Err(reply)) => {
                         if reply.denied {
-                            crate::auth::audit_refusal(&hosted.db, &identity.user, method, resource);
+                            crate::auth::audit_refusal(&hosted.db, &identity.user, means.acting(), method, resource);
                         }
                         return discarding(body, response_of(reply)).await;
                     }
@@ -2319,6 +2306,7 @@ impl AsyncJobs {
 }
 
 mod bodies;
+mod origin;
 mod plain;
 
 #[cfg(test)]

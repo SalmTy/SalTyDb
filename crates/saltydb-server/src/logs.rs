@@ -151,7 +151,7 @@ fn is_message_log_function(s: &Segment) -> bool {
 /// database, or of its only one. The event log and the loggers are the
 /// server's, not a database's (security L3): an operator of another
 /// database reads the log's lines about that database, and sets nothing.
-fn runs_the_server(svc: &crate::rest::Services) -> bool {
+pub(crate) fn runs_the_server(svc: &crate::rest::Services) -> bool {
     let cfg = &svc.config;
     cfg.databases.len() <= 1 || cfg.default_database().eq_ignore_ascii_case(&svc.database)
 }
@@ -175,7 +175,7 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
         if method == "PATCH" && !crate::rest::signed_in_lately(&*db, svc) {
             return Err(saltydb_core::Error::sign_in_again("A change to the loggers").into());
         }
-        return loggers(method, segs, body, prefix, opts);
+        return loggers(&*db, svc, method, segs, body, prefix, opts);
     }
     if method != "GET" || segs.len() != 1 {
         return Err(Reply::not_allowed(method));
@@ -557,7 +557,22 @@ fn logger_json(name: &str) -> Value {
     json!({ "Name": name, "Level": level_name(level) })
 }
 
-fn loggers(method: &str, segs: &[Segment], body: &[u8], prefix: &str, opts: &QueryOptions) -> R<Reply> {
+fn loggers(
+    db: &dyn Backend,
+    svc: &crate::rest::Services,
+    method: &str,
+    segs: &[Segment],
+    body: &[u8],
+    prefix: &str,
+    opts: &QueryOptions,
+) -> R<Reply> {
+    // (In the audit log, which no logger reaches: what the event log leaves
+    // out from then on, it leaves out by somebody's word.)
+    let changed = |name: &str, level: &str| {
+        if let Some(db) = db.settings_of() {
+            db.audit_event(&svc.identity.user, "Logger", name, format!("Level set to {}", level_name(level)));
+        }
+    };
     match (method, segs) {
         ("GET", [s]) if s.key.is_none() => {
             let all: Vec<Map<String, Value>> = LOGGERS
@@ -581,7 +596,7 @@ fn loggers(method: &str, segs: &[Segment], body: &[u8], prefix: &str, opts: &Que
             Ok(Reply::json(200, v))
         }
         ("PATCH", [s]) if switch_of(s.key_text().unwrap_or_default()).is_some() => {
-            let (_, switch) = switch_of(s.key_text().unwrap_or_default()).expect("matched above");
+            let (name, switch) = switch_of(s.key_text().unwrap_or_default()).expect("matched above");
             let level = level_sent(&crate::rest::parse_body(body)?)?;
             saltydb_core::diagnostics::set(switch, level == "debug" || level == "trace");
             // (Its lines reach the event log whatever its other levels.)
@@ -589,6 +604,7 @@ fn loggers(method: &str, segs: &[Segment], body: &[u8], prefix: &str, opts: &Que
                 let levels = LEVELS.lock().unwrap_or_else(|e| e.into_inner());
                 (log.set_filter)(&filter_of(&levels, &log.base)).map_err(bad_request)?;
             }
+            changed(name, level);
             Ok(Reply::no_content())
         }
         ("PATCH", [s]) => {
@@ -606,6 +622,7 @@ fn loggers(method: &str, segs: &[Segment], body: &[u8], prefix: &str, opts: &Que
                 filter_of(&levels, &log.base)
             };
             (log.set_filter)(&filter).map_err(bad_request)?;
+            changed(name, level);
             Ok(Reply::no_content())
         }
         _ => Err(Reply::not_allowed(method)),

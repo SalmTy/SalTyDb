@@ -5,7 +5,7 @@
     { "Name": "SalTyDB", "Storage": { "DataDirectory": "/var/lib/saltydb/data" } }
   ],
   "Cluster": {
-    "NodeId": "a", "CatalogNode": "a", "Secret": "docker-test-cluster",
+    "NodeId": "a", "CatalogNode": "a", "Secret": "docker-test-cluster-of-this-machine-only",
     "AllowUnencrypted": true,
     "Listen": "0.0.0.0:7101",
     "Nodes": [ { "Id": "a", "Address": "node-a:7101" },

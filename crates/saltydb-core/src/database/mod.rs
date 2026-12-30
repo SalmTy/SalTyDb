@@ -429,6 +429,7 @@ impl ReadPin {
 }
 
 mod apply;
+mod audited;
 mod changes;
 mod decisions;
 pub(crate) use decisions::Decisions;
@@ -474,6 +475,9 @@ pub struct Database {
     last_image_bytes: AtomicU64,
     /// Held until the database is shut down or dropped (see `lock_directory`).
     lock: Mutex<Option<fs::File>>,
+    /// Keeps processes from the files of the data folder that are the
+    /// database's.
+    _own_files: crate::own_files::Held,
     /// The files of spilled cells the log refers to, with the LSN of the
     /// record that does: removed once a checkpoint covers it.
     spills: Mutex<Vec<(u64, PathBuf)>>,
@@ -517,7 +521,7 @@ pub struct Database {
 }
 
 /// The name of the file that is locked while a database is open.
-const LOCK_FILE: &str = "database.lock";
+pub(crate) const LOCK_FILE: &str = "database.lock";
 
 /// Locks a data directory for this opening of it: two at once (a second
 /// server started on the same folder) wrote one log, and each the other's
@@ -708,6 +712,7 @@ impl Database {
         let dir = config.storage.data_directory.clone();
         fs::create_dir_all(&dir)?;
         let lock = lock_directory(&dir)?;
+        let own_files = crate::own_files::hold(&dir);
         checkpoint::remove_temp_files(&dir, backup::STAGING_PREFIX);
         let cache_limit = config.engine.consolidation_cache_entries;
         let shards = Shards::new(&config);
@@ -885,6 +890,7 @@ impl Database {
             shards,
             checkpoint_lock: Mutex::new(()),
             backup_lock: Mutex::new(()),
+            _own_files: own_files,
             last_image_bytes: AtomicU64::new(image_bytes),
             spills: Mutex::new(spills),
             run_ids: AtomicU64::new(checkpoint::next_run_id(&dir)),
@@ -932,7 +938,7 @@ impl Database {
                 id: 0,
                 time: now_ms(),
                 user: user.to_string(),
-                description,
+                description: crate::audit::said_here(description, user),
                 object_type: object_type.to_string(),
                 object_name: object_name.to_string(),
                 hash: String::new(),
@@ -1089,7 +1095,10 @@ impl Database {
         // cubes such as security are kept by every node.)
         if self.config.sharding.role.is_some() {
             let cells_only = ops.iter().all(twophase::is_shards);
-            return self.execute_on_cluster(ops, cells_only);
+            let entries = if cells_only { Vec::new() } else { audited::entries(self, &ops, &self.model()) };
+            let done = self.execute_on_cluster(ops, cells_only);
+            audited::write_sent(self, entries, &done);
+            return done;
         }
         let cells_only = ops.iter().all(twophase::is_data);
         if ops.iter().all(|op| matches!(op, Op::SandboxWrite { .. })) {
@@ -1910,13 +1919,22 @@ impl Database {
         // The shard leaders let the owner's writes through (see
         // [`Transaction::own`]).
         let _for = crate::ScopedRef::set(&CURRENT_HOLDER, holder);
-        if let Some(lsn) = self.commit_staged_two_phase(staged, &ops)? {
-            return Ok(lsn);
+        let entries = audited::entries(self, ops.iter().filter(|o| !twophase::is_shards(o)), staged);
+        match self.commit_staged_two_phase(staged, &ops) {
+            Ok(None) => {}
+            done => {
+                let done = done.map(|lsn| lsn.expect("committed"));
+                audited::write_sent(self, entries, &done);
+                return done;
+            }
         }
         let (cells, catalog): (Vec<Op>, Vec<Op>) = ops.into_iter().partition(twophase::is_shards);
         let mut lsn = self.last_lsn();
         if !catalog.is_empty() {
-            lsn = self.execute(catalog)?;
+            self.refuse_if_broken()?;
+            let done = self.execute_on_cluster(catalog, false);
+            audited::write_sent(self, entries, &done);
+            lsn = done?;
         }
         if cells.is_empty() {
             return Ok(lsn);
@@ -2096,6 +2114,7 @@ mod transaction;
 pub use transaction::*;
 
 mod backup;
+pub(crate) use backup::STAGING_PREFIX as BACKUP_STAGING;
 pub use backup::{verify_backup, BackupFile, BackupManifest, BackupReport};
 
 /// The header of a whole database's image (a checkpoint, a backup): the

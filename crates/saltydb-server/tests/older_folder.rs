@@ -62,6 +62,7 @@ fn a_folder_of_the_last_release_opens_with_its_rights() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("Quay");
     copy(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/beta27"), &data);
+    let before = saltydb_core::audit::verify(&data.join(saltydb_core::audit::FILE)).unwrap();
     // Opened from the log, after a checkpoint of this version, and again.
     for round in 0..3 {
         let s = serve_database("Quay", &data, |db| {
@@ -116,5 +117,8 @@ fn a_folder_of_the_last_release_opens_with_its_rights() {
             post("saltydb.PurgeDeleted", json!({}));
         }
         s.registry.shutdown();
+        // Its audit log goes on from the entries of the release before.
+        let checked = saltydb_core::audit::verify(&data.join(saltydb_core::audit::FILE));
+        assert!(checked.as_ref().is_ok_and(|n| *n > before), "{checked:?}, {before} before");
     }
 }

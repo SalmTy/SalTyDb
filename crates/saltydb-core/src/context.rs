@@ -18,7 +18,7 @@ pub struct Carried {
     token: Option<crate::cancel::Token>,
     read_at: crate::cube::ReadAt,
     pin: Option<crate::ReadPin>,
-    user: Option<String>,
+    user: Option<crate::audit::Actor>,
     /// Where the errors of the cluster it meets are written down.
     unreached: Option<crate::unreached::Unreached>,
     /// Where the work stands to the router of its thread (the router
@@ -43,7 +43,7 @@ impl Carried {
             token: crate::cancel::current(),
             read_at: crate::cube::snapshot_entries(),
             pin: crate::ReadPin::current(),
-            user: crate::audit::acting(),
+            user: crate::audit::carried(),
             unreached: crate::unreached::current(),
             hop: crate::rules::hop_from_here(),
             router: crate::rules::router_to_carry(),
@@ -113,7 +113,7 @@ mod tests {
             token: Some(crate::cancel::Token::default()),
             read_at: vec![(0, 7, None)],
             pin: Some(crate::ReadPin::default()),
-            user: Some("rowan".into()),
+            user: Some(crate::audit::Actor { user: "rowan".into(), by: Some("sorrel".into()) }),
             unreached: Some(Default::default()),
             hop: crate::rules::hop_from_here(),
             router: None,

@@ -4,7 +4,9 @@
 //! passes no test here).
 
 mod accounts;
+mod audit;
 mod change;
+mod closed;
 mod credentials;
 mod deleted;
 mod elsewhere;

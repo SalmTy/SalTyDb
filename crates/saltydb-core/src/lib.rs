@@ -29,6 +29,7 @@ pub mod model;
 pub mod name;
 pub mod numa;
 pub mod ops;
+pub mod own_files;
 pub mod par;
 pub mod picklist;
 pub mod placement;

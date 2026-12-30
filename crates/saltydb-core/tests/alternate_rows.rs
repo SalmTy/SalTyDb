@@ -608,6 +608,7 @@ fn a_process_reads_the_rows_member_in_its_subsets() {
         user: "admin".into(),
         max_depth: 16,
         security_access: true,
+        acting: None,
         hash_password: None,
         verify_password: None,
         sandbox: None,

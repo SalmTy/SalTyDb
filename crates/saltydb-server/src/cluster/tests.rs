@@ -391,7 +391,7 @@ pub(super) fn config_of(dir: &std::path::Path, shards: u32, nodes: &[&str], secr
 /// the connection is refused before anything is sent.
 #[test]
 fn a_saved_member_on_another_machine_is_not_spoken_to_in_clear() {
-    let cluster = Cluster::new(handshake_config("a", "a-secret-nobody-guesses"));
+    let cluster = Cluster::new(handshake_config("a", "a-secret-nobody-guesses-however-long"));
     let mut m = cluster.membership();
     m.nodes.push(MemberNode { id: 9, name: "far".into(), address: "192.0.2.7:7101".into() });
     cluster.apply_membership(&m);
@@ -415,7 +415,7 @@ fn a_name_that_does_not_resolve_in_time_is_not_waited_for() {
         std::thread::sleep(Duration::from_secs(4));
         Err(std::io::Error::other("Temporary failure in name resolution"))
     }
-    let cluster = Cluster::new(handshake_config("a", "a-secret-nobody-guesses"));
+    let cluster = Cluster::new(handshake_config("a", "a-secret-nobody-guesses-however-long"));
     let peer = Arc::new(Peer {
         barred: AtomicBool::new(false),
         number: 2,
@@ -564,7 +564,7 @@ fn an_axis_travels_as_its_members_and_rows() {
 /// where something else answers gives nothing of it away (security M3).
 #[test]
 fn the_secret_is_proven_not_sent() {
-    const SECRET: &str = "a-secret-nobody-guesses";
+    const SECRET: &str = "a-secret-nobody-guesses-however-long";
     let serve_one = |cluster: Arc<Cluster>| {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -587,7 +587,7 @@ fn the_secret_is_proven_not_sent() {
     let mut s = Wire::Plain(TcpStream::connect(addr).unwrap());
     s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     assert!(matches!(
-        introduce(&mut s, &handshake_config("b", "another-secret-entirely"), NODE_A),
+        introduce(&mut s, &handshake_config("b", "another-secret-entirely-and-as-long"), NODE_A),
         Err(Introduced::Refused(_))
     ));
     assert!(!t.join().unwrap());
@@ -653,7 +653,7 @@ fn the_secret_is_proven_not_sent() {
 #[test]
 fn a_group_is_started_once_and_only_for_a_shard_held() {
     let dir = tempfile::tempdir().unwrap();
-    let (registry, cluster) = registry(dir.path(), 2, &["a", "b"], "0123456789abcdef");
+    let (registry, cluster) = registry(dir.path(), 2, &["a", "b"], "0123456789abcdef0123456789abcdef");
     let held = cluster.membership().shards_of(cluster.me());
     assert_eq!(held.len(), 1, "{held:?}");
     let (mine, other) = (held[0], 1 - held[0]);
@@ -703,7 +703,7 @@ fn a_group_is_started_once_and_only_for_a_shard_held() {
 #[test]
 fn a_read_routed_to_this_node_as_the_leader_is_answered_here() {
     let dir = tempfile::tempdir().unwrap();
-    let (registry, cluster) = registry(dir.path(), 2, &["a", "b"], "0123456789abcdef");
+    let (registry, cluster) = registry(dir.path(), 2, &["a", "b"], "0123456789abcdef0123456789abcdef");
     let mine = cluster.membership().shards_of(cluster.me())[0];
     let db = registry.get("P").unwrap().clone();
     start_group(&cluster, &db, Some(mine), None).unwrap();
@@ -732,7 +732,7 @@ fn a_read_routed_to_this_node_as_the_leader_is_answered_here() {
 #[test]
 fn a_transfer_written_while_another_began_does_not_give_that_one_up() {
     let dir = tempfile::tempdir().unwrap();
-    let (registry, cluster) = registry(dir.path(), 2, &["a", "b"], "0123456789abcdef");
+    let (registry, cluster) = registry(dir.path(), 2, &["a", "b"], "0123456789abcdef0123456789abcdef");
     let groups = tempfile::tempdir().unwrap();
     let log = LogStore::open(groups.path(), saltydb_core::config::SyncMode::Never).unwrap();
     let transfer = |id: u64| {
@@ -770,7 +770,7 @@ fn a_transfer_written_while_another_began_does_not_give_that_one_up() {
 #[test]
 fn a_group_waiting_for_an_install_refuses_messages_and_stops_quietly() {
     let dir = tempfile::tempdir().unwrap();
-    let (registry, cluster) = registry(dir.path(), 2, &["a", "b"], "0123456789abcdef");
+    let (registry, cluster) = registry(dir.path(), 2, &["a", "b"], "0123456789abcdef0123456789abcdef");
     let mine = cluster.membership().shards_of(cluster.me())[0];
     let db = registry.get("P").unwrap().clone();
     start_group(&cluster, &db, Some(mine), None).unwrap();
@@ -882,7 +882,7 @@ pub(super) fn one_node_with_a_cube(
     dir: &std::path::Path,
 ) -> (Arc<crate::server::Registry>, Arc<Cluster>, Arc<Database>) {
     use saltydb_core::{ElementType, Op};
-    let (registry, cluster) = registry(dir, 1, &["a"], "0123456789abcdef");
+    let (registry, cluster) = registry(dir, 1, &["a"], "0123456789abcdef0123456789abcdef");
     let db = registry.get("P").unwrap().clone();
     for group in [None, Some(0)] {
         start_group(&cluster, &db, group, None).unwrap();
@@ -1061,7 +1061,7 @@ fn a_cube_let_go_while_a_new_leader_asks_the_other_nodes_stays_let_go() {
 /// parking a peer thread indefinitely.
 #[test]
 fn a_peer_stalled_mid_frame_after_first_byte_is_dropped() {
-    const SECRET: &str = "a-secret-nobody-guesses";
+    const SECRET: &str = "a-secret-nobody-guesses-however-long";
     let dir = tempfile::tempdir().unwrap();
     let (registry, cluster) = registry(dir.path(), 1, &["a", "b"], SECRET);
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1172,7 +1172,7 @@ fn peer_connections_past_the_cap_are_refused_and_warned_of_once_a_burst() {
 /// being served is let go at once, not served (its thread ends).
 #[test]
 fn the_peer_connection_past_the_cap_is_let_go_after_its_handshake() {
-    const SECRET: &str = "a-secret-nobody-guesses";
+    const SECRET: &str = "a-secret-nobody-guesses-however-long";
     let dir = tempfile::tempdir().unwrap();
     let (registry, cluster) = registry(dir.path(), 1, &["a", "b"], SECRET);
     let slots = Arc::new(PeerSlots::default());
@@ -1206,7 +1206,7 @@ fn what_a_handshake_costs() {
     if std::env::var_os("SALTYDB_WIRE_SIZES").is_none() {
         return;
     }
-    const SECRET: &str = "a-secret-nobody-guesses";
+    const SECRET: &str = "a-secret-nobody-guesses-however-long";
     const ROUNDS: usize = 2_000;
     let reached = Cluster::new(handshake_config("a", SECRET));
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1279,7 +1279,7 @@ pub(super) fn logged<T>(what: impl FnOnce() -> T) -> (T, String) {
 /// connecting that speaks `connecting`: whether the first admitted the
 /// second, what the first logged, and what the second got.
 fn handshake_between(reached: u32, connecting: u32) -> (bool, String, std::result::Result<(), Introduced>) {
-    const SECRET: &str = "a-secret-nobody-guesses";
+    const SECRET: &str = "a-secret-nobody-guesses-however-long";
     let cluster = Cluster::new(handshake_config("a", SECRET));
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1357,7 +1357,7 @@ fn nodes_of_another_wire_version_are_refused_both_ways() {
 /// version it speaks itself.
 #[test]
 fn a_node_that_tells_no_wire_version_is_refused() {
-    const SECRET: &str = "a-secret-nobody-guesses";
+    const SECRET: &str = "a-secret-nobody-guesses-however-long";
     // Reaching this node.
     let cluster = Cluster::new(handshake_config("a", SECRET));
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1427,7 +1427,7 @@ fn a_node_that_tells_no_wire_version_is_refused() {
 /// reaches this one speaking its version.
 #[test]
 fn a_node_refused_for_its_wire_version_is_left_alone_for_a_while() {
-    const SECRET: &str = "a-secret-nobody-guesses";
+    const SECRET: &str = "a-secret-nobody-guesses-however-long";
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let config = move |node: &str| {
@@ -1520,7 +1520,7 @@ fn a_node_refused_for_its_wire_version_is_left_alone_for_a_while() {
     assert_eq!(connections.load(Ordering::Acquire), 2);
 }
 
-pub(super) const WIRE_SECRET: &str = "a-secret-nobody-guesses";
+pub(super) const WIRE_SECRET: &str = "a-secret-nobody-guesses-however-long";
 
 /// Node a, as the lists of these tests have it.
 pub(super) const NODE_A: Numbered = Numbered { cluster: 1, number: 1 };
@@ -1908,7 +1908,7 @@ fn answering(reply: Vec<u8>) -> std::result::Result<(), Introduced> {
     });
     let mut s = Wire::Plain(TcpStream::connect(addr).unwrap());
     s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    let introduced = introduce(&mut s, &handshake_config("b", "a-secret-nobody-guesses"), NODE_A);
+    let introduced = introduce(&mut s, &handshake_config("b", "a-secret-nobody-guesses-however-long"), NODE_A);
     drop(s);
     it.join().unwrap();
     introduced
@@ -1998,7 +1998,7 @@ fn a_handshake_reads_its_own_messages_and_no_other() {
 
     // The node reached: cells in place of a greeting are refused, with
     // the line a node that fails the handshake gets.
-    let reached = Cluster::new(handshake_config("a", "a-secret-nobody-guesses"));
+    let reached = Cluster::new(handshake_config("a", "a-secret-nobody-guesses-however-long"));
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let admitted = std::thread::spawn(move || {
@@ -2023,7 +2023,7 @@ fn a_handshake_reads_its_own_messages_and_no_other() {
 /// answer of 4 MB was an error text of 213 MB).
 #[test]
 fn an_unexpected_message_is_named_not_written_out() {
-    let cluster = Cluster::new(handshake_config("a", "a-secret-nobody-guesses"));
+    let cluster = Cluster::new(handshake_config("a", "a-secret-nobody-guesses-however-long"));
     let cells = Msg::CellsAt { cells: vec![CellValue::Number(1.5); 100_000], positions: Vec::new() };
     let e = serve::answer(&cluster, cells, 1).unwrap_err().to_string();
     assert!(e.contains("unexpected request CellsAt") && e.len() < 100, "{} bytes: {:.200}", e.len(), e);

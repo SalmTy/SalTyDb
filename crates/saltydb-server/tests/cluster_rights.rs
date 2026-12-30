@@ -438,6 +438,54 @@ fn rights_changed_through_one_node_count_at_every_node_after_a_loss_and_a_move()
     assert!(status == 400 && text.to_string().contains("kept by every node"), "{status} {text}");
 }
 
+/// Rights, memberships and changes of the model made through a node are in
+/// that node's audit log, by the user who made them: as operations, as cells,
+/// and by a run that commits over several groups. (None was: the log of a
+/// cluster's node held sign-ins alone.)
+#[test]
+fn what_changes_rights_is_in_the_audit_log_of_the_node_asked() {
+    let cl = Cluster::start(3);
+    let (a, b) = (&cl.nodes[0], &cl.nodes[1]);
+    let dimension = |name: &str, elements: &[&str]| {
+        let elements: Vec<Value> = elements.iter().map(|e| json!({ "Name": e, "Type": "Numeric" })).collect();
+        json!({ "Name": name, "Hierarchies": [{ "Name": name, "Elements": elements }] })
+    };
+    b.ok("POST", "Groups", json!({ "Name": "Gang" }));
+    b.ok("POST", "Users", json!({ "Name": "ola", "Password": "pw", "Groups@odata.bind": ["Groups('Gang')"] }));
+    b.ok("POST", "Dimensions", dimension("Reef", &["r1"]));
+    cl.settle();
+    let entries = |n: usize| -> Vec<(String, String, String)> {
+        let of = |e: saltydb_core::audit::AuditEntry| (e.user, e.object_name, e.description);
+        cl.db(n).audit_log(|e| e.object_type != "Server").into_iter().map(of).collect()
+    };
+    let said = |n: usize, object: &str, what: &str| {
+        entries(n).iter().filter(|(u, o, d)| u.eq_ignore_ascii_case(ADMIN.0) && o == object && d.contains(what)).count()
+    };
+    assert_eq!((said(1, "Gang", "Group created"), said(1, "Reef", "Dimension created")), (1, 1), "{:?}", entries(1));
+    // A membership as a cell, by a request, and by a run that also writes
+    // cells of a cube (two groups of the cluster commit together).
+    let give = |value: &str| json!({ "Updates": [{ "Tuple": ["ola", "DataAdmin"], "Value": value }] });
+    b.ok("POST", &format!("Cubes('%7DClientGroups')/{SCHEMA_ALIAS}.UpdateCells"), give("DataAdmin"));
+    assert_eq!(said(1, "}ClientGroups", "Cells written: ('ola', 'DataAdmin') = 'DataAdmin'"), 1, "{:?}", entries(1));
+    b.ok("POST", "Dimensions", dimension("Mark", &["v"]));
+    b.ok(
+        "POST",
+        "Cubes",
+        json!({ "Name": "Mole", "Dimensions@odata.bind": ["Dimensions('Reef')", "Dimensions('Mark')"] }),
+    );
+    let prolog = "CellPutN(4, 'Mole', 'r1', 'v'); CellPutS('', '}ClientGroups', 'ola', 'DataAdmin'); DimensionElementInsertDirect('Reef', '', 'r2', 'N');";
+    let run = json!({ "Process": { "Name": "t", "PrologProcedure": prolog } });
+    let v = b.ok("POST", "ExecuteProcessWithReturn", run);
+    assert_eq!(v["ProcessExecuteStatusCode"], "CompletedSuccessfully", "{v}");
+    assert_eq!(said(1, "}ClientGroups", "('ola', 'DataAdmin') = ''"), 1, "{:?}", entries(1));
+    assert_eq!(said(1, "Reef", "Element 'r2' added"), 1, "{:?}", entries(1));
+    // Once, at the node that was asked.
+    cl.settle();
+    assert_eq!(said(0, "}ClientGroups", "Cells written") + said(0, "Gang", "Group created"), 0, "{:?}", entries(0));
+    a.ok("DELETE", "Users('ola')", Value::Null);
+    assert_eq!((said(0, "ola", "User deleted"), said(1, "ola", "User deleted")), (1, 0));
+}
+
 /// A cell hidden from a user stays hidden, a formula that reads it shows
 /// nothing, and the total over it is everybody's, at every node, while the
 /// cube, and the cube its rights are read from, are moved from shard to shard

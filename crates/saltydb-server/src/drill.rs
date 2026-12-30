@@ -226,9 +226,14 @@ fn reply(
     relational: bool,
 ) -> R<Reply> {
     if let Some(log) = &outcome.log {
-        svc.error_logs.add(log);
+        let name = svc.error_logs.add(log);
         if matches!(outcome.status, ti::Status::Aborted) {
-            return Err(Reply::error(400, "248", log.lines.join("\r\n")));
+            // (As `Execute` answers.)
+            let said = match principal().admin {
+                true => log.lines.join("\r\n"),
+                false => format!("The drill process was aborted. {}", crate::process::for_administrators(&name)),
+            };
+            return Err(Reply::error(400, "248", said));
         }
     }
     match outcome.drill {
