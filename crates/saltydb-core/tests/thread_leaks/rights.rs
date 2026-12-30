@@ -112,11 +112,12 @@ fn a_total_kept_by_a_query_opens_no_right() {
     kit.run(vec![rules("X", "['w'] = N: DB('Ring','QT','v');")]);
     let model = kit.db.model();
     let cubes: Vec<_> = model.cubes().cloned().collect();
-    let _snapshot = saltydb_core::cube::Snapshot::take(&cubes);
+    let snapshot = saltydb_core::cube::Snapshot::take(&cubes);
     for _ in 0..2 {
         assert_eq!(read(&model, "X", ["q1", "w"]), 15.0);
         assert!(who(&model, ["q3", "v"]).is_empty());
     }
+    drop(snapshot);
     clean();
 }
 
