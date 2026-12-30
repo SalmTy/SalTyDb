@@ -43,7 +43,7 @@ impl<'db> Run<'db, '_> {
         // In the audit log: who had which process start which program, as
         // the server's account, or try to. The program alone and the line's
         // length: a command line may hold a password.
-        let program = program_of(command);
+        let program = command::program_of(command);
         let note = |what: &str| {
             self.tx.database().audit_event(
                 &self.env.user,

@@ -307,78 +307,6 @@ impl Env {
     }
 }
 
-/// The program a command line starts, as the audit log names it: its first
-/// word, but for what a shell takes before it as settings of the program's
-/// environment (`NAME=value`, the value a password as likely as not).
-pub(crate) fn program_of(command: &str) -> String {
-    let mut rest = command.trim_start();
-    loop {
-        let word = first_word(rest);
-        let name = word.split('=').next().unwrap_or_default();
-        let name = name.strip_suffix('+').unwrap_or(name);
-        let named = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-        if !(named && word.contains('=')) {
-            return word.chars().take(120).collect();
-        }
-        rest = rest[word.len()..].trim_start();
-        if rest.is_empty() {
-            return "(settings of the environment alone)".into();
-        }
-    }
-}
-
-/// The first word of a command line as a shell parts it: a space in quotes,
-/// after a backslash or inside `$(...)` parts nothing.
-fn first_word(line: &str) -> &str {
-    let (mut quote, mut escaped, mut depth) = (None, false, 0usize);
-    let mut before = ' ';
-    for (at, c) in line.char_indices() {
-        match (quote, c) {
-            _ if escaped => escaped = false,
-            (Some('\''), '\'') => quote = None,
-            (Some('\''), _) => {}
-            (_, '\\') if !cfg!(windows) => escaped = true,
-            (Some(q), c) if q == c => quote = None,
-            (None, '"' | '\'' | '`') => quote = Some(c),
-            (None, '(') if depth > 0 || before == '$' => depth += 1,
-            (None, ')') => depth = depth.saturating_sub(1),
-            (None, c) if depth == 0 && (c.is_whitespace() || matches!(c, ';' | '&' | '|')) => return &line[..at],
-            _ => {}
-        }
-        before = c;
-    }
-    line
-}
-
-#[cfg(test)]
-mod program_tests {
-    use super::program_of;
-
-    #[test]
-    fn the_program_of_a_command_line_is_named_without_what_is_set_for_it() {
-        for (line, program) in [
-            ("psql -h db", "psql"),
-            ("  /usr/bin/curl -u me:pw x", "/usr/bin/curl"),
-            ("PGPASSWORD=s3cret psql -h db", "psql"),
-            ("PGPASSWORD='s3 cret' LANG=C psql", "psql"),
-            ("PGPASSWORD=\"s3 'cret\"x psql", "psql"),
-            ("A+=s3cret psql", "psql"),
-            ("PGPASSWORD=$(cat 's3 cret' | tr a b) psql", "psql"),
-            ("PGPASSWORD=`cat s3cret` psql", "psql"),
-            ("PGPASSWORD=s3cret", "(settings of the environment alone)"),
-            ("load.exe x=s3cret", "load.exe"),
-            ("./a=b/run", "./a=b/run"),
-            ("", ""),
-        ] {
-            assert_eq!(program_of(line), program, "{line}");
-        }
-        // (What follows a setting that ends its command is no program's name.)
-        assert!(!program_of("PGPASSWORD=s3cret; psql").contains("s3cret"));
-        #[cfg(not(windows))]
-        assert_eq!(program_of(r"PGPASSWORD=s3\ cret psql"), "psql");
-    }
-}
-
 /// Where an open file is, links followed (`None` where the system does not
 /// say).
 #[cfg(target_os = "linux")]
@@ -1744,6 +1672,7 @@ impl<'db> Run<'db, '_> {
 }
 
 mod builtins;
+mod command;
 mod effects;
 mod extensions;
 pub use extensions::LOCALS;

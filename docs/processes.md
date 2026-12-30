@@ -205,8 +205,9 @@ Behaviors worth knowing:
 
 * **File paths.** Relative file names resolve against `Processes.FileDirectory` (default: the
   data directory). The files the database itself keeps in its data directory (`audit.ndjson`, logs,
-  checkpoints, `runs`, `shards`, `raft`) are read, written and deleted by no process
-  ([process security](security.md#process-security)).
+  checkpoints, run files, `raft`, the shards' folders) and in its backups are read, written and deleted
+  by no process ([which they are](security.md#process-security)); as a data source, one ends the run
+  with an error that says so.
 * **Numeric fields.** Numeric variables convert with `asciiDecimalSeparator` and
   `asciiThousandSeparator`. A field that does not convert is logged
   (`Cannot convert field number 2, value x to a real number.`), and the record is skipped.

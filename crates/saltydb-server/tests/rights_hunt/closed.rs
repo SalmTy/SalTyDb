@@ -193,17 +193,50 @@ fn a_process_does_not_reach_the_databases_files() {
             lost(road);
             let read = json!({ "Process": { "Name": "t",
                 "DataSource": { "Type": "ASCII", "dataSourceNameForServer": road, "asciiDelimiterType": "Character", "asciiDelimiterChar": "," },
-                "Variables": [{ "Name": "V1", "Type": "String" }],
+                "Variables": [{ "Name": "V1", "Type": "String", "Position": 1, "StartByte": 0, "EndByte": 0 }],
                 "DataProcedure": "ASCIIOutput('taken.txt', V1);" } });
-            s.by(ADMIN, "POST", "ExecuteProcessWithReturn", read);
+            let told = s.by(ADMIN, "POST", "ExecuteProcessWithReturn?$expand=*", read);
             assert!(!folder.join("taken.txt").exists(), "{road} was read");
+            assert_eq!(told.body["ProcessExecuteStatusCode"], "Aborted", "{road}: {}", told.text);
+            // (It is told from a file that is not there.)
+            let log = told.body["ErrorLogFile"]["Filename"].as_str().unwrap_or_default().to_string();
+            let log = s.get(ADMIN, &format!("ErrorLogFiles('{log}')/Content")).text;
+            assert!(log.contains("Unable to open data source") && log.contains("database's own files"), "{log}");
         }
+        // Files of a folder that has a name the database uses too.
+        s.run("ASCIIOutput('runs/2026-12/sales.csv', 'mine');");
+        assert!(folder.join("runs/2026-12/sales.csv").is_file());
         // Its own files, as before.
         s.run("ASCIIOutput('audit.csv', 'mine'); ASCIIOutput('sub/audit.ndjson.txt', 'mine');");
         assert!(std::fs::read_to_string(folder.join("audit.csv")).unwrap().contains("mine"));
         s.run("ASCIIDelete('audit.csv'); IF(FileExists('sub/audit.ndjson.txt') = 0); ProcessError; ENDIF;");
         assert!(!folder.join("audit.csv").exists());
     }
+}
+
+/// Regression: what is closed in the data folder was open in the folder of its
+/// backups, last night's copy of it.
+#[test]
+fn a_process_does_not_reach_the_backups() {
+    let root = tempfile::tempdir().unwrap();
+    let s = Server::start(&["db"], |d| {
+        d.processes.allow_files_outside_directory = true;
+        d.storage.backup_directory = Some(root.path().join("backups"));
+    });
+    let backup = s.registry.get("db").unwrap().backup().unwrap().path;
+    let files = || -> Vec<_> { std::fs::read_dir(&backup).unwrap().flatten().map(|e| e.path()).collect() };
+    let own: Vec<_> = files().into_iter().filter(|f| f.is_file()).collect();
+    assert!(own.len() >= 3, "{own:?}");
+    for file in &own {
+        let held = std::fs::read(file).unwrap();
+        s.unsaved(ADMIN, &format!("ASCIIOutput('{}', 'x');", file.display()));
+        s.unsaved(ADMIN, &format!("ASCIIDelete('{}');", file.display()));
+        assert!(std::fs::read(file).ok() == Some(held), "{}", file.display());
+    }
+    // What is beside them is not the database's.
+    let mine = root.path().join("backups").join("list.csv");
+    s.run(&format!("ASCIIOutput('{}', 'mine');", mine.display()));
+    assert!(mine.is_file());
 }
 
 // ----- what an answer tells -----
@@ -244,20 +277,17 @@ fn what_a_cube_is_made_of_is_for_who_changes_the_model() {
     assert_eq!(s.cell_of("u1", "C", &[("A", "a"), ("M", "w")]), json!(20), "the cube itself as before");
 }
 
-/// The time a wrong password takes tells no disabled user: past the free
-/// guesses each name is held off, answered without a look at the password.
+/// A user an administrator enables signs in at once, whatever was sent under
+/// the name while it was disabled. (That it is held off meanwhile, as any name
+/// is, is asked in the server's `auth::outage_tests`: no answer shows it.)
 #[test]
-fn a_disabled_user_is_held_off_as_any_name() {
+fn a_user_enabled_again_signs_in_at_once() {
     let s = started();
     s.user("gone", &["G1"]);
     s.admin("PATCH", "Users('gone')", json!({ "Enabled": false }));
-    // (Held off, the right password does not sign in either: seen by it, not
-    // by the clock.)
-    let guess = |who: &str, times: usize| (0..times).for_each(|_| assert_eq!(s.sign_in(who, "wrong").status, 401));
-    guess("gone", 7);
-    s.admin("PATCH", "Users('gone')", json!({ "Enabled": true }));
-    assert_eq!(s.sign_in("gone", "pw").status, 401, "a disabled user's name was never held off");
-    s.sign_in("u1", "pw").ok();
+    (0..9).for_each(|_| assert_eq!(s.sign_in("gone", "pw").status, 401));
+    s.put("}ClientProperties", &["gone", "IsDisabled"], 0);
+    s.sign_in("gone", "pw").ok();
 }
 
 // ----- security that would hold nothing -----

@@ -166,9 +166,10 @@ next start, and the one named before an ordinary user (an administrator only whi
   Unknown key ids trigger one refetch, so key rotation works; the keys are fetched again at
   most every 30 seconds (anyone can send a token naming an unknown key), so a token signed with
   a key rotated in within 30 seconds of such a fetch is refused until then. Keys twelve hours old are
-  fetched anew with the next token, so one the provider takes back is taken no more. While the
-  provider does not answer, those of before are, and none a day after they were fetched: every token
-  is refused then until it answers.
+  fetched anew with the next token, so one the provider takes back is taken no more. That token waits
+  a second for them at most. While the provider does not answer, those of before are taken (it is asked
+  every half minute, and the event log has a warning each time), and none a day after they were
+  fetched: every token is refused then until it answers.
 * `JwksUrl` is an `https://` address, or one of this machine: the server does not start with another,
   since whoever could change the answer on its way would sign in as anybody. Where the provider has no
   HTTPS (a container beside the server), keep its key set in a file (`JwksFile`).
@@ -296,8 +297,9 @@ apply as for the user, and writes are the user's. A data administrator may so ac
 `OperationsAdmin`, and read the logs, close sessions and set the loggers as them.
 
 **The audit log names who acts**: the sign-in and every change made so are entries of the user that
-end with `(by 'boss', acting as 'kim')`, those of processes, change sets and refused requests among
-them. The event log has a line for each request with credentials (`acting as another user`, with the
+begin with `(by 'boss', acting as 'kim')`, those of processes, change sets and refused requests among
+them. (Only the beginning says so: what follows may hold names and addresses a user chose, and the
+same words among them mean nothing.) The event log has a line for each request with credentials (`acting as another user`, with the
 administrator and the user), none for those with the session's cookie. Values written to ordinary cubes
 are in `TransactionLogEntries` under the user's name alone.
 
@@ -560,7 +562,8 @@ address cost nothing; the fifth holds that address off for that name for 1 secon
 it twice as long, up to 5 minutes, and a login in that time is answered `401` without the
 password being looked at (the right one too). A right password, or 15 minutes without a wrong
 one, starts the count again. Names that are no user's, and those of disabled users, are counted the
-same, so the answer does not tell which names exist. Each name is counted by itself: one address that
+same (at a disabled user's the right password too), so the answer does not tell which names exist. When
+an administrator enables a user, what was counted while it was disabled is forgotten. Each name is counted by itself: one address that
 tries a few common passwords at every name is not slowed down (turn `PasswordDenyCommon` on). The
 counts, these and those of `MaximumLoginAttempts`, are in the memory of each node: at a cluster of
 three nodes one may guess three times as often, and a restart forgets them; an account once disabled
@@ -1015,8 +1018,13 @@ administrator's (`AdminUser`). `ElementSecurityPut` also counts as a security ch
 **The database's own files.** No process reads, writes or deletes the files the database keeps in its
 data folder: its logs, checkpoints, run files and consensus logs, the audit log and its lock, by
 whatever path, short name or link they are named, and whatever `Processes.AllowFilesOutsideDirectory`
-says; nor those of the other databases of the server. (They hold the hashes of passwords and every
-cell.) Every other file there is a process's as before. The program that `ExecuteCommand` starts and an
+says; nor those of the other databases of the server, nor the same files in the backups below
+`Storage.BackupDirectory`. (They hold the hashes of passwords and every cell.) Closed are, by their
+names in any case of letters: `audit.ndjson`, `audit-*.ndjson`, `*.sdtl`, `*.sdcp`, `*.spill`, `database.lock` and
+`runs.unnamed`, the `*.sdrun` and `*.sdflt` in `runs`, everything in `raft`, in the numbered folders
+of `shards` and in `backup-staging-*`, and `backup.json` in a backup. Every other file is a process's
+as before. **A backup copied or moved to another folder is an ordinary file to processes**: keep it
+where the server's account does not read it, or switch `AllowFilesOutsideDirectory` off. The program that `ExecuteCommand` starts and an
 ODBC driver are not held to it: they are the server's account's.
 
 ## Private objects

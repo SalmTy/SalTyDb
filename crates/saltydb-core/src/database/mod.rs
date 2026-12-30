@@ -712,7 +712,8 @@ impl Database {
         let dir = config.storage.data_directory.clone();
         fs::create_dir_all(&dir)?;
         let lock = lock_directory(&dir)?;
-        let own_files = crate::own_files::hold(&dir);
+        let backups = config.storage.backup_directory.as_ref().map(|d| d.join(&config.name));
+        let own_files = crate::own_files::hold(&dir, backups.as_deref());
         checkpoint::remove_temp_files(&dir, backup::STAGING_PREFIX);
         let cache_limit = config.engine.consolidation_cache_entries;
         let shards = Shards::new(&config);
@@ -2114,8 +2115,8 @@ mod transaction;
 pub use transaction::*;
 
 mod backup;
-pub(crate) use backup::STAGING_PREFIX as BACKUP_STAGING;
 pub use backup::{verify_backup, BackupFile, BackupManifest, BackupReport};
+pub(crate) use backup::{MANIFEST as BACKUP_MANIFEST, STAGING_PREFIX as BACKUP_STAGING};
 
 /// The header of a whole database's image (a checkpoint, a backup): the
 /// model as `model` holds it, with the cubes of `stores`.

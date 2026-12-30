@@ -157,11 +157,16 @@ pub(crate) fn open(
     let name = var_text(vars, program, "DatasourceNameForServer");
     match kind.as_str() {
         "ASCII" | "CHARACTERDELIMITED" => {
-            let path = env.resolve_file(&name).map_err(|_| format!("Unable to open data source \"{name}\"."))?;
+            let path =
+                env.resolve_file(&name).map_err(|why| format!("Unable to open data source \"{name}\": {why}."))?;
             // Read a line at a time: the process holds one record of the
             // file, whatever its size.
-            let file =
-                env.open_read(&path).map_err(|_| format!("Unable to open data source \"{}\".", path.display()))?;
+            let file = env.open_read(&path).map_err(|e| {
+                // (Refused by this server, not by the system: why.)
+                let refused = e.kind() == std::io::ErrorKind::PermissionDenied && e.raw_os_error().is_none();
+                let why = if refused { format!(": {e}") } else { String::new() };
+                format!("Unable to open data source \"{}\"{why}.", path.display())
+            })?;
             let mut reader = std::io::BufReader::with_capacity(1 << 16, file);
             let delimiter = var_text(vars, program, "DatasourceASCIIDelimiter");
             let quote = var_text(vars, program, "DatasourceASCIIQuoteCharacter");

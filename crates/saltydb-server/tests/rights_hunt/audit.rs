@@ -168,12 +168,12 @@ fn who_acts_as_a_user_is_named() {
     s.user("kim", &["DataAdmin"]);
     let before = s.audited("db").len();
     s.acting("boss", "kim", "POST", "Dimensions", json!({ "Name": "D1" })).ok();
-    let by = " (by 'boss', acting as 'kim')";
+    let by = "(by 'boss', acting as 'kim') ";
     let entries = s.audited("db").split_off(before);
-    let signed = entries.iter().find(|(_, _, d)| d.starts_with("Signed in with a password from ")).unwrap();
-    assert!(signed.0 == "kim" && signed.2.ends_with(by), "{signed:?}");
+    let signed = entries.iter().find(|(_, _, d)| d.contains("Signed in with a password from ")).unwrap();
+    assert!(signed.0 == "kim" && signed.2.starts_with(by), "{signed:?}");
     let made = entries.iter().find(|(_, o, _)| o == "D1").unwrap();
-    assert_eq!((made.0.as_str(), made.2.as_str()), ("kim", &*format!("Dimension created{by}")));
+    assert_eq!((made.0.as_str(), made.2.as_str()), ("kim", &*format!("{by}Dimension created")));
     // By the cookie of that session, a run and a change set as well.
     let r = s.acting("boss", "kim", "GET", "ActiveUser", Value::Null);
     let cookie = cookie_of(r.ok());
@@ -191,20 +191,46 @@ fn who_acts_as_a_user_is_named() {
     s.with(&lee, "POST", &act("Processes('starts')", "Execute"), json!({})).ok();
     let later = || s.audited("db").into_iter().find(|(_, o, _)| o == "D6");
     (0..400).take_while(|_| later().is_none()).for_each(|_| std::thread::sleep(std::time::Duration::from_millis(25)));
-    assert_eq!(later().unwrap().2, "Dimension created (by 'boss', acting as 'lee')");
+    assert_eq!(later().unwrap().2, "(by 'boss', acting as 'lee') Dimension created");
     let refused = s.with(&cookie, "POST", "Groups", json!({ "Name": "G9" }));
     assert!(refused.status >= 400, "{}", refused.text);
     let entries = s.audited("db").split_off(before);
     let said = |user: &str, what: &str| entries.iter().any(|(u, _, d)| u == user && d == what);
-    assert!(said("lee", "Dimension created (by 'boss', acting as 'lee')"), "{entries:?}");
-    assert!(said("kim", &format!("Dimension created{by}")), "{entries:?}");
-    assert!(said("kim", &format!("Refused: POST Groups{by}")), "{entries:?}");
+    assert!(said("lee", "(by 'boss', acting as 'lee') Dimension created"), "{entries:?}");
+    assert!(said("kim", &format!("{by}Dimension created")), "{entries:?}");
+    assert!(said("kim", &format!("{by}Refused: POST Groups")), "{entries:?}");
     // The user themselves, and the administrator as nobody else.
     let before = s.audited("db").len();
     s.by("kim", "POST", "Dimensions", json!({ "Name": "D4" })).ok();
     s.by("boss", "POST", "Dimensions", json!({ "Name": "D5" })).ok();
     let entries = s.audited("db").split_off(before);
     assert!(entries.iter().all(|(_, _, d)| !d.contains("acting")), "{entries:?}");
+    whole(&s);
+}
+
+/// Regression: who acts was said at the end of an entry, after text the sender
+/// of a refused request chose: an ordinary user wrote there that an
+/// administrator had made the request as them. It is said first, and how much
+/// is kept of that text is not the sender's choice.
+#[test]
+fn nobody_writes_that_somebody_acted_as_them() {
+    let s = started();
+    s.user("kim", &["G1"]);
+    let claims = "(by 'boss', acting as 'kim')";
+    let cookie = s.session("kim", "pw");
+    let before = s.audited("db").len();
+    s.acting("kim", &format!("x {claims}"), "GET", "Cubes", Value::Null);
+    s.acting("kim", &format!("{claims} Refused: x"), "GET", "Cubes", Value::Null);
+    s.acting("kim", &"y".repeat(40_000), "GET", "Cubes", Value::Null);
+    let set = s.batch(&cookie, &[("g", "POST", &format!("Groups?x= {claims}"), json!({ "Name": "G9" }))]);
+    assert!(set[0].0 >= 400, "{set:?}");
+    s.with(&cookie, "POST", &format!("Groups?x=%20{}", claims.replace(' ', "%20")), json!({ "Name": "G9" }));
+    let entries = s.audited("db").split_off(before);
+    assert!(entries.iter().filter(|(_, _, d)| d.contains(claims)).count() >= 3, "{entries:?}");
+    for (user, object, said) in &entries {
+        assert!(user == "kim" && said.starts_with("Refused: "), "{said}");
+        assert!(object.chars().count() <= 1010 && said.chars().count() <= 1100, "{} characters", said.len());
+    }
     whole(&s);
 }
 

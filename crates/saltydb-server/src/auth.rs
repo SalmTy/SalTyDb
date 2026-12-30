@@ -4,6 +4,7 @@
 
 use saltydb_core::NameKey;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -23,6 +24,8 @@ use crate::rest::{Body, Reply};
 
 mod acting;
 mod means;
+#[cfg(test)]
+mod outage_tests;
 use acting::{impersonate, may_act_as};
 pub use means::Means;
 use means::{may_be_let_in, Stamp};
@@ -857,6 +860,8 @@ impl Drop for Verifying {
 struct Guesses {
     wrong: u32,
     last: std::time::Instant,
+    /// The name was a disabled user's, or no user's, at the last of them.
+    disabled: bool,
 }
 
 type Guesser = (String, String, Option<std::net::IpAddr>);
@@ -889,9 +894,16 @@ fn guesser(db: &Database, user: &str, peer: Option<std::net::IpAddr>) -> Guesser
 }
 
 /// Whether logins for this name from this address are held off: answered
-/// as a wrong password, without looking at the password.
-fn held_off(who: &Guesser) -> bool {
-    GUESSES.lock().get(who).is_some_and(|g| g.last.elapsed() < hold_after(g.wrong))
+/// as a wrong password, without looking at the password. (`enabled`: the name
+/// is an enabled user's. What was counted while the user was disabled is let
+/// go once an administrator has enabled them, by whatever road and at
+/// whatever node: the right password counted too, and was refused on.)
+fn held_off(who: &Guesser, enabled: bool) -> bool {
+    let mut all = GUESSES.lock();
+    if enabled && all.get(who).is_some_and(|g| g.disabled) {
+        all.remove(who);
+    }
+    all.get(who).is_some_and(|g| g.last.elapsed() < hold_after(g.wrong))
 }
 
 /// Room for one more guesser among `most`: those forgotten by now go, and
@@ -928,14 +940,15 @@ fn make_room(all: &mut std::collections::HashMap<Guesser, Guesses>, most: usize)
     }
 }
 
-fn guessed_wrong(who: Guesser) {
+fn guessed_wrong(who: Guesser, disabled: bool) {
     let mut all = GUESSES.lock();
     make_room(&mut all, MOST_GUESSERS);
-    let g = all.entry(who).or_insert(Guesses { wrong: 0, last: std::time::Instant::now() });
+    let g = all.entry(who).or_insert(Guesses { wrong: 0, last: std::time::Instant::now(), disabled });
     if g.last.elapsed() >= GUESSES_KEPT {
         g.wrong = 0;
     }
     g.wrong += 1;
+    g.disabled = disabled;
     g.last = std::time::Instant::now();
 }
 
@@ -979,6 +992,8 @@ pub struct Jwks {
     /// When a fetch last failed, why, and how long to wait before asking
     /// again.
     failed: Mutex<Option<(Instant, String, Duration)>>,
+    /// Old keys are being fetched anew.
+    renewing: AtomicBool,
 }
 
 /// A token naming an unknown key has the keys fetched again (keys rotate),
@@ -1009,35 +1024,68 @@ const JWKS_FETCH_PAUSE: Duration = Duration::from_millis(250);
 const JWKS_FRESH: Duration = Duration::from_secs(12 * 3600);
 const JWKS_LAST: Duration = Duration::from_secs(24 * 3600);
 
+/// How long the token that has old keys fetched anew waits for them: a
+/// provider that answers is heard first. The others meanwhile, and this one
+/// after it, are checked with the keys there are. (Each waited for the whole
+/// fetch: ten seconds, with a provider that did not answer.)
+const JWKS_PATIENCE: Duration = Duration::from_secs(1);
+
 impl Jwks {
     /// The keys, fetched where there are none, where they are old, or where a
     /// token names one that is not among them (`force`).
-    fn load(&self, cfg: &crate::config::OAuthConfig, force: bool) -> Result<jsonwebtoken::jwk::JwkSet, String> {
-        let mut kept = None;
-        if let Some(k) = self.keys.read().as_ref() {
-            if !k.older_than(JWKS_FRESH) {
-                if !force {
-                    return Ok(k.set.clone());
-                }
-                let mut last = self.refetched.lock();
-                if last.is_some_and(|t| t.elapsed() < JWKS_REFETCH_EVERY) {
-                    return Ok(k.set.clone());
-                }
-                *last = Some(Instant::now());
-            } else if !k.older_than(JWKS_LAST) {
-                kept = Some(k.set.clone());
+    fn load(
+        self: &Arc<Self>,
+        cfg: &crate::config::OAuthConfig,
+        force: bool,
+    ) -> Result<jsonwebtoken::jwk::JwkSet, String> {
+        let kept = self.keys.read().as_ref().filter(|k| !k.older_than(JWKS_LAST)).map(|k| {
+            let old = k.older_than(JWKS_FRESH);
+            (k.set.clone(), old)
+        });
+        let Some((kept, old)) = kept else { return self.fetched(cfg) };
+        if force {
+            let mut last = self.refetched.lock();
+            if last.is_some_and(|t| t.elapsed() < JWKS_REFETCH_EVERY) {
+                return Ok(kept);
+            }
+            *last = Some(Instant::now());
+            drop(last);
+            return self.fetched(cfg);
+        }
+        let renewed = if old { self.renewed(cfg) } else { None };
+        Ok(renewed.unwrap_or(kept))
+    }
+
+    /// Has keys that are old fetched anew, on a thread of its own: the new
+    /// ones, if they come soon. Nothing where that is under way, or failed a
+    /// moment ago.
+    fn renewed(self: &Arc<Self>, cfg: &crate::config::OAuthConfig) -> Option<jsonwebtoken::jwk::JwkSet> {
+        struct Renewing(Arc<Jwks>);
+        impl Drop for Renewing {
+            fn drop(&mut self) {
+                self.0.renewing.store(false, Ordering::Release);
             }
         }
-        match (self.fetched(cfg), kept) {
-            (Err(why), Some(kept)) => {
+        if self.failed.lock().as_ref().is_some_and(|(at, _, wait)| at.elapsed() < *wait)
+            || self.renewing.swap(true, Ordering::AcqRel)
+        {
+            return None;
+        }
+        let (renewing, cfg) = (Renewing(self.clone()), cfg.clone());
+        let (tell, told) = std::sync::mpsc::channel();
+        let fetch = move || {
+            let fetched = renewing.0.fetched(&cfg);
+            if let Err(why) = &fetched {
                 tracing::warn!(
                     error = why,
                     "the identity provider's keys could not be fetched anew: those of before are taken, a day at most"
                 );
-                Ok(kept)
             }
-            (fetched, _) => fetched,
-        }
+            drop(renewing);
+            let _ = tell.send(fetched.ok());
+        };
+        std::thread::Builder::new().name("saltydb-keys".into()).spawn(fetch).ok()?;
+        told.recv_timeout(JWKS_PATIENCE).ok().flatten()
     }
 
     /// Fetches the keys and keeps them, not at once again after a failure.
@@ -1131,7 +1179,7 @@ fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
 pub fn authenticate(
     db: &Arc<Database>,
     sessions: &Sessions,
-    jwks: &Jwks,
+    jwks: &Arc<Jwks>,
     headers: &HeaderMap,
     peer: Option<std::net::IpAddr>,
 ) -> Outcome {
@@ -1396,6 +1444,8 @@ static DENIALS: std::sync::LazyLock<Mutex<Refusals>> = std::sync::LazyLock::new(
 /// (the method and the path, or what was asked for otherwise) and of what.
 /// `by`: the administrator who acts as the user, if one does.
 pub fn audit_refusal(db: &Database, user: &str, by: Option<&str>, method: &str, path: &str) {
+    // (Its length is the sender's choice: a header, or an address in a batch.)
+    const SHOWN: usize = 1000;
     let place = db.config().storage.data_directory.to_string_lossy().into_owned();
     let (written, before) = DENIALS.lock().refused(&place, NameKey::new(user).as_str(), Instant::now());
     for (who, more) in before {
@@ -1403,6 +1453,10 @@ pub fn audit_refusal(db: &Database, user: &str, by: Option<&str>, method: &str, 
     }
     if written {
         let path = path.trim_start_matches('/');
+        let path = match path.char_indices().nth(SHOWN) {
+            Some((end, _)) => &format!("{}...", &path[..end]),
+            None => path,
+        };
         let said = saltydb_core::audit::said_by(format!("Refused: {method} {path}"), user, by);
         db.audit_event(user, "Request", path, said);
     }
@@ -1508,7 +1562,7 @@ pub fn gives_current(
         Some(by) => guesser(db, &format!("{by}\n{}", user.name), peer),
         None => guesser(db, &user.name, peer),
     };
-    if held_off(&who) {
+    if held_off(&who, user.enabled) {
         return false;
     }
     if verify_password(hash, password) {
@@ -1518,7 +1572,7 @@ pub fn gives_current(
         }
         return true;
     }
-    guessed_wrong(who);
+    guessed_wrong(who, false);
     if acting.is_none() {
         count();
     }
@@ -1538,7 +1592,7 @@ fn basic(db: &Arc<Database>, value: &str, peer: Option<std::net::IpAddr>) -> Opt
     let cfg = crate::config::security(db);
     let model = db.model();
     let who = guesser(db, user, peer);
-    if held_off(&who) {
+    if held_off(&who, model.user(user).is_some_and(|u| u.enabled)) {
         return None;
     }
     let verified = match model.user(user) {
@@ -1547,7 +1601,7 @@ fn basic(db: &Arc<Database>, value: &str, peer: Option<std::net::IpAddr>) -> Opt
                 spend_a_check(password);
                 // (Held off as any name is: one never held off was a
                 // disabled user's.)
-                guessed_wrong(who);
+                guessed_wrong(who, true);
                 return None;
             }
             let verified = match u.password_hash.as_deref() {
@@ -1558,8 +1612,12 @@ fn basic(db: &Arc<Database>, value: &str, peer: Option<std::net::IpAddr>) -> Opt
                 }
             };
             if !verified {
-                guessed_wrong(who);
+                guessed_wrong(who.clone(), false);
                 failed_login(db, &u.name, cfg.maximum_login_attempts);
+                if !db.model().user(&u.name).is_some_and(|u| u.enabled) {
+                    // (Disabled by it: enabled again, they begin anew.)
+                    GUESSES.lock().entry(who).and_modify(|g| g.disabled = true);
+                }
                 return None;
             }
             GUESSES.lock().remove(&who);
@@ -1595,7 +1653,7 @@ fn basic(db: &Arc<Database>, value: &str, peer: Option<std::net::IpAddr>) -> Opt
         }
         None => {
             spend_a_check(password);
-            guessed_wrong(who);
+            guessed_wrong(who, true);
             return None;
         }
     };
@@ -1652,7 +1710,7 @@ fn principal_with(model: &saltydb_core::Model, user: &str, groups: &[String], ad
     Some(principal)
 }
 
-fn bearer(db: &Arc<Database>, jwks: &Jwks, token: &str) -> Option<(Identity, Means)> {
+fn bearer(db: &Arc<Database>, jwks: &Arc<Jwks>, token: &str) -> Option<(Identity, Means)> {
     let cfg = crate::config::security(db).oauth.clone()?;
     crate::jwt::install();
     let header = jsonwebtoken::decode_header(token).ok()?;
@@ -1789,16 +1847,16 @@ mod tests {
         // guessed at twelve times (held off for 128 s) 100 s ago, older
         // than any of them.
         for n in 0..99 {
-            all.insert(who(n), Guesses { wrong: 1, last: ago(90 - n as u64 / 2) });
+            all.insert(who(n), Guesses { wrong: 1, last: ago(90 - n as u64 / 2), disabled: false });
         }
-        all.insert(who(1000), Guesses { wrong: 12, last: ago(100) });
+        all.insert(who(1000), Guesses { wrong: 12, last: ago(100), disabled: false });
         make_room(&mut all, 100);
         assert!((85..=91).contains(&all.len()), "{}", all.len());
         assert!(all.contains_key(&who(1000)), "the hold in force was let go");
         assert!(!all.contains_key(&who(0)) && all.contains_key(&who(98)));
         // Room is made even where every guesser is held off.
         let mut held: std::collections::HashMap<Guesser, Guesses> =
-            (0..50).map(|n| (who(n), Guesses { wrong: 14, last: ago(n as u64) })).collect();
+            (0..50).map(|n| (who(n), Guesses { wrong: 14, last: ago(n as u64), disabled: false })).collect();
         make_room(&mut held, 50);
         assert!(held.len() < 50 && held.contains_key(&who(0)), "{}", held.len());
         // Below the most, nothing goes.
@@ -2010,7 +2068,7 @@ mod tests {
         let file = dir.path().join("keys.json");
         let set = |kid: &str| format!(r#"{{"keys":[{{"kty":"oct","kid":"{kid}","k":"c2VjcmV0"}}]}}"#);
         let cfg = crate::config::OAuthConfig { jwks_file: Some(file.clone()), ..Default::default() };
-        let jwks = Jwks::default();
+        let jwks = Arc::new(Jwks::default());
         assert!(jwks.load(&cfg, false).is_err(), "no file yet");
         std::fs::write(&file, set("one")).unwrap();
         assert!(jwks.load(&cfg, false).unwrap().find("one").is_some());
@@ -2022,7 +2080,7 @@ mod tests {
         *jwks.refetched.lock() = Instant::now().checked_sub(JWKS_REFETCH_EVERY);
         assert!(jwks.load(&cfg, true).unwrap().find("three").is_some());
         assert!(
-            Jwks::default().load(&crate::config::OAuthConfig::default(), false).is_err(),
+            Arc::new(Jwks::default()).load(&crate::config::OAuthConfig::default(), false).is_err(),
             "neither a file nor a URL"
         );
     }
@@ -2031,7 +2089,7 @@ mod tests {
     fn a_provider_that_does_not_answer_is_not_asked_with_every_token() {
         // (Nothing listens there: refused at once.)
         let cfg = crate::config::OAuthConfig { jwks_url: Some("http://127.0.0.1:9/keys".into()), ..Default::default() };
-        let jwks = Jwks::default();
+        let jwks = Arc::new(Jwks::default());
         let first = jwks.load(&cfg, false).unwrap_err();
         let asked = jwks.failed.lock().as_ref().map(|(at, ..)| *at).expect("the failure is kept");
         assert_eq!(jwks.load(&cfg, false).unwrap_err(), first);
@@ -2052,7 +2110,7 @@ mod tests {
         let file = dir.path().join("jwks.json");
         let cfg = crate::config::OAuthConfig { jwks_file: Some(file.clone()), ..Default::default() };
         let set = |kid: &str| format!(r#"{{"keys":[{{"kty":"oct","kid":"{kid}","k":"c2VjcmV0"}}]}}"#);
-        let jwks = Jwks::default();
+        let jwks = Arc::new(Jwks::default());
         let hours = |h: u64| jwks.keys.write().as_mut().unwrap().at = epoch_ms() - h * 3_600_000 - 1;
         let has = |kid: &str| jwks.load(&cfg, false).is_ok_and(|s| s.find(kid).is_some());
         std::fs::write(&file, set("stolen")).unwrap();
@@ -2074,7 +2132,7 @@ mod tests {
     /// A key set's address on this machine that gives `answers` in turn to
     /// the connections made to it (`None`: closed without an answer), and
     /// the count of connections made.
-    fn provider(answers: Vec<Option<(u16, &'static str)>>) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    pub(super) fn provider(answers: Vec<Option<(u16, &'static str)>>) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
         use std::io::{BufRead, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/keys", listener.local_addr().unwrap());
@@ -2102,7 +2160,7 @@ mod tests {
         (url, made)
     }
 
-    const KEYS: &str = r#"{"keys":[{"kty":"oct","kid":"one","k":"c2VjcmV0"}]}"#;
+    pub(super) const KEYS: &str = r#"{"keys":[{"kty":"oct","kid":"one","k":"c2VjcmV0"}]}"#;
 
     /// A connection that fails (here closed before the answer, as a
     /// connection reset or a moment without sockets fails) is tried again
@@ -2112,14 +2170,14 @@ mod tests {
     fn a_connection_that_fails_is_tried_once_more() {
         let (url, made) = provider(vec![None, Some((200, KEYS))]);
         let cfg = crate::config::OAuthConfig { jwks_url: Some(url), ..Default::default() };
-        let jwks = Jwks::default();
+        let jwks = Arc::new(Jwks::default());
         assert!(jwks.load(&cfg, false).unwrap().find("one").is_some());
         assert_eq!(made.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert!(jwks.failed.lock().is_none());
 
         let (url, made) = provider(vec![Some((503, "")), Some((200, KEYS))]);
         let cfg = crate::config::OAuthConfig { jwks_url: Some(url), ..Default::default() };
-        assert!(Jwks::default().load(&cfg, false).is_err());
+        assert!(Arc::new(Jwks::default()).load(&cfg, false).is_err());
         assert_eq!(made.load(std::sync::atomic::Ordering::SeqCst), 1, "an answer is final");
     }
 
@@ -2132,7 +2190,7 @@ mod tests {
         let (url, made) = provider(vec![unavailable, unavailable, unavailable, unavailable, Some((200, KEYS))]);
         let made = || made.load(std::sync::atomic::Ordering::SeqCst);
         let cfg = crate::config::OAuthConfig { jwks_url: Some(url), ..Default::default() };
-        let jwks = Jwks::default();
+        let jwks = Arc::new(Jwks::default());
         let ago = |d: Duration| Instant::now().checked_sub(d).unwrap();
         let rewind = |by: Duration| jwks.failed.lock().as_mut().unwrap().0 = ago(by);
         let wait = || jwks.failed.lock().as_ref().map(|(.., w)| *w);

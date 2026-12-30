@@ -1578,7 +1578,7 @@ pub(crate) fn adopt_snapshot(
 /// checkpoint or a snapshot built before it writes. A node stopped before
 /// a checkpoint names them held run files with no checkpoint, which the
 /// open takes for a checkpoint that was lost, and did not open.
-const UNNAMED: &str = "runs.unnamed";
+pub(crate) const UNNAMED: &str = "runs.unnamed";
 
 /// Lists files (names in the directory of run files `runs`) as written
 /// and named by no checkpoint, on disk before they are written.

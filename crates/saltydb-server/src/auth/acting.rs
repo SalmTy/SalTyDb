@@ -76,7 +76,7 @@ mod tests {
         groups("boss", &[ADMIN]);
         let (secret, token) = new_api_token("web", None);
         db.execute(vec![Op::CreateApiToken { user: "boss".into(), token }]).unwrap();
-        let (sessions, jwks) = (Sessions::new(60), Jwks::default());
+        let (sessions, jwks) = (Sessions::new(60), Arc::new(Jwks::default()));
         // What a request is let in with, asked twice more as a request does
         // for its changes, and how often groups were read for it.
         let ask = |with: &[(&'static str, String)]| {

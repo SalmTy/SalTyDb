@@ -187,14 +187,17 @@ fn trim_partial_line(path: &std::path::Path) -> std::io::Result<u64> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
         Err(e) => return Err(e),
     };
-    // (A line is far shorter than what is read of the end.)
-    let (from, tail) = read_tail(&mut f, 1 << 20)?;
-    let len = from + tail.len() as u64;
-    let whole = match tail.iter().rposition(|b| *b == b'\n') {
-        Some(at) => from + at as u64 + 1,
-        // (No line end in a file this short: all of it is the partial line.)
-        None if from == 0 => 0,
-        None => return Ok(len),
+    // (More of the end is read until it holds a line's: a line may be long.)
+    let mut most = TAIL;
+    let (whole, len) = loop {
+        let (from, tail) = read_tail(&mut f, most)?;
+        let len = from + tail.len() as u64;
+        match tail.iter().rposition(|b| *b == b'\n') {
+            Some(at) => break (from + at as u64 + 1, len),
+            // (No line end in the whole file: all of it is the partial line.)
+            None if from == 0 => break (0, len),
+            None => most *= 4,
+        }
     };
     if whole < len {
         tracing::warn!(path = %path.display(), bytes = len - whole, "a partly written line taken off the end of the log");
@@ -203,6 +206,9 @@ fn trim_partial_line(path: &std::path::Path) -> std::io::Result<u64> {
     }
     Ok(whole)
 }
+
+/// What is read first of a log's end.
+const TAIL: u64 = 1 << 16;
 
 /// The last `most` bytes of a file (all of a shorter one), and where they
 /// start.
@@ -218,8 +224,20 @@ fn read_tail(f: &mut File, most: u64) -> std::io::Result<(u64, Vec<u8>)> {
 /// The last entry of a log (only the end of the newest file with one is read).
 fn last_entry(path: &std::path::Path) -> Option<AuditEntry> {
     files_of(path).iter().rev().find_map(|p| {
-        let (_, tail) = read_tail(&mut File::open(p).ok()?, 1 << 16).ok()?;
-        String::from_utf8_lossy(&tail).lines().rev().find_map(|l| serde_json::from_str::<AuditEntry>(l).ok())
+        let mut f = File::open(p).ok()?;
+        // (As much of the end as holds a whole entry: of one longer than what
+        // was read, an older file's last entry was taken for the log's, and
+        // the chain went on from there.)
+        let mut most = TAIL;
+        loop {
+            let (from, tail) = read_tail(&mut f, most).ok()?;
+            let text = String::from_utf8_lossy(&tail);
+            let found = text.lines().rev().find_map(|l| serde_json::from_str::<AuditEntry>(l).ok());
+            if found.is_some() || from == 0 {
+                return found;
+            }
+            most *= 4;
+        }
     })
 }
 
@@ -583,10 +601,13 @@ pub(crate) fn installed(actor: Option<Actor>) -> crate::ScopedRef<Option<Actor>>
     crate::ScopedRef::set(&ACTOR, actor)
 }
 
-/// What an entry of `user` says of a change made by `by`, who acts as them.
+/// What an entry of `user` says of a change made by `by`, who acts as them:
+/// that first. Every description begins with words of the server's own, and
+/// ends with whatever name or path a user chose (at the end, anybody wrote
+/// the same words into a request of their own).
 pub fn said_by(description: String, user: &str, by: Option<&str>) -> String {
     match by {
-        Some(by) => format!("{description} (by '{by}', acting as '{user}')"),
+        Some(by) => format!("(by '{by}', acting as '{user}') {description}"),
         None => description,
     }
 }
@@ -670,6 +691,34 @@ mod chain_tests {
         let log = AuditLog::open(other.clone(), Keeping::default());
         log.append(vec![entry(0)]);
         assert_eq!(verify(&other), Ok(1));
+    }
+
+    /// Regression: an entry longer than what was read of a log's end (a
+    /// refused request's text, chosen by who sent it) was passed over when
+    /// the log was opened: the next entry was chained to an older file's
+    /// last, or to none, and had an id again. So was a line cut short.
+    #[test]
+    fn a_long_last_entry_is_gone_on_from() {
+        for long in [40_000, 3 << 20] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(FILE);
+            let keeping = Keeping { max_bytes: 100, keep_days: 0 };
+            let log = AuditLog::open(path.clone(), keeping);
+            log.append([entry(0), entry(1)]);
+            log.append([AuditEntry { description: "x".repeat(long), object_name: "x".repeat(long), ..entry(2) }]);
+            assert_eq!(files_of(&path).len(), 2);
+            drop(log);
+            let log = AuditLog::open(path.clone(), Keeping::default());
+            log.append([entry(3)]);
+            assert_eq!(verify(&path), Ok(4), "an entry of {long} characters");
+            assert_eq!(log.read(|_| true).iter().map(|e| e.id).collect::<Vec<_>>(), [0, 1, 2, 3]);
+            drop(log);
+            let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+            f.write_all(&vec![b'x'; long]).unwrap();
+            drop(f);
+            AuditLog::open(path.clone(), Keeping::default()).append([entry(4)]);
+            assert_eq!(verify(&path), Ok(5), "a line of {long} characters cut short");
+        }
     }
 
     /// A name is replaced where it stands alone, in any case of letters, not

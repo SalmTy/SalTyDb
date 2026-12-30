@@ -32,7 +32,7 @@ pub struct Hosted {
     /// `Registry::closed`).
     open: std::sync::atomic::AtomicBool,
     sessions: Arc<crate::auth::Sessions>,
-    jwks: crate::auth::Jwks,
+    jwks: Arc<crate::auth::Jwks>,
     jobs: AsyncJobs,
     cellsets: Arc<crate::cellset::CellsetStore>,
     error_logs: Arc<crate::process::ErrorLogs>,
@@ -297,7 +297,7 @@ impl Registry {
                     db,
                     open: std::sync::atomic::AtomicBool::new(cluster.is_none()),
                     sessions,
-                    jwks: crate::auth::Jwks::default(),
+                    jwks: Default::default(),
                     jobs,
                     cellsets,
                     error_logs,
