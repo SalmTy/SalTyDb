@@ -134,21 +134,36 @@ or from a snapshot of the volume.
 
 ## Containers
 
-The repository's `Dockerfile` builds the server as a Linux image:
+Each release from 0.9.0-beta.28 on is on Docker Hub as
+[`tsalminen/saltydb`](https://hub.docker.com/r/tsalminen/saltydb), for Linux x64, tagged with its
+version; `latest` is the newest release. Its server is the one of the release's Linux archive:
+
+```bash
+docker run -p 127.0.0.1:8080:8080 -e SALTYDB_ADMIN_PASSWORD=choose-a-long-one -v saltydb-data:/var/lib/saltydb tsalminen/saltydb
+```
+
+(`127.0.0.1:` keeps the port to this machine. The server speaks plain HTTP until it is given a
+certificate, [`Server.Tls`](configuration.md): let other machines reach it over HTTPS alone. The
+first password has 12 characters at least.)
+
+To upgrade, read the release's notes, stop and remove the container and start the new version on the
+same volume. Name the version (`tsalminen/saltydb:0.9.0-beta.28`) in anything that is to stay as it is.
+
+The repository's `Dockerfile` builds the same image from the sources; the commands below then name
+`saltydb` in place of `tsalminen/saltydb`:
 
 ```bash
 docker build -t saltydb .
-docker run -p 8080:8080 -e SALTYDB_ADMIN_PASSWORD=choose-one -v saltydb-data:/var/lib/saltydb saltydb
 ```
 
-The image is built profile-guided, as a release is (three builds in the container; add
+It is built profile-guided, as a release is (three builds in the container; add
 `--build-arg PGO=0` for a plain build in a third of the time).
 
 The server runs in the container as a user of its own (`saltydb`, uid 10001), not as root. A
 volume that an earlier image wrote as root has to be given to that user once:
 
 ```bash
-docker run --rm -u 0 -v saltydb-data:/var/lib/saltydb --entrypoint chown saltydb -R 10001:10001 /var/lib/saltydb
+docker run --rm -u 0 -v saltydb-data:/var/lib/saltydb --entrypoint chown tsalminen/saltydb -R 10001:10001 /var/lib/saltydb
 ```
 
 Without a configuration of its own the container serves one database, `SalTyDB`, on port

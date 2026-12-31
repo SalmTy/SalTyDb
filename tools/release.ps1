@@ -3,7 +3,7 @@
 #   powershell -ExecutionPolicy Bypass -File tools\release.ps1 [-Version 0.9.0-beta.2]
 #   pwsh tools/release.ps1 [...]   (PowerShell 7, on Linux or Windows)
 #       [-Out release] [-Targets windows-x64,linux-x64] [-SkipTests] [-AllowDirty]
-#       [-NoTag] [-NoPush] [-Remote origin] [-NoPgo] [-NoRelease]
+#       [-NoTag] [-NoPush] [-Remote origin] [-NoPgo] [-NoRelease] [-NoImage]
 #   pwsh tools/release.ps1 -DryRun -BinDir target/debug [-Out ...]
 #
 # -DryRun checks the pipeline on this host without making a release: the
@@ -62,8 +62,15 @@
 #      ("## <version>") as its notes. The section and the GitHub CLI (gh)
 #      are looked for before anything is built. Only what was pushed is
 #      published; -NoRelease leaves it at the tag.
+#  10. The server's image on Docker Hub (tools/publish-image.ps1): the one the
+#      Linux package was tried in, tagged with the version and as `latest`.
+#      It needs this machine signed in there (docker login), which is looked
+#      at before anything is built. -NoImage leaves it out; so does a release
+#      without a guided Linux build made in the container (-NoPgo, -Targets,
+#      or on Linux, where the package is built outside it).
 param(
     [switch]$NoRelease,
+    [switch]$NoImage,
     [string]$Version,
     [string]$Out = "release",
     [string[]]$Targets,
@@ -195,6 +202,8 @@ $bumped = $false
 # The release's notes, before the version is changed or anything is built.
 $publishing = $pushing -and -not $NoRelease
 $notes = $null
+$imaging = $publishing -and -not $NoImage -and -not $NoPgo -and $onWindows -and [bool]($listed | Where-Object { $_.Os -eq "linux" })
+if ($imaging) { & "$root/tools/publish-image.ps1" -Check }
 if ($publishing) {
     if (-not (Get-Command gh -ErrorAction SilentlyContinue)) { throw "gh (the GitHub CLI) is not found: install it, or pass -NoRelease" }
     $wanted = if ($Version) { $Version } else { $current }
@@ -517,6 +526,14 @@ if ($publishing) {
         throw "gh release create failed (exit $LASTEXITCODE): the release is built, tagged and pushed; publish it with 'gh release create v$Version <archives> --notes-file $notesFile'"
     }
     Remove-Item $notesFile
+}
+
+# --- 10. The image on Docker Hub ---------------------------------------------
+if ($imaging) {
+    Step "Docker image $Version"
+    try { & "$root/tools/publish-image.ps1" -Version $Version -Out $Out } catch {
+        throw "the release is published, its image is not ($_): publish it with 'powershell -ExecutionPolicy Bypass -File tools\publish-image.ps1 -Version $Version'"
+    }
 }
 
 if ($DryRun) {

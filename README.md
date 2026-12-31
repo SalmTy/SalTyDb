@@ -102,7 +102,7 @@ your own.
 | --- | --- | --- |
 | Windows release | Windows x64 | Unpack `saltydb-<version>-windows-x64.zip` from the [Releases page](https://github.com/SalmTy/SalTyDb/releases/latest) ([quick start](#quick-start)) |
 | Linux release | Linux x64 | Unpack `saltydb-<version>-linux-x64.tar.gz` from the [Releases page](https://github.com/SalmTy/SalTyDb/releases/latest) ([quick start](#quick-start)) |
-| Docker image | Docker | Build the image from the repository's `Dockerfile` and run it ([below](#docker)) |
+| Docker image | Docker | Run [`tsalminen/saltydb`](https://hub.docker.com/r/tsalminen/saltydb) from Docker Hub ([below](#docker)) |
 | From source | Rust 1.99 or later (on Windows, the MSVC build tools) | `cargo build --release` ([below](#from-source)) |
 
 Running a server for real use, as a service, with users, TLS and backups, or as a cluster, is in
@@ -110,16 +110,19 @@ Running a server for real use, as a service, with users, TLS and backups, or as 
 
 #### Docker
 
+Each release is on Docker Hub as [`tsalminen/saltydb`](https://hub.docker.com/r/tsalminen/saltydb)
+(Linux x64), with the same server as the Linux archive:
+
 ```bash
-docker build -t saltydb .
-docker run -p 8080:8080 -e SALTYDB_ADMIN_PASSWORD=choose-one -v saltydb-data:/var/lib/saltydb saltydb
+docker run -p 127.0.0.1:8080:8080 -e SALTYDB_ADMIN_PASSWORD=choose-a-long-one -v saltydb-data:/var/lib/saltydb tsalminen/saltydb
 ```
+
+`latest` is the newest release; name a version (`tsalminen/saltydb:0.9.0-beta.28`) to stay on it.
 
 The container serves one database, `SalTyDB`, on port 8080, with sign-in: the administrator
 `Admin` signs in first with the password `SALTYDB_ADMIN_PASSWORD` gives (change it afterwards).
-Data and logs are kept in the `saltydb-data` volume. The image is built profile-guided, as a
-release is; `--build-arg PGO=0` builds it plainly in a third of the time. Mounting a
-configuration, secrets and a three-node cluster are in
+Data and logs are kept in the `saltydb-data` volume. Mounting a configuration, secrets, a
+three-node cluster and building the image yourself (`docker build -t saltydb .`) are in
 [installation](docs/installation.md#containers).
 
 #### From source

@@ -4,6 +4,12 @@ What changed in each release, newest first. A release's section here is the text
 release notes on GitHub (`tools/release.ps1` publishes it). What each milestone brought before
 the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 
+## Unreleased
+
+### Added
+
+- A Docker image of each release on Docker Hub, `tsalminen/saltydb`, from 0.9.0-beta.28 on: `docker run -p 127.0.0.1:8080:8080 -e SALTYDB_ADMIN_PASSWORD=... -v saltydb-data:/var/lib/saltydb tsalminen/saltydb` ([installation](docs/installation.md#containers)). Its server is the one of the Linux archive.
+
 ## 0.9.0-beta.28
 
 **Upgrade for these faults of 0.9.0-beta.27 and earlier versions**, each told under its heading below:

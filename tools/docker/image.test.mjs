@@ -51,3 +51,17 @@ test('no program of the image runs as its owner', () => {
   const runtime = stages().find(s => s.name === 'runtime');
   assert.match(runtime.lines.join('\n'), /find \/ -xdev -perm \/6000 -type f -exec chmod a-s \{\} \+/);
 });
+
+// The image people are sent to is the one a release publishes, and a release
+// looks for the sign-in before it builds anything.
+test('the pages name the image a release publishes', () => {
+  const read = file => readFileSync(new URL(`../../${file}`, import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+  const repository = /\[string\]\$Repository = "([^"]+)"/.exec(read('tools/publish-image.ps1'))[1];
+  for (const page of ['README.md', 'docs/installation.md', 'tools/docker/HUB.md']) {
+    const runs = read(page).split('\n').filter(l => /^docker run -p /.test(l));
+    assert.ok(runs.length > 0 && runs.every(l => l.endsWith(` ${repository}`)), page);
+  }
+  const release = read('tools/release.ps1');
+  const check = release.indexOf('publish-image.ps1" -Check');
+  assert.ok(check > 0 && check < release.indexOf('# --- 3. Checks'), 'the sign-in is looked at first');
+});
