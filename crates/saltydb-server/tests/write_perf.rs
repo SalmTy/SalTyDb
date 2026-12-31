@@ -3,7 +3,7 @@
 //! cluster of three (in one process, over the loopback), beside cells that are
 //! prepared and not decided, and beside transactions over two shards that write
 //! the same cube. A line a case, best read of several runs of two builds in
-//! turn. Ignored (performance measurement):
+//! turn. `WRITE_MS`: how long a case writes (1500). Ignored (performance measurement):
 //! `cargo test --release -p saltydb-server --test write_perf -- --ignored --nocapture`.
 
 /// The server binary's allocator.
@@ -21,14 +21,19 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const ELEMENTS: u32 = 200;
-const EACH: Duration = Duration::from_millis(1500);
+/// How long each case writes, in milliseconds, unless `WRITE_MS` says.
+const EACH: u64 = 1500;
 const WRITERS: [u32; 3] = [1, 8, 32];
 const IDS: [&str; 3] = ["a", "b", "c"];
+
+fn each() -> Duration {
+    Duration::from_millis(std::env::var("WRITE_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(EACH))
+}
 
 /// `writers` at once for a while, `cells` a write: the writes made a second,
 /// and what the median one took, in microseconds.
 fn written(db: &Arc<Database>, cube: &str, writers: u32, cells: u32) -> (f64, f64) {
-    let (began, until) = (Instant::now(), Instant::now() + EACH);
+    let (began, until) = (Instant::now(), Instant::now() + each());
     let writer = |w: u32| {
         let mut took = Vec::new();
         while Instant::now() < until {
@@ -57,7 +62,7 @@ fn rows(what: &str, db: &Arc<Database>, cube: &str, writers: &[u32]) {
     for (of, cells) in [("a cell", 1), ("100 cells", 100)] {
         for w in writers {
             let (a_second, median) = written(db, cube, *w, cells);
-            println!("| {what} | {of} | {w} | {a_second:.0} | {median:.0} |");
+            println!("| {what} | {of} | {w} | {a_second:.0} writes/s | {median:.1} us each |");
         }
     }
 }
@@ -130,7 +135,7 @@ fn leads(nodes: &[Arc<Registry>], group: Option<u32>) -> usize {
 #[test]
 #[ignore = "a measurement, for a release build"]
 fn what_a_write_costs() {
-    println!("| where | write | writers | a second | median us |\n| --- | --- | --- | --- | --- |");
+    println!("| where | write | writers | a second | median |\n| --- | --- | --- | --- | --- |");
     let dir = tempfile::tempdir().unwrap();
     let mut c = saltydb_core::DatabaseConfig::in_dir("W", dir.path().join("single"));
     c.storage.sync_mode = SyncMode::Never;
@@ -189,7 +194,7 @@ fn what_a_write_costs() {
                 let before = (made.load(Ordering::Relaxed), Instant::now());
                 rows(&format!("beside transactions of the cube through {from}"), &db(leader), cube, &[w]);
                 let a_second = f64::from(made.load(Ordering::Relaxed) - before.0) / before.1.elapsed().as_secs_f64();
-                println!("| the transactions through {from} | two cells | 2 beside {w} | {a_second:.0} | |");
+                println!("| the transactions through {from} | two cells | 2 beside {w} | {a_second:.0} writes/s | |");
             }
             stop.store(true, Ordering::Release);
         });

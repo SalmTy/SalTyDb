@@ -84,6 +84,9 @@ same error code.
 **MDX and cellsets**
 * `ExecuteMDX` returns `201` with the cellset; the last axis is the slicer, holding every cube
   dimension not on an axis (from `WHERE`, else the dimension's first element).
+* A cell a rule leaves its value with `STET` is an input to every reader (`RuleDerived` false, `Updateable`
+  268435713 where the reader may not write it). The reference server shows it as a rule's (true, 268435717) to a
+  reader who may not write it, and as an input to one who may.
 * Cell defaults: `FormatString` `0.00`, `Updateable` 258 (calculated: 268435460), `Language`
   1033; empty numeric cells are `Status: "Null"`, `Value: null`, `FormattedValue: "0.00"`;
   string cells are always `Data`.

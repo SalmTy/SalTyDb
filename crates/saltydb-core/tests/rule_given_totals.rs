@@ -332,3 +332,34 @@ fn totals_over_leaves_that_read_text_at_a_total() {
         assert_eq!(sums(&db, "Trip", "c", note), if note == "yes" { 10.0 } else { 0.0 });
     }
 }
+
+/// Rules for leaves alone give no total: none is looked for among the cells
+/// their sources stand at, at whatever total and after whatever write. With a
+/// statement for a total they are, and the total counts what it gives. (They
+/// were gone through for every source at every reading: of a total over 2,500
+/// elements, a quarter of what reading it after a write took.)
+#[test]
+fn totals_are_looked_for_where_a_rule_can_give_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = harbour(dir.path());
+    let looked = |fig: &str| {
+        saltydb_core::rules::stats::take();
+        let v = number(&db, "Quay", &["Coast", "Year", fig]);
+        (v, saltydb_core::rules::stats::take().totals_looked_for)
+    };
+    rules(&db, "Quay", "['b'] = N: ['a'] * ['e'];\n['c'] = N: ['b'] - DB('Dock', !Port, !Term, 'a') / 5;");
+    rules(&db, "Dock", "['b'] = N: ['a'] * 3;");
+    for (n, port) in PORTS.iter().enumerate() {
+        let n = n as f64 + 1.0;
+        write(&db, "Quay", &[port, "t1", "a"], CellValue::Number(n));
+        write(&db, "Quay", &[port, "t1", "e"], CellValue::Number(4.0));
+        write(&db, "Dock", &[port, "t2", "a"], CellValue::Number(10.0 * n));
+        let sum = n * (n + 1.0) / 2.0;
+        assert_eq!([looked("b"), looked("c")], [(4.0 * sum, 0), (2.0 * sum, 0)], "{port}");
+    }
+    // The leaves of c read what a rule gives the total.
+    rules(&db, "Quay", "['Coast', 'd'] = C: 7;\n['c'] = N: IF(['a'] > 0, ['Coast', 'd'], 0);");
+    let (v, times) = looked("c");
+    assert_eq!(v, 28.0);
+    assert!(times > 0);
+}

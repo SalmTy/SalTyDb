@@ -233,7 +233,7 @@ left_by! {
     checking_run_files_does_not_stay "CHECK_NOW";
     asking_for_aliases_does_not_stay "ASKED";
     splitting_totals_does_not_stay "SPLITTING";
-    a_registered_computation_does_not_stay "FLYING";
+    a_registered_computation_does_not_stay "IN_HAND";
     a_chain_of_cells_does_not_stay "CHAIN";
     the_depth_of_an_evaluation_does_not_stay "DEPTH";
     cells_being_evaluated_do_not_stay "ACTIVE";

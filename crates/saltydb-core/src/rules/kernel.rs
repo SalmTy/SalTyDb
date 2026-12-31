@@ -253,6 +253,9 @@ pub(super) struct KernelTables<'a> {
     /// The shapes of the names `DB` arguments work out (see
     /// [`DbArgPlan::Named`]): a number for each way of writing one.
     pub(super) shapes: FxHashMap<String, u32>,
+    /// The units of work these kernels may do, if there is a bound (see
+    /// `Budget`).
+    pub(super) budget: Option<Arc<Budget>>,
     /// Every cube is read here (no router to other nodes): cells may be
     /// left to the general evaluation, which the kernels' threads run
     /// without the router.
@@ -382,6 +385,14 @@ impl<'a> KernelSet<'a> {
             for t in &self.tables {
                 t.give.store(false, std::sync::atomic::Ordering::Relaxed);
             }
+        }
+        self
+    }
+
+    /// These, their kernels' work bounded.
+    pub(super) fn within(mut self, budget: &Arc<Budget>) -> Self {
+        for t in &mut self.tables {
+            t.budget = Some(budget.clone());
         }
         self
     }
@@ -530,6 +541,7 @@ impl<'a> KernelTables<'a> {
             as_was: before.is_some(),
             then: None,
             changed: None,
+            budget: None,
             reads_as_then: std::sync::OnceLock::new(),
             changed_ids: std::sync::OnceLock::new(),
             values: FxHashMap::default(),
@@ -1042,6 +1054,12 @@ pub(super) struct Kernel<'a> {
     pub(super) chain: std::cell::RefCell<CellMap<f64>>,
     /// Rule cells evaluated (a clock: a cell that read others is remembered).
     pub(super) reads: Cell<u64>,
+    /// What `reads` began at, and cells walked for totals: with the rule
+    /// cells evaluated the work done here (see `metered`).
+    reads_from: u64,
+    walked: Cell<u64>,
+    /// Units of the budget taken and not used yet.
+    credit: Cell<u64>,
     /// A rule led back to itself, or further down a chain than this kernel
     /// goes (`Kernels::most_depth`): nothing more is evaluated here.
     pub(super) gave_up: Cell<bool>,
@@ -1128,6 +1146,7 @@ impl Drop for Kernel<'_> {
         if self.run_chain_hits.get() > 0 {
             stats::bump(|s| s.kernel_run_chain_hits += self.run_chain_hits.get());
         }
+        note_work(self.reads.get() - self.reads_from + self.walked.get());
         let summed = self.sums.borrow().len() as u64;
         if summed > 0 {
             stats::bump(|s| s.kernel_sums += summed);
@@ -1276,8 +1295,9 @@ impl<'a> Kernel<'a> {
                     .iter()
                     .map(|w| Some(Arc::new(w.iter().map(|(e, _)| e).collect::<FxHashSet<_>>())))
                     .collect();
-                let (_, _, moved) =
-                    leaf_differences(t.model, t.cube, compiled, t.dims, &region, version, deps).ok()??;
+                let budget = t.budget.clone()?;
+                let then = Then { version, deps, leaves: None, budget, more: false };
+                let moved = leaf_differences(t.model, t.cube, compiled, t.dims, &region, &then).ok()??.differences;
                 let mut sum = crate::value::Sum::default();
                 sum.add(now);
                 let mut size = now.abs();
@@ -1325,7 +1345,7 @@ impl<'a> Kernel<'a> {
         // same region, product and month): one of them under the total,
         // and the total may have changed.
         if let Some(changed) = t.changed {
-            let aside = incremental_positions(t.cube, compiled)?;
+            let aside = incremental_positions(t.model, t.cube, compiled)?;
             let under = |k: &[ElementId]| {
                 weights.iter().enumerate().all(|(p, ws)| aside.contains(&p) || ws.weight_of(k[p]).is_some())
             };
@@ -1445,6 +1465,9 @@ impl<'a> Kernel<'a> {
             memo_len: Cell::new(memo_len),
             chain: Default::default(),
             reads: Cell::new(reads),
+            reads_from: reads,
+            walked: Cell::new(0),
+            credit: Cell::new(0),
             gave_up: Cell::new(false),
             careful: Cell::new(false),
             lost: Default::default(),
@@ -1461,13 +1484,31 @@ impl<'a> Kernel<'a> {
         }
     }
 
+    /// Takes units of work from the budget, where there is one (some at a
+    /// time: the threads share it).
+    #[inline]
+    fn affords(&self, units: u64) -> bool {
+        let Some(budget) = &self.tables.budget else { return true };
+        const AT_ONCE: u64 = 16;
+        let credit = self.credit.get();
+        if credit >= units {
+            self.credit.set(credit - units);
+            return true;
+        }
+        let more = units - credit;
+        let taken = budget.take(more + AT_ONCE);
+        self.credit.set(if taken { AT_ONCE } else { 0 });
+        taken
+    }
+
     /// Whether a rule cell is to be worked out: not where this kernel gave
-    /// up, goes no further down, or has the cell among its `lost`.
+    /// up, goes no further down, has no work left to do, or has the cell
+    /// among its `lost`.
     fn begins(&self, all: &Kernels<'a>, coords: &[ElementId], depth: u32) -> bool {
         if self.gave_up.get() {
             return false;
         }
-        let mut goes = depth <= all.most_depth;
+        let mut goes = depth <= all.most_depth && self.affords(1);
         if goes && self.careful.get() {
             let (key, mut lost) = (self.tables.cell_key(coords), self.lost.borrow_mut());
             goes = !lost.contains(&key);
@@ -1615,6 +1656,11 @@ impl<'a> Kernel<'a> {
             Some(_) => stats::bump(|s| s.kernel_walked += cells.min(u64::MAX as u128) as u64),
             None => stats::bump(|s| s.kernel_stored_walked += cells.min(u64::MAX as u128) as u64),
         }
+        let walks = cells.min(u64::MAX as u128) as u64;
+        if !self.affords(walks) {
+            return None;
+        }
+        self.walked.set(self.walked.get().saturating_add(walks));
         // (Timed where rules give the leaves and the total is a small one:
         // see `walk_pays`.)
         let timed = (self.compiled.is_some() && cells <= SLICE_TOTAL_CELLS).then(std::time::Instant::now);

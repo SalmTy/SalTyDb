@@ -839,7 +839,10 @@ security does not reach `DataAdmin` on the reference server, an entry for it inc
 * the most permissive level among the user's groups applies to exactly that cell (an entry on a
   consolidation does not reach its children); cells without an entry are unrestricted;
 * `READ` cells are read-only, and `NONE` cells show no value; both report `Updateable`
-  268435713, and writes to them fail (`400`, code 149);
+  268435713 (268435717 with `RuleDerived` where a rule gives the cell), and writes to them fail
+  (`400`, code 149). Of a `NONE` cell this says only whether a statement of the rules is for it,
+  also where the statement leaves the cell its stored value (`STET`): which way a condition of the
+  rule went would tell of data the user may not see;
 * consolidations still include restricted cells;
 * a spread needs the right to write the total it is written to as well as the leaves it reaches, and
   a relative one (`RP` with a reference) the right to read the reference and every populated leaf

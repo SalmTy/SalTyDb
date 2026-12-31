@@ -636,7 +636,7 @@ pub struct Principal {
     /// reference server).
     every_element: bool,
     /// Element rights per dimension (see `ElementRights`).
-    elements: RefCell<HashMap<NameKey, ElementRights>>,
+    elements: RefCell<rustc_hash::FxHashMap<NameKey, ElementRights>>,
     /// Rights per cube, and whether its values are masked (see
     /// `masks_values`).
     cubes: RefCell<HashMap<NameKey, (Level, bool)>>,
@@ -866,7 +866,7 @@ impl Principal {
             admin,
             data_admin,
             every_element,
-            elements: RefCell::new(HashMap::new()),
+            elements: Default::default(),
             cubes: RefCell::new(HashMap::new()),
             whole: RefCell::new(HashMap::new()),
             dimensions: RefCell::new(HashMap::new()),
@@ -1589,21 +1589,23 @@ impl Principal {
     }
 
     /// What is known of the user's rights on the elements of a dimension.
+    /// (Asked for every element of every cell written, twice: whether it may
+    /// be known of, and whether it may be written.)
     fn rights_of<'a>(
         &self,
-        all: &'a mut HashMap<NameKey, ElementRights>,
+        all: &'a mut rustc_hash::FxHashMap<NameKey, ElementRights>,
         model: &Model,
         dim: &str,
     ) -> &'a mut ElementRights {
-        match crate::name::with_key(dim, |k| all.contains_key(k)) {
-            true => crate::name::with_key(dim, |k| all.get_mut(k).expect("present")),
-            false => {
+        crate::name::with_key(dim, |key| {
+            if !all.contains_key(key) {
                 let cube = model.cube(&format!("{ELEMENT_SECURITY_PREFIX}{dim}")).ok().cloned();
                 let version = cube.as_ref().map_or(0, |c| c.data_version());
                 let own = self.themselves_alone(model, dim);
-                all.entry(NameKey::new(dim)).or_insert(ElementRights { cube, version, own, ..Default::default() })
+                all.insert(NameKey::new(dim), ElementRights { cube, version, own, ..Default::default() });
             }
-        }
+            all.get_mut(key).expect("known by now")
+        })
     }
 }
 
@@ -2148,6 +2150,27 @@ mod users_tests {
                 assert!(asked < 10, "{asked} users asked about: {query}");
             }
         }
+        // What is known of a dimension's elements is one thing by whatever
+        // spelling it is asked, and goes on from one element to the next;
+        // each dimension has its own.
+        let who = Principal::for_user(&model, "u1").unwrap();
+        let clients = model.dimension(CLIENTS).unwrap();
+        let [own, other] = ["u1", "u2"].map(|u| clients.lookup_default(u).unwrap());
+        for (n, clients) in [CLIENTS, "} clients", "}CLIENTS"].into_iter().enumerate() {
+            assert!(who.element_allows(&model, clients, own, Level::Read), "{clients}");
+            assert!(!who.element_allows(&model, clients, other, Level::Read), "{clients}");
+            assert!(who.element_allows(&model, ["Gauge", "gau ge", "GAUGE"][n], 0, Level::Write));
+            let known = who.elements.borrow();
+            let checked = |d: &str| known.get(&NameKey::new(d)).map(|e| e.checked);
+            assert_eq!((known.len(), checked(CLIENTS), checked("Gauge")), (2, Some(2 * n + 2), Some(n + 1)));
+        }
+        // One look finds it once it is known: the dimension's name is put in
+        // its normalized form once an element.
+        let before = crate::name::KEYS_MADE.get();
+        for _ in 0..50 {
+            assert!(who.element_allows(&model, "Gauge", 0, Level::Write));
+        }
+        assert_eq!(crate::name::KEYS_MADE.get() - before, 50);
     }
 }
 

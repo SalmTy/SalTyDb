@@ -320,6 +320,19 @@ impl Keeping {
         })
     }
 
+    /// For the leaves of `cube` as they were at a version of it and of the
+    /// cubes its rules lead to, where they are kept still.
+    pub(super) fn of_then(cube: &Cube, structure: u64, version: u64, deps: &[u64]) -> Option<Keeping> {
+        let kept = of(cube.instance())?;
+        let kept = kept.read();
+        let at = kept.at.as_ref()?;
+        (at.0 == structure && at.2 == version && *at.3 == *deps).then(|| Keeping {
+            cube: cube.instance(),
+            structure,
+            stamp: at.1,
+        })
+    }
+
     /// Sets the slots of the leaves kept (those `wanted`), and gives which
     /// they were (empty: none).
     pub(super) fn fill(

@@ -844,7 +844,7 @@ the entity carries an `@odata.id` instead.
 | --- | --- |
 | `0x01` | The caller may not write the cell: cell, element or cube security, a read-only user, the security overlay, a lock, another user's data reservation or a required one not held |
 | `0x02` | The caller may write the cell |
-| `0x04` | A rule or a calculated member gives the cell |
+| `0x04` | A rule or a calculated member gives the cell, whoever reads it (a cell a rule leaves its stored value with `STET` is an input, to a reader who may not write it too). Of a cell hidden from the caller: a statement of the rules is for it, whatever that gives |
 | `0x08` | The cell has a picklist: as `HasPicklist` shows it (see [Picklists](#picklists)), a writable leaf no rule gives only |
 | `0x10` | The cell was changed in the sandbox the query read (written there to other than the base's value), or is a consolidation with such a leaf beneath it in every dimension |
 | `0x0F00` | The caller's hold on the cell, as it is when the cell is read (a cellset read again after a hold was set or released shows it so; shown on read-only cells too): `0x100` none, `0x200` a leaf hold, `0x800` a consolidated hold |

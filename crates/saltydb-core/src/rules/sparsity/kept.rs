@@ -17,6 +17,8 @@ pub(in crate::rules) struct Latest {
     /// grows until then (a superset stays sound, its extra cells evaluate
     /// to zero).
     pub(in crate::rules) stale: usize,
+    /// What listing it took, and whether bringing it up to date paid.
+    pub(in crate::rules) upkeep: Upkeep,
 }
 
 /// Sets kept to be brought up to date, by cube, structure, region and
@@ -43,9 +45,60 @@ pub(in crate::rules) struct Delta {
     pub(in crate::rules) sets: FxHashMap<(usize, u64, bool), Option<Arc<KeySet>>>,
     /// A fixpoint did not converge: the set is computed in full instead.
     pub(in crate::rules) failed: bool,
+    /// What following the changes may still take (see `follows`).
+    budget: Arc<Budget>,
+    /// Whether the changes reach a cube, by its address (see
+    /// `changes_reach`).
+    reached: FxHashMap<usize, bool>,
     /// Follow every cell the statements read (where a change can change a
     /// value) instead of where they can be non-zero.
     pub(in crate::rules) dependency: bool,
+    /// The sets that rest on sets still being computed around them, each
+    /// with those it used and the round they were in: the same for as long as
+    /// each of these is in that round.
+    resting: FxHashMap<FrameKey, RestingSet>,
+}
+
+/// A set being computed: the cube, its region's fingerprint and whether
+/// areas may be enumerated.
+pub(in crate::rules) type FrameKey = (usize, u64, bool);
+type RestingSet = (Option<Arc<KeySet>>, Vec<(FrameKey, u64)>);
+
+/// The round the set of a key is in, where it is being computed.
+fn round_of(key: &FrameKey) -> Option<u64> {
+    IN_PROGRESS.with_borrow(|p| p.iter().rev().find(|f| f.key == *key).map(|f| f.round))
+}
+
+/// Keeps a set found as changes are followed that used the sets `used`, which
+/// are being computed around it. (Without, three cubes that read each other's
+/// totals had such sets gone through again down every way to them.)
+pub(in crate::rules) fn keep_resting(key: FrameKey, out: &Option<Arc<KeySet>>, mut used: Vec<FrameKey>) {
+    used.sort_unstable();
+    used.dedup();
+    let Some(used) = used.into_iter().map(|k| Some((k, round_of(&k)?))).collect() else { return };
+    DELTA.with_borrow_mut(|d| {
+        if let Some(d) = d {
+            d.resting.insert(key, (out.clone(), used));
+        }
+    });
+}
+
+/// A set kept so, where what it used is as it was (and is used now by who
+/// asks).
+pub(in crate::rules) fn resting(key: &FrameKey) -> Option<Option<Arc<KeySet>>> {
+    let (out, used) = DELTA.with_borrow(|d| d.as_ref()?.resting.get(key).cloned())?;
+    if used.iter().any(|(k, round)| round_of(k) != Some(*round)) {
+        return None;
+    }
+    IN_PROGRESS.with_borrow_mut(|p| {
+        for (k, _) in &used {
+            if let Some(f) = p.iter_mut().rev().find(|f| f.key == *k) {
+                f.reentered = true;
+            }
+        }
+    });
+    FRAMES_USED.with_borrow_mut(|u| u.extend(used.into_iter().map(|(k, _)| k)));
+    Some(out)
 }
 
 thread_local! {
@@ -56,24 +109,29 @@ pub(in crate::rules) fn delta_mode() -> bool {
     DELTA.with(|d| d.borrow().is_some())
 }
 
-/// Ends delta mode when dropped (errors included).
-struct DeltaGuard;
-
-impl Drop for DeltaGuard {
-    fn drop(&mut self) {
-        DELTA.with(|d| *d.borrow_mut() = None);
-    }
-}
-
 /// What `f` gives in delta mode over the cells `added` (see `Delta`), and
 /// whether a set it asked for could not be told so (`Delta::failed`).
 pub(in crate::rules) fn in_delta<T>(
     added: FxHashMap<usize, Arc<KeySet>>,
     dependency: bool,
+    budget: &Arc<Budget>,
     f: impl FnOnce() -> T,
 ) -> (T, bool) {
-    DELTA.with(|d| *d.borrow_mut() = Some(Delta { added, sets: FxHashMap::default(), failed: false, dependency }));
-    let _guard = DeltaGuard;
+    let delta = Delta {
+        added,
+        sets: FxHashMap::default(),
+        failed: false,
+        dependency,
+        budget: budget.clone(),
+        reached: FxHashMap::default(),
+        resting: FxHashMap::default(),
+    };
+    // (What was being followed or listed before, if anything, goes on after
+    // it. A set being listed on this thread is not what is followed here: it
+    // may be one of the same cells, and what is known of it so far was taken
+    // for what the changes add.)
+    let _delta = crate::ScopedRef::set(&DELTA, Some(delta));
+    let _apart = apart();
     let out = f();
     (out, DELTA.with(|d| d.borrow().as_ref().is_none_or(|d| d.failed)))
 }
@@ -85,6 +143,87 @@ pub(in crate::rules) fn delta_failed() {
             d.failed = true;
         }
     });
+}
+
+/// Units of work (see `consolidate::metered`) a set followed counts for, and
+/// how many of its cells for another.
+const SET_UNITS: u64 = 64;
+const CELLS_A_UNIT: usize = 8;
+
+/// Runs `f` as if no changes were being followed: totals that a name in a
+/// rule rests on are asked for as changes are followed, and are of all their
+/// cells, not of those that changed.
+pub(in crate::rules) fn not_following<R>(f: impl FnOnce() -> R) -> R {
+    if !delta_mode() {
+        return f();
+    }
+    let _delta = crate::ScopedRef::set(&DELTA, None);
+    let _apart = apart();
+    f()
+}
+
+/// Has the thread list sets as if none were being listed on it, until this
+/// is dropped.
+fn apart() -> impl Sized {
+    (
+        crate::ScopedRef::set(&IN_PROGRESS, Vec::new()),
+        crate::ScopedRef::set(&FRAMES_USED, Vec::new()),
+        crate::ScopedRef::set(&CHOICES, FxHashMap::default()),
+    )
+}
+
+/// Whether a cell written since is one of a cube's or of one its rules lead
+/// to, where changes are followed. (Asked before a set is followed: a report
+/// whose hundred rows each read a cube of their own went through all of
+/// those for a cell written to one.)
+pub(in crate::rules) fn changes_reach(model: &Model, cube: &Cube, compiled: Option<&Compiled>) -> bool {
+    let address = cube.instance() as usize;
+    if let Some(known) = DELTA.with_borrow(|d| d.as_ref().and_then(|d| d.reached.get(&address).copied())) {
+        return known;
+    }
+    let written = |a: usize| DELTA.with_borrow(|d| d.as_ref().is_none_or(|d| d.added.contains_key(&a)));
+    let reached = written(address)
+        || compiled.is_some_and(|c| match reach(model, cube, c) {
+            Some(reach) => {
+                reach.cubes.iter().any(|name| model.cube(name).is_ok_and(|other| written(other.instance() as usize)))
+            }
+            None => true,
+        });
+    DELTA.with_borrow_mut(|d| {
+        if let Some(d) = d {
+            d.reached.insert(address, reached);
+        }
+    });
+    reached
+}
+
+/// The units that listing a set of so many cells counts for.
+pub(in crate::rules) fn set_units(cells: usize) -> u64 {
+    SET_UNITS + (cells / CELLS_A_UNIT) as u64
+}
+
+/// Whether the changes are followed into one more set, which the budget has
+/// to cover; `false`: what they lead to is given up. (A set that rests on
+/// one being followed is not kept for whoever asks next, and three cubes that
+/// read each other's totals in four ways each were gone through again and
+/// again, down every way to it: 3.4 s for four totals that take 0.08 afresh.)
+/// `ruled`: rules give cells of its cube. (Of one without, the cells written
+/// are looked through and no more.)
+pub(in crate::rules) fn follows(ruled: bool) -> bool {
+    let budget = DELTA.with_borrow(|d| d.as_ref().map(|d| d.budget.clone()));
+    let goes = budget.is_none_or(|b| b.take(if ruled { SET_UNITS } else { 1 }));
+    if !goes {
+        delta_failed();
+    }
+    goes
+}
+
+/// Counts the cells of a set followed.
+pub(in crate::rules) fn followed(cells: usize) {
+    let budget = DELTA.with_borrow(|d| d.as_ref().map(|d| d.budget.clone()));
+    if budget.is_some_and(|b| !b.take((cells / CELLS_A_UNIT) as u64)) {
+        delta_failed();
+    }
 }
 
 /// Whether delta mode follows every cell the statements read (see
@@ -121,7 +260,9 @@ pub(in crate::rules) fn data_versions<'m>(
 /// The last set computed for the same cube, structure and region, with the
 /// cells that became non-zero since added (through the rules, as far as
 /// they lead). `None` when there is none, the change logs do not reach back
-/// to it, or too much changed.
+/// to it, too much changed, or following that takes more than listing the set
+/// again does (the next times it is then listed without trying, as kept
+/// totals are worked out: see `consolidate::Upkeep`).
 pub(in crate::rules) fn updated_set(
     model: &Model,
     cube: &Cube,
@@ -132,10 +273,15 @@ pub(in crate::rules) fn updated_set(
     now: &[(&Cube, u64)],
 ) -> Result<Option<Arc<KeySet>>> {
     let slot = (key.cube, key.generation, key.region, key.dense);
-    let Some((then, keys, mut stale)) =
-        NZ_LATEST.read().get(&slot).and_then(|l| Some((l.versions.clone(), l.keys.upgrade()?, l.stale)))
+    let Some((then, keys, mut stale, mut upkeep)) =
+        NZ_LATEST.read().get(&slot).and_then(|l| Some((l.versions.clone(), l.keys.upgrade()?, l.stale, l.upkeep)))
     else {
         return Ok(None);
+    };
+    let book = |upkeep: Upkeep| {
+        if let Some(l) = NZ_LATEST.write().get_mut(&slot) {
+            l.upkeep = upkeep;
+        }
     };
     if then.len() != now.len() {
         return Ok(None);
@@ -178,10 +324,17 @@ pub(in crate::rules) fn updated_set(
     let out = if added.is_empty() {
         keys
     } else {
-        let (more, failed) = in_delta(added, false, || nonzero_keys(model, cube, compiled, dims, region, 0, key.dense));
+        if let Err(rests) = upkeep.tries() {
+            book(rests);
+            return Ok(None);
+        }
+        let budget = upkeep.set_budget(keys.len());
+        let (more, failed) =
+            in_delta(added, false, &budget, || nonzero_keys(model, cube, compiled, dims, region, 0, key.dense));
         let more = more?;
         match more {
             Some(more) if !failed => {
+                upkeep = upkeep.came_through();
                 if more.is_empty() {
                     keys
                 } else {
@@ -203,7 +356,13 @@ pub(in crate::rules) fn updated_set(
                     Arc::new(keys.union(more))
                 }
             }
-            _ => return Ok(None),
+            _ => {
+                // (Not where the query was cancelled.)
+                crate::cancel::check()?;
+                stats::bump(|s| s.nonzero_in_vain += 1);
+                book(upkeep.given_up());
+                return Ok(None);
+            }
         }
     };
     stats::bump(|s| s.nonzero_updates += 1);
@@ -213,6 +372,7 @@ pub(in crate::rules) fn updated_set(
             versions: now.iter().map(|(c, v)| (c.instance() as usize, *v)).collect(),
             keys: Arc::downgrade(&out),
             stale,
+            upkeep,
         },
     );
     Ok(Some(out))
@@ -239,6 +399,14 @@ pub(in crate::rules) struct Frame {
     pub(in crate::rules) single: Vec<bool>,
     pub(in crate::rules) approx: Option<Arc<KeySet>>,
     pub(in crate::rules) reentered: bool,
+    /// Which round of a set's computation it is: another for every one.
+    pub(in crate::rules) round: u64,
+}
+
+/// A number no other round has.
+pub(in crate::rules) fn next_round() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Most rounds of a self-referencing non-zero set before it is treated as

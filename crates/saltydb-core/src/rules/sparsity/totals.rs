@@ -83,14 +83,21 @@ pub(in crate::rules) fn given_to_totals(
     Totals { model, known: FxHashMap::default() }.given(cube, compiled, dims, at, depth)
 }
 
-/// Whether a statement can give one of the totals among some cells.
+/// Whether a statement can give one of the totals among some cells. (Asked of
+/// every source of every statement. Rules for leaves alone give none, which
+/// takes no look at the cells: of a total over 2,500 elements they were a
+/// quarter of what reading it again after a write took.)
 pub(in crate::rules) fn gives_totals(compiled: &Compiled, dims: &[Arc<Dimension>], at: &Stand) -> bool {
+    if !compiled.total_rules {
+        return false;
+    }
     let total = totals_at(dims, at);
     total.contains(&true) && landing(compiled, dims, at, &total).next().is_some()
 }
 
 /// By position: whether one of its elements is a total.
 fn totals_at(dims: &[Arc<Dimension>], at: &Stand) -> Vec<bool> {
+    stats::bump(|s| s.totals_looked_for += 1);
     let each = at.ids.iter().zip(&at.any).zip(dims);
     each.map(|((ids, any), d)| match ids {
         Some(ids) => ids.iter().any(|e| !d.element_type(*e).is_leaf()),
@@ -204,7 +211,7 @@ impl Totals<'_> {
         if let Some(known) = self.known.get(&asked) {
             return Ok(known.clone());
         }
-        if self.known.len() >= MOST_ASKED || depth > 16 {
+        if self.known.len() >= MOST_ASKED || depth > deepest() {
             return Ok(None);
         }
         self.known.insert(asked, None);

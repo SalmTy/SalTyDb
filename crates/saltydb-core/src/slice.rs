@@ -42,6 +42,14 @@ pub(crate) struct Slice {
     pub combinations: u128,
 }
 
+/// Leaf combinations cells cover, summed over the cells.
+pub(crate) fn combinations<'a>(dims: &[Arc<Dimension>], cells: impl Iterator<Item = &'a [ElementId]>) -> u128 {
+    cells.fold(0, |all, c| {
+        let of = c.iter().zip(dims).fold(1u128, |n, (&e, d)| n.saturating_mul(d.leaf_weights(e).len() as u128));
+        all.saturating_add(of)
+    })
+}
+
 const NONE: u32 = u32::MAX;
 /// The largest grid of requested element combinations kept as a table.
 const GRID_LIMIT: usize = 1 << 22;
@@ -52,7 +60,6 @@ impl Slice {
         let mut elements: Vec<FxHashMap<ElementId, u32>> = vec![FxHashMap::default(); n];
         let mut by_key: FxHashMap<Box<[u32]>, usize> = FxHashMap::default();
         let mut repeats = Vec::new();
-        let mut combinations: u128 = 0;
         for (t, coords) in targets.iter().enumerate() {
             let key: Box<[u32]> = coords
                 .iter()
@@ -68,10 +75,8 @@ impl Slice {
                     by_key.insert(key, t);
                 }
             }
-            let c =
-                coords.iter().zip(dims).fold(1u128, |acc, (&e, d)| acc.saturating_mul(d.leaf_weights(e).len() as u128));
-            combinations = combinations.saturating_add(c);
         }
+        let combinations = combinations(dims, targets.iter().copied());
         let counts: Vec<u32> = elements.iter().map(|m| m.len() as u32).collect();
         let mut index = Vec::with_capacity(n);
         let mut entries = Vec::with_capacity(n);
@@ -730,13 +735,14 @@ pub(crate) struct SliceEntry {
     pub version: u64,
     /// The cells' sums, with the digits they keep beyond their values:
     /// brought up to date, they stay the sums of the cells that are there.
-    pub sums: Vec<crate::value::Sum>,
+    pub sums: Arc<Vec<crate::value::Sum>>,
+    /// (Not here while the slice is brought up to date: who does has them.)
     pub leaves: Option<SliceLeaves>,
-    /// Times brought up to date by differences since computed in full.
-    pub updates: u32,
     /// The cells' tables (rule slices: the entry is brought up to date
     /// through them, and making them for 40,000 cells takes 7 ms).
     pub slice: Option<Arc<Slice>>,
+    /// Whether bringing it up to date pays (rule slices).
+    pub upkeep: crate::rules::Upkeep,
 }
 
 impl SliceEntry {
@@ -877,10 +883,49 @@ pub(crate) fn keeping_none<R>(f: impl FnOnce() -> R) -> R {
     crate::scoped(&KEEP_NONE, true, f)
 }
 
-/// One cached slice, locked while it is computed or brought up to date (so
-/// concurrent queries of the same cells wait for one computation instead of
-/// repeating it).
-pub(crate) type Slot = std::sync::Arc<parking_lot::Mutex<Option<SliceEntry>>>;
+/// One cached slice. Its lock is held to look at it and to put another in
+/// its place, never while leaves are worked out: a leaf may need totals of
+/// this very slice (by way of other cubes, those of the period before), and
+/// the query that held the lock waited for itself. Who brings the slice up to
+/// date says so (`updating`), for the others to wait for or not: see
+/// `rules::consolidate::upkeep`.
+pub(crate) type Slot = std::sync::Arc<KeptSlice>;
+
+#[derive(Default)]
+pub(crate) struct KeptSlice {
+    state: parking_lot::Mutex<SliceState>,
+    /// Told when the slice is no longer being brought up to date.
+    done: parking_lot::Condvar,
+}
+
+#[derive(Default)]
+pub(crate) struct SliceState {
+    pub entry: Option<SliceEntry>,
+    /// A query is bringing the slice up to date.
+    pub updating: bool,
+}
+
+impl KeptSlice {
+    pub(crate) fn lock(&self) -> parking_lot::MutexGuard<'_, SliceState> {
+        self.state.lock()
+    }
+
+    fn try_lock(&self) -> Option<parking_lot::MutexGuard<'_, SliceState>> {
+        self.state.try_lock()
+    }
+
+    /// Waits a moment for the slice to have been brought up to date.
+    pub(crate) fn wait(&self, state: &mut parking_lot::MutexGuard<'_, SliceState>) {
+        self.done.wait_for(state, std::time::Duration::from_millis(20));
+    }
+
+    /// The slice is no longer being brought up to date.
+    pub(crate) fn updated(&self, mut state: parking_lot::MutexGuard<'_, SliceState>) {
+        state.updating = false;
+        drop(state);
+        self.done.notify_all();
+    }
+}
 
 /// A kept slice's cells, end to end in one shared allocation (memory audit
 /// 1: they were a boxed key each, a pointer and an allocation per cell
@@ -958,7 +1003,7 @@ impl SliceCache {
         let mut bytes = vec(&self.slots) + vec(&self.stored);
         for (targets, _, slot) in &self.slots {
             bytes += targets.bytes();
-            if let Some(e) = slot.try_lock().as_ref().and_then(|g| g.as_ref()) {
+            if let Some(e) = slot.try_lock().as_ref().and_then(|g| g.entry.as_ref()) {
                 bytes += vec(&e.deps) + vec(&e.sums);
                 bytes += e.leaves.as_ref().map_or(0, |l| l.bytes(arity));
                 // (Shared with what holds it besides, if anything: counted
@@ -976,7 +1021,7 @@ impl SliceCache {
             // (Not waited for: a slot's lock is held while its cells are
             // worked out, which may need the cache this is asked under. A
             // slot busy now is left out of the count.)
-            if let Some(e) = slot.try_lock().as_ref().and_then(|g| g.as_ref()) {
+            if let Some(e) = slot.try_lock().as_ref().and_then(|g| g.entry.as_ref()) {
                 leaves += e.leaves.as_ref().map_or(0, |l| l.len());
                 values += e.sums.len();
             }
@@ -1066,8 +1111,11 @@ impl SliceCache {
         // hold too much together (a slot being worked out now is counted
         // by its cells alone: its lock is not waited for, see `held`).
         let holds = |(cells, _, slot): &(Targets, u64, Slot)| {
-            let leaves =
-                slot.try_lock().as_ref().and_then(|g| g.as_ref()).and_then(|e| e.leaves.as_ref().map(|l| l.len()));
+            let leaves = slot
+                .try_lock()
+                .as_ref()
+                .and_then(|g| g.entry.as_ref())
+                .and_then(|e| e.leaves.as_ref().map(|l| l.len()));
             cells.len() + leaves.unwrap_or(0)
         };
         let mut held: usize = self.slots.iter().map(holds).sum();
@@ -1230,13 +1278,13 @@ mod tests {
             for l in 0..per as u32 {
                 leaves.set(&[l, 1], 1.0);
             }
-            *slot.lock() = Some(SliceEntry {
+            slot.lock().entry = Some(SliceEntry {
                 deps: Vec::new(),
                 version: 1,
-                sums: Vec::new(),
+                sums: Default::default(),
                 leaves: Some(leaves),
-                updates: 0,
                 slice: None,
+                upkeep: Default::default(),
             });
         }
         let kept = (0..8u32).filter(|&i| {

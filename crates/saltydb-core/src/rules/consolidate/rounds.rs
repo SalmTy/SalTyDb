@@ -593,6 +593,31 @@ pub(in crate::rules) fn kernel_rounds_split<'a>(
     }
 }
 
+/// [`kernel_rounds_split`] of the leaves of a block of `keys`: the cells of
+/// one series to one thread (see `compile::Series`), where a chain can hold
+/// them.
+pub(in crate::rules) fn leaf_rounds<'a>(
+    compiled: &Compiled,
+    dims: &[Arc<Dimension>],
+    tables: &'a KernelSet<'a>,
+    keys: &KeySet,
+    block: std::ops::Range<usize>,
+    slots: &mut [f64],
+    cell: &(dyn Fn(&Kernels<'a>, usize) -> Option<f64> + Sync),
+) {
+    let pins = ChainPins::of(compiled, dims);
+    let skip = compiled.series().map_or(0, |s| s.skip);
+    let series =
+        |i: usize| pins.holds(&keys.key(block.start + i)).then(|| keys.series_hash(block.start + i, skip) as usize);
+    let run_end = |i: usize, most: usize| series_end(keys, block.start, skip, i + 1, block.len(), most);
+    let split = match compiled.series() {
+        Some(s) if s.pos == 0 => KernelSplit::Runs(&series, &run_end),
+        Some(_) => KernelSplit::Series(&series),
+        None => KernelSplit::Contiguous,
+    };
+    kernel_rounds_split(tables, slots, split, cell);
+}
+
 /// The values of a block of rule leaves (`0` for those not `wanted`). With
 /// a detached view, kernels evaluate what they can, large blocks on several
 /// threads; the other leaves are read the usual way.
@@ -624,19 +649,7 @@ pub(in crate::rules) fn leaf_values(
                 Some(0.0)
             }
         };
-        // The cells of one series to one thread (see `compile::Series`),
-        // where a chain can hold them.
-        let pins = ChainPins::of(compiled, dims);
-        let skip = compiled.series().map_or(0, |s| s.skip);
-        let series =
-            |i: usize| pins.holds(&keys.key(block.start + i)).then(|| keys.series_hash(block.start + i, skip) as usize);
-        let run_end = |i: usize, most: usize| series_end(keys, block.start, skip, i + 1, block.len(), most);
-        let split = match compiled.series() {
-            Some(s) if s.pos == 0 => KernelSplit::Runs(&series, &run_end),
-            Some(_) => KernelSplit::Series(&series),
-            None => KernelSplit::Contiguous,
-        };
-        kernel_rounds_split(tables, out, split, &cell);
+        leaf_rounds(compiled, dims, tables, keys, block.clone(), out, &cell);
         for slot in out.iter_mut() {
             if slot.to_bits() == VALUE_NONE {
                 *slot = f64::from_bits(VALUE_UNSET);

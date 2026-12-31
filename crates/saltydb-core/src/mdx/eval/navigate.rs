@@ -137,6 +137,7 @@ impl<'a> Evaluator<'a> {
     /// alone is another: the cell is one the user may not read, and not
     /// the row's own in its place.
     pub(super) fn eval_hiding(&mut self, e: &Expr, ctx: &[Mem], limit: Option<usize>) -> Result<(V, bool)> {
+        hiding::note_asked_hiding();
         let before = self.met_hidden.replace(false);
         let v = self.eval(e, ctx, limit);
         let hidden = self.met_hidden.replace(before);
@@ -163,9 +164,17 @@ impl<'a> Evaluator<'a> {
     /// An expression read for its value: also a set of the one member that
     /// is hidden from the user is a hidden cell.
     pub(super) fn eval_read(&mut self, e: &Expr, ctx: &[Mem]) -> Result<V> {
-        match self.eval_hiding(e, ctx, None)? {
-            (v, true) if Self::is_nowhere(&v) => self.hidden_cell(),
-            (v, _) => Ok(v),
+        // (`eval_hiding`, but that a value with nothing hidden on the way, as
+        // every one is for most users, is handed on as it came.)
+        let before = self.met_hidden.replace(false);
+        let v = self.eval(e, ctx, None);
+        if !self.met_hidden.get() {
+            self.met_hidden.set(before);
+            return v;
+        }
+        match v? {
+            v if Self::is_nowhere(&v) => self.hidden_cell(),
+            v => Ok(v),
         }
     }
 

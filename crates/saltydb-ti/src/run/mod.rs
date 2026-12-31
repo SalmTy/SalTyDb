@@ -974,7 +974,22 @@ impl<'db> Run<'db, '_> {
     /// before is gone (or, of the cluster's doing, may have been made). (In a
     /// process it called, that was an error of the called one: the caller went
     /// on, and committed what came after without what had come before.)
+    ///
+    /// (Asked after every statement and every condition: two looks where the
+    /// run goes on. What it says is put together where it ends.)
+    #[inline]
     fn cut_off(&self) -> Option<String> {
+        if self.lost.is_none() && !self.unreached.any() {
+            return None;
+        }
+        self.told_cut_off()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn told_cut_off(&self) -> Option<String> {
+        #[cfg(test)]
+        cut_off_tests::TOLD.set(cut_off_tests::TOLD.get() + 1);
         self.ended().map(|(why, what)| format!("{why} {what}"))
     }
 
@@ -1673,6 +1688,8 @@ impl<'db> Run<'db, '_> {
 
 mod builtins;
 mod command;
+#[cfg(test)]
+mod cut_off_tests;
 mod effects;
 mod extensions;
 pub use extensions::LOCALS;

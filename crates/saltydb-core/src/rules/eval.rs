@@ -295,6 +295,7 @@ pub(super) fn read_inner(
     }
     let _active = ActiveGuard(active);
     stats::bump(|s| s.reads += 1);
+    note_work(1);
     stats::trace();
     let kind = kind_of(cube, dims, coords);
     let ctx = Ctx { model, cube, compiled, dims, coords, leaf: kind == CellKind::Numeric, totals: None };
@@ -663,9 +664,8 @@ pub fn applies(
 
 /// Whether a statement of the rules is for the cell (its area holds it
 /// and its qualifier fits the cell), whether or not it leaves the cell its
-/// value (`STET`, `CONTINUE`): what the reference server says of a cell
-/// the reader may not write (a rule gives it, `RuleDerived`). Asked of the
-/// rules and the dimensions alone.
+/// value (`STET`, `CONTINUE`): what is told of a cell the reader may not
+/// see. Asked of the rules and the dimensions alone, never of data.
 pub fn covers(cube: &Cube, compiled: &Compiled, dims: &[Arc<Dimension>], coords: &[ElementId]) -> bool {
     statement_for(compiled, coords, kind_of(cube, dims, coords)).is_some()
 }

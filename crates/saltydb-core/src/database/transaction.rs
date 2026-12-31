@@ -367,6 +367,11 @@ impl Transaction<'_> {
                 "the process has no security access (HasSecurityAccess)",
             ));
         }
+        // (Cells written, elements and edges added: one look at each. The
+        // operations of a load are many, and were gone through four times.)
+        if super::entering::ask_nothing(&ops) {
+            return self.execute_entered(ops);
+        }
         let ops = super::entering::with_guards_deleted(&self.model, ops);
         super::entering::keep_unlocked(&self.model, &ops)?;
         super::entering::keep_listed(&self.model, &ops)?;

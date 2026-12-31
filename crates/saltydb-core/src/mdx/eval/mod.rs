@@ -876,15 +876,15 @@ pub struct Evaluator<'a> {
     /// the sum over 20 groups summed the 20
     /// at each of 40,000 cells; a rank among 2,000 evaluated the 2,000
     /// values at each of 2,000 rows.
-    kept_aggregates: HashMap<KeptKey, (Arc<Vec<Tuple>>, V)>,
-    rank_tables: HashMap<KeptKey, (Arc<Vec<Tuple>>, Arc<RankTable>)>,
+    kept_aggregates: rustc_hash::FxHashMap<KeptKey, (Arc<Vec<Tuple>>, V)>,
+    rank_tables: rustc_hash::FxHashMap<KeptKey, (Arc<Vec<Tuple>>, Arc<RankTable>)>,
     /// `Order`, `TopCount` (in full) and `Filter` of such a set, the same
     /// way (a calculated member ordering a set of 20,000 sorted it at each
     /// of 1,000 cells: 30 s): the set, and the places in it of the result's
     /// tuples in their order. (A copy of the result's tuples was kept, a
     /// vector each, for every context it was worked out in: memory audit
     /// 16.)
-    kept_sets: HashMap<KeptKey, (Arc<Vec<Tuple>>, Arc<[u32]>)>,
+    kept_sets: rustc_hash::FxHashMap<KeptKey, (Arc<Vec<Tuple>>, Arc<[u32]>)>,
     /// The tuples `kept_sets` holds together (no more than `KEPT_TUPLES`).
     kept_tuples: usize,
     /// Whether all tuples of such a set are of the same hierarchies, by its
@@ -893,12 +893,12 @@ pub struct Evaluator<'a> {
     uniform: HashMap<usize, (Arc<Vec<Tuple>>, bool)>,
     /// Those of them a noting pass has noted the cells of (see
     /// `prefetch_for`): noted once, not at every cell.
-    noted: std::collections::HashSet<KeptKey>,
+    noted: rustc_hash::FxHashSet<KeptKey>,
     /// The first tuples of a filter of such a set, where only those were
     /// asked for (its first item): the set (held), the tuples found, and
     /// whether they are all that pass. Asked again at the same key for no
     /// more than these, they are given from here.
-    limited: HashMap<KeptKey, (Arc<Vec<Tuple>>, Arc<Vec<Tuple>>, bool)>,
+    limited: rustc_hash::FxHashMap<KeptKey, (Arc<Vec<Tuple>>, Arc<Vec<Tuple>>, bool)>,
     /// Whether no tuple of such a set is in it twice, by its address
     /// (held): what is left of it by `Except` or `Intersect` then needs
     /// no second look.
@@ -927,13 +927,16 @@ pub struct Evaluator<'a> {
     hid: bool,
     /// Functions over a set that is the same everywhere which read a hidden
     /// cell, by their keys (see `keep_hidden`, `mark`).
-    hidden_at: std::collections::HashSet<KeptKey>,
+    hidden_at: rustc_hash::FxHashSet<KeptKey>,
 }
 
 /// See `Evaluator::kept_aggregates`: the set's and the expression's
 /// addresses, the function, the place it is worked out in, and the context
 /// with the set's hierarchies set to its first tuple.
-type KeptKey = (usize, usize, u8, Option<Place>, Vec<Mem>);
+/// (Made for every cell a formula over a set is worked out at: its place is
+/// seldom any, and is held apart.)
+type KeptKey = (usize, usize, u8, Option<Box<Place>>, Vec<Mem>);
+const _: () = assert!(std::mem::size_of::<KeptKey>() <= 56);
 
 /// What tells one `Elsewhere` from another: the cube, what is at its
 /// positions, and the members that meet there (held by the query, so by
@@ -1542,10 +1545,10 @@ impl<'a> Evaluator<'a> {
     }
 
     /// Where a calculated member is worked out: `None` in the query's cube.
-    fn place(&self) -> Option<Place> {
+    fn place(&self) -> Option<Box<Place>> {
         let e = self.elsewhere.as_ref()?;
         let met = e.met.iter().map(|(p, meet)| (*p, Arc::as_ptr(meet) as usize)).collect();
-        Some((Arc::as_ptr(&e.cube) as usize, e.at.clone(), met))
+        Some(Box::new((Arc::as_ptr(&e.cube) as usize, e.at.clone(), met)))
     }
 
     /// Of two calculated members a cell names (`a` of the earlier dimension
@@ -1565,7 +1568,10 @@ impl<'a> Evaluator<'a> {
     /// position of the cube, and for a calculated member's formula the
     /// default members the row has too (see `apply_tuple`).
     fn cell_context<'c>(&self, coords: &'c [Mem]) -> std::borrow::Cow<'c, [Mem]> {
-        let (cell, rest) = coords.split_at(self.dims.len().min(coords.len()));
+        if coords.len() <= self.dims.len() {
+            return coords.into();
+        }
+        let (cell, rest) = coords.split_at(self.dims.len());
         let named = |m: &&Mem| self.hiers[m.h as usize].pos.is_some();
         if !rest.iter().any(|m| named(&m)) || !cell.iter().any(|m| matches!(m.id, MId::Calc(_))) {
             return cell.into();
@@ -1589,6 +1595,7 @@ impl<'a> Evaluator<'a> {
         }
     }
 
+    #[inline(always)]
     fn cell_worked_out(&mut self, coords: &[Mem]) -> Result<V> {
         let coords = &*self.cell_context(coords);
         if self.elsewhere.is_some() {

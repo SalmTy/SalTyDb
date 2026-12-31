@@ -92,7 +92,9 @@ checkpointed and replicated like other model changes.
   the last of them, as in TM1; an area that does is refused.
 * Cells calculated by a rule cannot be written (code `147`; string rule cells code `285`).
   Cells where the rule yields `STET` can.
-* Cellsets report `RuleDerived: true` and `Updateable: 268435716` for rule cells.
+* Cellsets report `RuleDerived: true` and `Updateable: 268435716` for rule cells
+  (268435717 to a reader who may not write there). A cell where the rule yields `STET` is an
+  input to every reader: `RuleDerived: false`, read-only (268435713) where they may not write.
 
 Operators: `+ - * / \ ^` (in a row to the left: `2 ^ 3 ^ 2` is 64), `|` (concatenation), comparisons `= <> < > <= >=` and string forms
 `@= @<> @< @> @<= @>=`, logic `&` (and), `%` (or), `~` (not). Functions: `IF`, `DB`, `ATTRS`,
@@ -355,7 +357,7 @@ standard error in a program that keeps no log (a test, a measurement).
 `crates/saltydb-core/tests/profile_query.rs` profiles one query, or several in turn, against a
 database directory; with the trace on, each consolidation that takes 20 ms or more is logged
 with the time spent listing its candidates and evaluating them (`[cons]` for one total,
-`[slice]` for totals summed together).
+`[slice]` for totals summed together), and so is each update of kept totals (`[update]`).
 
 Results are cached per cube for one state of the data: of the cube and of every cube its rules
 lead to through `DB`, directly or through those cubes' rules. After a write, what was computed
@@ -366,7 +368,9 @@ before is brought up to date where possible instead of being computed again:
   non-zero since (from each cube's log of recent changes) are followed through the rules, and
   what they lead to is added. Cells that went to zero stay in the set (they evaluate to zero)
   until 4,096 of them, or a quarter of the set, have accumulated; the set is then computed in
-  full again. So are sets when more than 65,536 cells of a cube changed.
+  full again. So are sets when more than 65,536 cells of a cube changed, and where following the
+  changes would take more than computing the set did (it is then computed in full the next times
+  without trying, as consolidations are, below).
 * **A consolidation read on its own.** Its last value is kept. For a cube without rules, and for
   cells no rule applies to, the differences of the changed cells are added. For rules, the
   leaves the changed cells can feed are followed through every cell the statements read (`[...]`
@@ -375,9 +379,18 @@ before is brought up to date where possible instead of being computed again:
   are and as they were, and the differences added. This needs leaves a kernel can evaluate (see
   above) and changes that can be followed (a statement whose reads cannot be told, such as a
   computed cube name, computes the consolidation again). After 1,024 updates a value is computed
-  from its leaves again (differences add rounding errors).
+  from its leaves again (differences add rounding errors). Following the changes and working
+  the leaves out as they were may take half the work (counted in cells and sets gone through,
+  not in time) the value took from its leaves; past that it is given up, the value is worked out
+  from its leaves, and is so without trying the next time, the next two after a second time in
+  vain, up to 32.
 * **Consolidations read together** (a view) are kept as a slice and brought up to date the same
-  way.
+  way. One query does it, and others that ask for the same slice meanwhile wait for it, until
+  they are cancelled. Where cells of a wider slice that is kept are asked for, that one is brought
+  up to date for them, but not at more than half of their part of its work (by the leaves beneath
+  them), and a few milliseconds' work beside; past that they are worked out from their leaves. (A
+  query that finds another at work on the wider slice waits for that one.) Nothing is locked while leaves are worked out: a leaf may need totals of
+  its own cube by way of other cubes, those of the period before.
 
 In a cluster, `DB` reads cubes led by other nodes remotely (and such consolidations are not
 cached). Placing rule-dependent cubes in the same shard is part of the sharding roadmap.

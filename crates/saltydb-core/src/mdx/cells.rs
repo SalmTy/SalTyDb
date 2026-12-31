@@ -596,15 +596,38 @@ impl Cells {
         self.set_format_id(i, id);
     }
 
+    /// Whether a cell is hidden from the user.
+    pub fn any_hidden(&self) -> bool {
+        self.flags.iter().any(|f| f & HIDDEN != 0)
+    }
+
+    /// Marks the hidden cells as given by a rule where `covered` says a
+    /// statement is for them, whatever it gives them: whether it leaves one
+    /// its value may rest on data, and is not told of a cell the user may not
+    /// see (see `RuleFlags::covers`).
+    pub fn mark_hidden(&mut self, mut covered: impl FnMut(&[ElementId]) -> bool) {
+        for i in 0..self.len() {
+            if self.flags[i] & (HIDDEN | CALCULATED) != HIDDEN {
+                continue;
+            }
+            let Some(coords) = self.coords(i) else { continue };
+            match covered(coords) {
+                true => self.flags[i] |= RULE_DERIVED,
+                false => self.flags[i] &= !RULE_DERIVED,
+            }
+        }
+    }
+
     /// Whether a rule gives each cell, as `rule` says of blocks of those with
-    /// coordinates that no calculated member is part of (no, of the others).
+    /// coordinates that no calculated member is part of (no, of the others,
+    /// and of hidden ones: see [`Cells::mark_hidden`]).
     pub fn ruled(&self, mut rule: impl FnMut(&[&[ElementId]]) -> Result<Vec<bool>>) -> Result<Vec<bool>> {
         const BLOCK: usize = 1 << 16;
         let mut ruled = vec![false; self.len()];
         let mut from = 0;
         while from < self.len() {
             let to = self.len().min(from + BLOCK);
-            let asked = |i: &usize| self.flags[*i] & CALCULATED == 0;
+            let asked = |i: &usize| self.flags[*i] & (CALCULATED | HIDDEN) == 0;
             let (at, cells): (Vec<usize>, Vec<&[ElementId]>) =
                 (from..to).filter(asked).filter_map(|i| Some((i, self.coords(i)?))).unzip();
             for (i, ruled_there) in at.into_iter().zip(rule(&cells)?) {
@@ -637,21 +660,6 @@ impl Cells {
     pub fn set_marks(&mut self, marks: Vec<u8>) {
         if marks.len() == self.flags.len() {
             self.flags = marks;
-        }
-    }
-
-    /// Marks as given by a rule each cell the user may not write, with
-    /// coordinates and no calculated member part of it, not so marked yet,
-    /// that `rule` says a rule is for (see `RuleFlags::mark_read_only`).
-    pub fn mark_rule_derived_where(&mut self, mut rule: impl FnMut(&[ElementId]) -> bool) {
-        for i in 0..self.len() {
-            if self.flags[i] & (RESTRICTED | RULE_DERIVED | CALCULATED) != RESTRICTED {
-                continue;
-            }
-            let Some(coords) = self.coords(i) else { continue };
-            if rule(coords) {
-                self.flags[i] |= RULE_DERIVED;
-            }
         }
     }
 
@@ -1033,11 +1041,16 @@ mod tests {
         assert!(lists.iter().any(Option::is_some));
         let ruled = cells.ruled(|ks| Ok(ks.iter().map(|k| k[0] % 2 == 0).collect())).unwrap();
         cells.set_ruled(&ruled);
+        // (Of the hidden ones the rules were not asked: they are told apart by
+        // what is said of them alone, whatever they were marked with.)
+        cells.mark_hidden(|k| k[0] % 2 == 1);
+        let ruled = |c: &CellResult, k: ElementId| k.is_multiple_of(2) != c.hidden;
+        assert!((0..50).any(|i| cells.at(i).hidden && cells.at(i).coords.is_some()));
         for i in 0..50 {
             let c = cells.at(i);
             assert_eq!(c.picklist, lists[i]);
             let Some(k) = &c.coords else { continue };
-            assert_eq!(c.rule_derived, k[0] % 2 == 0);
+            assert_eq!(c.rule_derived, ruled(&c, k[0]));
         }
         // (12 is a rule's cell and a consolidation, 27 read-only, 7 none of
         // them: only 7 is given its list; the others keep what they had.)
@@ -1045,7 +1058,7 @@ mod tests {
         for i in 0..50 {
             let c = cells.at(i);
             let Some(k) = &c.coords else { continue };
-            assert_eq!(c.rule_derived, k[0] % 2 == 0);
+            assert_eq!(c.rule_derived, ruled(&c, k[0]));
             let asked = !(c.consolidated || c.restricted || c.rule_derived);
             assert_eq!(c.picklist.is_some(), if asked { k[0] == 7 } else { lists[i].is_some() }, "{}", k[0]);
         }

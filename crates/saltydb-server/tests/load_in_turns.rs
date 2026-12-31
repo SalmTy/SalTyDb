@@ -56,7 +56,7 @@ fn elements_attributes_and_cells_in_turn_by_requests() {
             let mut ms: Vec<f64> = (0..rounds).map(|_| load(cubes, long, steps, in_sets)).collect();
             ms.sort_by(f64::total_cmp);
             let how = if in_sets { "REST, change sets" } else { "REST, a request each" };
-            println!("LOAD | {shape} | {how} | {steps} | {:.1} | {:.1}", ms[0], ms[ms.len() / 2]);
+            println!("LOAD | {shape} | {how} | {steps} | {:.1}ms | {:.1}ms", ms[0], ms[ms.len() / 2]);
         }
     }
 }

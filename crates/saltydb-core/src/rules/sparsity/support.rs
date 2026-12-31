@@ -219,9 +219,11 @@ impl<'a> PartLookup<'a> {
         let mut found = vec![0u8; listed.len()];
         for s in 0..self.sources.len() {
             let (c, texts) = (self.sources[s].cube, self.sources[s].texts);
-            if self.sources[s].coords.iter().any(|co| matches!(co, Coord::Map(..))) {
-                // (A computed argument may read cells: worked out before
-                // the store is looked at.)
+            let aliased = self.sources[s].dims.iter().any(|d| d.gives_aliases());
+            if aliased || self.sources[s].coords.iter().any(|co| matches!(co, Coord::Map(..))) {
+                // (A computed argument may read cells, and so may a name,
+                // where rules give aliases: worked out before the store is
+                // looked at.)
                 // (Flat: the keys' places, and their cells one after another.)
                 let (mut places, mut cells): (Vec<usize>, Vec<ElementId>) = (Vec::new(), Vec::new());
                 for (i, f) in found.iter_mut().enumerate().filter(|(_, f)| **f != 1) {
@@ -1045,7 +1047,14 @@ pub(in crate::rules) fn gen_keys(
                             let area = widened.iter().fold(1u128, |n, r| {
                                 n.saturating_mul(r.as_ref().map_or(u128::MAX, |s| s.len() as u128))
                             });
-                            if (cells as u128).saturating_mul(OPEN_LISTED_SHARE) > area {
+                            // (Where changes are followed the cells they may reach
+                            // are wanted however many of the area's they are, as
+                            // long as they are few enough to be worth it.)
+                            let many = match delta_mode() {
+                                true => cells > DELTA_CELLS,
+                                false => (cells as u128).saturating_mul(OPEN_LISTED_SHARE) > area,
+                            };
+                            if many {
                                 return Ok(None);
                             }
                             // In a later round of a fixpoint only the seeds this

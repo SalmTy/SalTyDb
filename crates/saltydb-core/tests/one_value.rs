@@ -1665,3 +1665,30 @@ fn every_set_made_by_members_that_meet_at_a_hidden_leaf_is_no_formulas() {
     let user = User { db: &db, elements: vec!["b"], cells: vec![] };
     assert_eq!(at(&db, &q, "T", &columns, &user), [None, None, None, None]);
 }
+
+/// That a hidden member was met is still known once a number worked out after
+/// it is read: `ITEM(1 - 1)` of a set is `ITEM(0)` to every user, a hidden
+/// cell where the member is hidden, and the formula gives nothing.
+#[test]
+fn a_hidden_member_is_known_past_a_number_worked_out_after_it() {
+    let db = build();
+    for e in ["a", "d", "X"] {
+        let at = |place: &str| format!("COALESCEEMPTY(({{{}}}.ITEM({place}), [M].[M].[v]), 77)", own(e));
+        let q = |x: &str| {
+            format!("WITH MEMBER [M].[M].[x] AS {x} SELECT {{[M].[M].[x]}} ON 0, {{[P].[P].[Y]}} ON 1 FROM [C]")
+        };
+        let all = shown(&db, &q(&at("0")), false, &AllowAll);
+        assert!(all.values().all(|v| v.as_deref().is_some_and(|v| v != "77")), "{e}: {all:?}");
+        for cell_by_cell in [false, true] {
+            assert_eq!(shown(&db, &q(&at("1 - 1")), cell_by_cell, &AllowAll), all);
+            for user in users(&db) {
+                let (plain, worked_out) = (at("0"), at("1 - 1"));
+                let want = shown(&db, &q(&plain), cell_by_cell, &user);
+                let what = format!("{e}: {:?} {:?}", user.elements, user.cells);
+                assert_eq!(shown(&db, &q(&worked_out), cell_by_cell, &user), want, "{what}");
+                let hidden = user.elements.contains(&e) || user.cells.contains(&("C", [e, "v"]));
+                assert!(!hidden || want.values().all(Option::is_none), "{what}: {want:?}");
+            }
+        }
+    }
+}

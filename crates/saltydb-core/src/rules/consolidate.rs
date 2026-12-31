@@ -7,6 +7,12 @@ use crate::name::names_equal;
 
 mod rounds;
 pub(super) use rounds::*;
+mod upkeep;
+pub(super) use upkeep::{
+    changes_between, leaf_differences, note_work, Budget, Flight, Metering, Then, IN_HAND, LATEST_LEAVES,
+};
+use upkeep::{gathered, kept_values, metered, updated_consolidation, with_spare, AskedFor, Found};
+pub(crate) use upkeep::{InHand, Upkeep};
 
 /// Reads many cells at once. Consolidations no rule statement calculates
 /// are computed as one slice: the non-zero leaves of their combined region
@@ -221,7 +227,11 @@ pub(super) fn consolidate_many(
             }
             Ok(false)
         },
-        || crate::with_stack_of(room, piece, || consolidate_many_inner(model, cube, compiled, dims, targets)),
+        || {
+            crate::with_stack_of(room, piece, || {
+                not_following(|| with_spare(|| consolidate_many_inner(model, cube, compiled, dims, targets)))
+            })
+        },
     )
 }
 
@@ -255,6 +265,7 @@ pub(super) fn consolidate_many_inner(
     // up to date at once. Asking of each cell what covers it and whether
     // it has a closed form took 8.7 ms of the 25 a grid of 40,000 totals
     // needed after one cell was written.
+    let mut again = None;
     if targets.len() >= SLICE_FIRST && cacheable(stamp) && cube.rule_cache_get(structure, stamp, targets[0]).is_none() {
         // Likewise a grid of totals none of whose leaves a rule gives:
         // read from the cube's own sums as it is in a cube without rules
@@ -278,17 +289,14 @@ pub(super) fn consolidate_many_inner(
             }
             return Ok(values);
         }
-        if let Some(slot) = slot {
-            let mut guard = slot.lock();
-            if let Some(e) = guard.as_mut() {
-                if let Some(slice) = e.slice.clone() {
-                    let (version, deps) = (cube.read_version(), dependency_versions(model, cube, compiled));
-                    if let Some(values) =
-                        reuse_slice(model, cube, compiled, dims, &slice, targets, e, version, &deps, structure, stamp)?
-                    {
-                        return Ok(values);
-                    }
-                }
+        // (Not where working it out afresh is due: the cells then go the
+        // usual way.)
+        if let Some(slot) = slot.filter(|s| s.lock().entry.as_ref().is_some_and(|e| e.upkeep.tries().is_ok())) {
+            let (version, deps) = (cube.read_version(), dependency_versions(model, cube, compiled));
+            let asked = AskedFor { model, cube, compiled, dims, structure, stamp, version, deps: &deps };
+            match kept_values(&asked, &slot, targets, None)? {
+                Found::Values(values) => return Ok(values),
+                Found::Afresh(upkeep) | Found::InVain(upkeep) => again = Some(upkeep),
             }
         }
     }
@@ -512,7 +520,7 @@ pub(super) fn consolidate_many_inner(
             std::hash::Hash::hash(targets[i], &mut h);
         }
         let key = (cube.instance() as usize, structure, stamp, std::hash::Hasher::finish(&h));
-        let (flight, waited) = Flight::join(key);
+        let (flight, waited) = Flight::join(key)?;
         if waited {
             let cells: Vec<&[ElementId]> = rest.iter().map(|&i| targets[i]).collect();
             let mut kept = cube.rule_cache_get_many(structure, stamp, &cells).into_iter();
@@ -532,13 +540,16 @@ pub(super) fn consolidate_many_inner(
         1 => {
             let t = targets[rest[0]];
             out[rest[0]] = match updated_consolidation(model, cube, compiled, dims, t, structure, stamp)? {
-                Some(v) => v,
-                None => consolidate_leaves(model, cube, compiled, dims, t, structure, stamp)?,
+                Ok(v) => v,
+                Err(upkeep) => consolidate_leaves(model, cube, compiled, dims, t, structure, stamp, upkeep)?,
             }
         }
         _ => {
             let cells: Vec<&[ElementId]> = rest.iter().map(|&i| targets[i]).collect();
-            for (&i, v) in rest.iter().zip(consolidate_slice(model, cube, compiled, dims, &cells, structure, stamp)?) {
+            let again = again.filter(|_| rest.len() == targets.len());
+            for (&i, v) in
+                rest.iter().zip(consolidate_slice(model, cube, compiled, dims, &cells, structure, stamp, again)?)
+            {
                 out[i] = v;
             }
         }
@@ -643,62 +654,6 @@ pub(super) fn leaf_sums(model: &Model, cube: &Cube, cells: &[&[ElementId]]) -> R
 /// Grids of this many cells or more are looked for among the slices kept
 /// before their cells are looked at one by one.
 pub(super) const SLICE_FIRST: usize = 256;
-
-/// Consolidations being worked out, by cube, structure, data stamp and
-/// cells: a request for the same ones waits for the first (see
-/// `consolidate_many_inner`).
-pub(super) static FLIGHTS: std::sync::LazyLock<
-    parking_lot::Mutex<FxHashMap<(usize, u64, u64, u64), Arc<(parking_lot::Mutex<bool>, parking_lot::Condvar)>>>,
-> = std::sync::LazyLock::new(Default::default);
-
-thread_local! {
-    /// Whether this thread is working a registered computation out. What
-    /// it computes within that neither registers nor waits, so a thread
-    /// that waits holds nothing another could wait for.
-    pub(super) static FLYING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// A registered computation; dropping it lets the waiting requests go on.
-pub(super) struct Flight((usize, u64, u64, u64), #[allow(dead_code)] crate::Scoped<bool>);
-
-impl Flight {
-    /// Registers the computation, or waits for the one registered. Gives
-    /// the registration (none after waiting, and none within another) and
-    /// whether it waited.
-    pub(super) fn join(key: (usize, u64, u64, u64)) -> (Option<Flight>, bool) {
-        if FLYING.with(|f| f.get()) {
-            return (None, false);
-        }
-        let running = {
-            let mut flights = FLIGHTS.lock();
-            match flights.get(&key) {
-                Some(f) => Some(f.clone()),
-                None => {
-                    flights.insert(key, Arc::new((parking_lot::Mutex::new(false), parking_lot::Condvar::new())));
-                    None
-                }
-            }
-        };
-        let Some(running) = running else {
-            return (Some(Flight(key, crate::Scoped::set(&FLYING, true))), false);
-        };
-        let mut done = running.0.lock();
-        while !*done && !crate::cancel::cancelled() {
-            running.1.wait_for(&mut done, std::time::Duration::from_millis(50));
-        }
-        (None, true)
-    }
-}
-
-impl Drop for Flight {
-    fn drop(&mut self) {
-        // (FLYING is put back by the field's guard, after this.)
-        if let Some(flight) = FLIGHTS.lock().remove(&self.0) {
-            *flight.0.lock() = true;
-            flight.1.notify_all();
-        }
-    }
-}
 
 /// What a closed form reads.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1242,73 +1197,6 @@ pub(super) fn separable_sum(
     Some(total)
 }
 
-/// A kept slice's values as they are now: as is when nothing changed, else
-/// brought up to date from its kept leaf values or through the dependency
-/// sets. `None` when it has to be computed again.
-pub(super) fn reuse_slice(
-    model: &Model,
-    cube: &Cube,
-    compiled: &Compiled,
-    dims: &[Arc<Dimension>],
-    slice: &crate::slice::Slice,
-    targets: &[&[ElementId]],
-    e: &mut crate::slice::SliceEntry,
-    version: u64,
-    deps: &[u64],
-    structure: u64,
-    stamp: u64,
-) -> Result<Option<Vec<f64>>> {
-    if e.deps == deps && e.version == version {
-        stats::bump(|s| s.slices_reused += 1);
-        return Ok(Some(e.values()));
-    }
-    // The values brought up to date, kept with the cube's totals.
-    let publish = |values: Vec<f64>| {
-        cube.rule_cache_put_many(structure, stamp, values.iter().zip(targets).map(|(v, t)| (&**t, *v)));
-        stats::bump(|s| s.slices_updated += 1);
-        Ok(Some(values))
-    };
-    if e.deps == deps && e.version < version {
-        if let Some(sums) = update_slice(model, cube, compiled, dims, slice, e, version)? {
-            e.sums = sums;
-            e.version = version;
-            return publish(e.values());
-        }
-    }
-    // Otherwise through the dependency sets (no leaf values kept).
-    if e.updates < crate::cube::LATEST_UPDATES && e.sums.iter().all(|v| v.value().is_finite()) {
-        let region: Region = slice.region().into_iter().map(|s| Some(Arc::new(s))).collect();
-        if let Some((version, deps, differences)) =
-            leaf_differences(model, cube, compiled, dims, &region, e.version, &e.deps)?
-        {
-            let mut sums = slice.moving(&e.sums);
-            for (leaf, new, old) in &differences {
-                if sums.covers(leaf) {
-                    sums.change(leaf, *new, *old);
-                }
-            }
-            // (A cell left too small to be told from rounding: the slice
-            // is summed again.)
-            if let Some(sums) = sums.finish_moved() {
-                // For a reader of an earlier version than the slice is kept
-                // at, the slice stays as it is: others bring it forward
-                // from there.
-                if version < e.version || deps.iter().zip(&e.deps).any(|(is, kept)| is < kept) {
-                    return publish(sums.iter().map(|s| s.value()).collect());
-                }
-                e.sums = sums;
-                e.version = version;
-                e.deps = deps;
-                e.updates += 1;
-                // The kept leaf values are behind now: later updates go this way too.
-                e.leaves = None;
-                return publish(e.values());
-            }
-        }
-    }
-    Ok(None)
-}
-
 /// Sums of several consolidated cells as one slice: the non-zero leaves of
 /// their combined region are found once, each is evaluated once and added
 /// into every requested cell it rolls up to.
@@ -1320,6 +1208,7 @@ pub(super) fn consolidate_slice(
     targets: &[&[ElementId]],
     structure: u64,
     stamp: u64,
+    tried: Option<Upkeep>,
 ) -> Result<Vec<f64>> {
     let version = cube.read_version();
     let deps = dependency_versions(model, cube, compiled);
@@ -1334,38 +1223,45 @@ pub(super) fn consolidate_slice(
     } else {
         (None, None)
     };
+    let asked = AskedFor { model, cube, compiled, dims, structure, stamp, version, deps: &deps };
+    // (What was tried in vain for these cells: they are then worked out, not
+    // brought up to date one by one, too.)
+    let mut tried = tried;
     if let Some((slot, cells, mapping)) = wider {
-        let mut guard = slot.lock();
-        if let Some(e) = guard.as_mut() {
-            let all: Vec<&[ElementId]> = cells.iter().collect();
-            let wide = crate::slice::Slice::new(dims, &all);
-            if let Some(values) =
-                reuse_slice(model, cube, compiled, dims, &wide, &all, e, version, &deps, structure, stamp)?
-            {
+        let all: Vec<&[ElementId]> = cells.iter().collect();
+        match kept_values(&asked, &slot, &all, Some(targets))? {
+            Found::Values(values) => {
                 stats::bump(|s| s.slices_contained += 1);
                 return Ok(mapping.iter().map(|i| values[*i]).collect());
             }
+            Found::InVain(_) => tried = tried.or(Some(Upkeep::default())),
+            Found::Afresh(_) => {}
         }
     }
     let slot = cacheable(stamp).then(|| exact.unwrap_or_else(|| cube.slice_cache().lock().slot(targets, structure)));
+    let upkeep = match (&slot, tried) {
+        // (Tried a moment ago: see `SLICE_FIRST`.)
+        (Some(_), Some(upkeep)) => upkeep,
+        (Some(slot), None) => match kept_values(&asked, slot, targets, None)? {
+            Found::Values(values) => return Ok(values),
+            Found::Afresh(upkeep) | Found::InVain(upkeep) => match gathered(&asked, slot, targets)? {
+                Some(values) => return Ok(values),
+                None => upkeep,
+            },
+        },
+        (None, _) => Upkeep::default(),
+    };
     // The cells' tables: those kept with the slice, or made now.
-    let kept = slot.as_ref().and_then(|s| s.lock().as_ref().and_then(|e| e.slice.clone()));
+    let kept = slot.as_ref().and_then(|s| s.lock().entry.as_ref().and_then(|e| e.slice.clone()));
     let slice = kept.unwrap_or_else(|| Arc::new(crate::slice::Slice::new(dims, targets)));
-    let mut guard = slot.as_ref().map(|s| s.lock());
-    if let Some(e) = guard.as_mut().and_then(|g| g.as_mut()) {
-        if let Some(values) =
-            reuse_slice(model, cube, compiled, dims, &slice, targets, e, version, &deps, structure, stamp)?
-        {
-            return Ok(values);
-        }
-    }
-    // Computed without the slot's lock (others are not held up).
-    drop(guard);
     let region: Region = slice.region().into_iter().map(|s| Some(Arc::new(s))).collect();
     let t_keys = std::time::Instant::now();
-    let Some(keys) = nonzero_keys(model, cube, Some(compiled), dims, &region, 0, true)? else {
+    let (keys, listed) = metered(|| nonzero_keys(model, cube, Some(compiled), dims, &region, 0, true));
+    let Some(keys) = keys? else {
         // Unbounded: one by one, as a single cell would be.
-        return targets.iter().map(|t| consolidate_leaves(model, cube, compiled, dims, t, structure, stamp)).collect();
+        let one =
+            |t: &&[ElementId]| consolidate_leaves(model, cube, compiled, dims, t, structure, stamp, Upkeep::default());
+        return targets.iter().map(one).collect();
     };
     stats::bump(|s| {
         s.consolidations += targets.len() as u64;
@@ -1376,14 +1272,14 @@ pub(super) fn consolidate_slice(
     let started = std::time::Instant::now();
     let mut leaves: Option<crate::slice::SliceLeaves> = (keys.len() <= crate::slice::SLICE_LEAVES
         && keys.boxes().is_empty()
-        && incremental_positions(cube, compiled).is_some())
+        && incremental_positions(model, cube, compiled).is_some())
     .then(|| {
         let top: Vec<ElementId> =
             region.iter().map(|r| r.as_ref().and_then(|s| s.iter().copied().max()).unwrap_or(0)).collect();
         crate::slice::SliceLeaves::new(&top, keys.len())
     });
     let mut sums = slice.sums();
-    let work =
+    let (work, units) = metered(|| {
         evaluate_leaves(model, cube, compiled, dims, &keys, started, &|k| slice.covers(k), |keys, start, values| {
             for (i, v) in values.iter().enumerate() {
                 if *v != 0.0 {
@@ -1394,7 +1290,9 @@ pub(super) fn consolidate_slice(
                     }
                 }
             }
-        })?;
+        })
+    });
+    let work = work?;
     let sums = sums.finish_sums();
     let values: Vec<f64> = sums.iter().map(|s| s.value()).collect();
     if stats::tracing() && (t_keys + started.elapsed()).as_millis() >= 20 {
@@ -1416,15 +1314,15 @@ pub(super) fn consolidate_slice(
     // reads keep up to date.)
     let private = crate::cube::is_private_version(version) || deps.iter().any(|v| crate::cube::is_private_version(*v));
     if let Some(slot) = slot.as_ref().filter(|_| !private) {
-        let mut guard = slot.lock();
-        if guard.as_ref().is_none_or(|e| e.version < version || e.deps != deps) {
-            *guard = Some(crate::slice::SliceEntry {
+        let mut state = slot.lock();
+        if state.entry.as_ref().is_none_or(|e| e.version < version || e.deps != deps) {
+            state.entry = Some(crate::slice::SliceEntry {
                 deps,
                 version,
-                sums: sums.iter().map(|s| s.normalized()).collect(),
+                sums: Arc::new(sums.iter().map(|s| s.normalized()).collect()),
                 leaves,
-                updates: 0,
                 slice: Some(slice.clone()),
+                upkeep: upkeep.afresh(units.max(keys.len() as u64) + listed),
             });
         }
     }
@@ -1435,8 +1333,15 @@ pub(super) fn consolidate_slice(
 /// differ from the leaf at fixed positions (`['Units']`-style references)
 /// and on other cubes: those positions. A changed stored cell can then only
 /// change the leaves that agree with it everywhere else. `None` for rules
-/// that read their own cube otherwise.
-pub(super) fn incremental_positions(cube: &Cube, compiled: &Compiled) -> Option<Vec<usize>> {
+/// that read their own cube otherwise, by way of other cubes too: a cell
+/// written then changes what those give, though nothing was written to them.
+/// (Asked of the cubes they name alone, a kept slice of a cube whose totals
+/// come back to it a period later stayed as it was where a cell of the first
+/// period was written.)
+pub(super) fn incremental_positions(model: &Model, cube: &Cube, compiled: &Compiled) -> Option<Vec<usize>> {
+    if reach(model, cube, compiled)?.back {
+        return None;
+    }
     compiled.incremental.get_or_init(|| incremental_positions_of(cube, compiled)).clone()
 }
 
@@ -1476,77 +1381,6 @@ pub(super) fn incremental_positions_of(cube: &Cube, compiled: &Compiled) -> Opti
 /// Combinations of fixed positions an update may re-evaluate per changed
 /// cell; more and the slice is recomputed.
 pub(super) const UPDATE_FANOUT: u128 = 64;
-
-/// Brings a cached rule slice to `version`: re-evaluates the leaves the
-/// changed cells can feed, adds their values as they are and takes away
-/// their values as they were. `None` when it cannot (rules, recent changes
-/// or size do not allow it, or a cell is left too small to be told from
-/// rounding).
-pub(super) fn update_slice(
-    model: &Model,
-    cube: &Cube,
-    compiled: &Compiled,
-    dims: &[Arc<Dimension>],
-    slice: &crate::slice::Slice,
-    entry: &mut crate::slice::SliceEntry,
-    version: u64,
-) -> Result<Option<Vec<crate::value::Sum>>> {
-    let (Some(positions), Some(leaves)) = (incremental_positions(cube, compiled), entry.leaves.as_mut()) else {
-        return Ok(None);
-    };
-    let region = slice.region();
-    let options: Vec<Vec<ElementId>> = positions.iter().map(|&p| region[p].iter().copied().collect()).collect();
-    let fanout = options.iter().fold(1u128, |acc, o| acc.saturating_mul(o.len() as u128));
-    if fanout > UPDATE_FANOUT {
-        return Ok(None);
-    }
-    // Each changed cell re-evaluates up to `fanout` leaves.
-    let budget = crate::slice::update_budget(leaves.len()) / fanout.max(1) as usize;
-    let Some(changed) = cube.changed_cells(entry.version, version, budget.max(1)) else { return Ok(None) };
-    let mut candidates: FxHashSet<Box<[ElementId]>> = FxHashSet::default();
-    // (Where an element has nothing to take its place, nothing is. The
-    // last position turns fastest.)
-    let n = options.len();
-    if options.iter().all(|o| !o.is_empty()) {
-        for k in changed.keys() {
-            let _ = for_each_combination(
-                n,
-                |d| options[n - 1 - d].len(),
-                |idx| {
-                    let mut leaf: Box<[ElementId]> = k.clone();
-                    for (j, (&p, o)) in positions.iter().zip(&options).enumerate() {
-                        leaf[p] = o[idx[n - 1 - j]];
-                    }
-                    candidates.insert(leaf);
-                    Ok::<(), ()>(())
-                },
-            );
-        }
-    }
-    let mut sums = slice.moving(&entry.sums);
-    // (The kept leaf values follow only once the slice does: an update
-    // given up half way leaves them as the slice's values have them.)
-    let mut changed: Vec<(Box<[ElementId]>, f64)> = Vec::new();
-    for leaf in candidates {
-        if !sums.covers(&leaf) || Cube::classify(dims, &leaf) != CellKind::Numeric {
-            continue;
-        }
-        let new = read(model, cube, compiled, dims, &leaf)?.0.as_number().unwrap_or(0.0);
-        let old = leaves.get(&leaf);
-        if !new.is_finite() || !old.is_finite() {
-            return Ok(None);
-        }
-        if new != old {
-            sums.change(&leaf, new, old);
-            changed.push((leaf, new));
-        }
-    }
-    let Some(sums) = sums.finish_moved() else { return Ok(None) };
-    for (leaf, new) in changed {
-        leaves.set(&leaf, new);
-    }
-    Ok(Some(sums))
-}
 
 /// Allowed elements per dimension (`None`: any leaf).
 pub(super) type Region = Vec<Option<Arc<FxHashSet<ElementId>>>>;
@@ -1653,6 +1487,7 @@ pub(super) fn consolidate_leaves(
     coords: &[ElementId],
     structure: u64,
     stamp: u64,
+    upkeep: Upkeep,
 ) -> Result<f64> {
     stats::bump(|s| s.consolidations += 1);
     let listed: Vec<crate::dimension::LeafWeights> = dims.iter().zip(coords).map(|(d, &c)| d.leaf_weights(c)).collect();
@@ -1661,7 +1496,8 @@ pub(super) fn consolidate_leaves(
         return Ok(0.0);
     }
     let unit = listed.iter().all(|l| l.unit());
-    let sum = weighted_leaves(model, cube, compiled, dims, &weights, unit, coords)?;
+    let (sum, units) = metered(|| weighted_leaves(model, cube, compiled, dims, &weights, unit, coords));
+    let sum = sum?;
     let kept = sum.normalized();
     let sum = sum.value();
     cube.rule_cache_put(structure, stamp, coords, sum);
@@ -1675,213 +1511,11 @@ pub(super) fn consolidate_leaves(
                 version: cube.read_version(),
                 deps: dependency_versions(model, cube, compiled).into(),
                 sum: kept,
-                updates: 0,
+                upkeep: upkeep.afresh(units),
             },
         );
     }
     Ok(sum)
-}
-
-/// Most leaves a consolidation is brought up to date through.
-pub(super) const LATEST_LEAVES: u128 = 1 << 16;
-
-/// The cells of a cube changed between two versions (as a set, with their
-/// values as they were), from its change log.
-pub(super) fn changes_between(
-    cube: &Cube,
-    from: u64,
-    to: u64,
-    arity: usize,
-) -> Option<(KeySet, Arc<crate::store::Overlay>)> {
-    // (From a later version: the cells as they are then, for a reader of
-    // an earlier version than what is kept.)
-    let changed = if from <= to {
-        cube.changed_cells(from, to, crate::cube::LATEST_CHANGES)?
-    } else {
-        cube.changed_cells_ahead(to, from, crate::cube::LATEST_CHANGES)?
-    };
-    let mut flat = Vec::with_capacity(changed.len() * arity);
-    let mut before = crate::store::Overlay::default();
-    for (k, old) in changed {
-        flat.extend_from_slice(&k);
-        before.insert(k, CellValue::Number(old));
-    }
-    Some((KeySet::from_flat(arity, flat), Arc::new(before)))
-}
-
-/// The leaves of a region whose values may have changed since a version (of
-/// the cube) and versions (of the cubes its rules lead to), each with its
-/// difference (now minus then): the cells changed since are followed
-/// through what the statements read, in every cube they lead to, and the
-/// leaves reached are evaluated by kernels as they are and as they were
-/// (each leaf with its value now and then).
-/// Gives the versions read now. `None` when the changes cannot be
-/// followed (logs, limits, a kernel that cannot evaluate a leaf, an error
-/// cell on either side) or something was written meanwhile.
-pub(super) fn leaf_differences(
-    model: &Model,
-    cube: &Cube,
-    compiled: &Compiled,
-    dims: &[Arc<Dimension>],
-    region: &Region,
-    then_version: u64,
-    then_deps: &[u64],
-) -> Result<Option<(u64, Vec<u64>, Vec<(Box<[ElementId]>, f64, f64)>)>> {
-    if !reads_here(model, cube, Some(compiled)) {
-        return Ok(None);
-    }
-    let Some(reach) = reach(model, cube, compiled) else { return Ok(None) };
-    let deps = dependency_versions(model, cube, compiled);
-    // (Then may be later than now, for the cube or a cube its rules read:
-    // this thread reads an earlier version than what is kept is of.)
-    if then_deps.len() != deps.len() {
-        return Ok(None);
-    }
-    let (version, now) = cube.detached_view_at();
-    if now.has_overlay() {
-        return Ok(None);
-    }
-    let mut sources = kernel_sources(model, cube, compiled);
-    if dependency_versions(model, cube, compiled) != deps {
-        // Written meanwhile: the sources' cells and versions would not match.
-        return Ok(None);
-    }
-    // The cells changed since, per cube, and their values then.
-    let mut added: FxHashMap<usize, Arc<KeySet>> = FxHashMap::default();
-    let mut before: Arc<crate::store::Overlay> = Arc::default();
-    if then_version != version {
-        let Some((set, was)) = changes_between(cube, then_version, version, dims.len()) else { return Ok(None) };
-        added.insert(cube.instance() as usize, Arc::new(set));
-        before = was;
-    }
-    // Each source's versions then (its own and those of the cubes its
-    // rules read, from those this cube's rules lead to): the totals of a
-    // source read as they were are taken from what it keeps by them.
-    let then_of = |name: &str| reach.cubes.iter().position(|n| names_equal(n, name)).map(|i| then_deps[i]);
-    for src in sources.iter_mut() {
-        let Some(compiled) = src.compiled.as_deref().and_then(|c| c.as_ref().ok()) else { continue };
-        let Some(own) = then_of(src.cube.name()) else { continue };
-        let read = super::deps::reach(model, &src.cube, compiled)
-            .and_then(|r| r.cubes.iter().map(|n| then_of(n)).collect::<Option<Vec<u64>>>());
-        src.then = read.map(|d| (own, d));
-    }
-    for (name, (was, is)) in reach.cubes.iter().zip(then_deps.iter().zip(&deps)) {
-        if was == is {
-            continue;
-        }
-        let Some(src) = sources.iter_mut().find(|s| names_equal(s.cube.name(), name)) else {
-            return Ok(None);
-        };
-        let Some((set, cells)) = changes_between(&src.cube, *was, *is, src.dims.len()) else { return Ok(None) };
-        let set = Arc::new(set);
-        added.insert(src.cube.instance() as usize, set.clone());
-        src.changed = Some(set);
-        src.before = Some(cells);
-    }
-    let mut differences = Vec::new();
-    if !added.is_empty() {
-        // The leaves of the region whose values may have changed.
-        let (leaves, failed) =
-            in_delta(added, true, || nonzero_keys(model, cube, Some(compiled), dims, region, 0, true));
-        let Some(leaves) = leaves? else { return Ok(None) };
-        if failed || !leaves.boxes().is_empty() || leaves.cells() > LATEST_LEAVES {
-            return Ok(None);
-        }
-        let tables = KernelSet::new(model, cube, compiled, dims, &now, &sources, None);
-        let tables_before = KernelSet::new(model, cube, compiled, dims, &now, &sources, Some(&before));
-        // As they were first: a large total read as it is is brought up to
-        // date in what the cube keeps, and the value kept for the version
-        // before, which the leaf as it was reads, is gone. Totals nothing
-        // was written under are left for after (see
-        // `Kernel::unchanged_total`).
-        let was = Kernels::deferring(&tables_before, true);
-        let mut old = Vec::with_capacity(leaves.len());
-        let mut waiting = false;
-        for leaf in leaves.iter() {
-            was.deferred.set(false);
-            old.push(match was.leaf(&leaf, 0) {
-                Some(v) => v,
-                None if was.deferred.get() => {
-                    waiting = true;
-                    f64::from_bits(VALUE_UNSET)
-                }
-                None => return Ok(None),
-            });
-        }
-        // As they are: the totals of other cubes the leaves read are read
-        // together, as for a slice summed afresh.
-        let mut new = Vec::new();
-        leaf_values(model, cube, compiled, dims, Some(&tables), &leaves, 0..leaves.len(), &|_| true, None, &mut new)?;
-        if waiting {
-            let now = Kernels { slice_totals: true, ..Kernels::new(&tables) };
-            let was = Kernels { now: Some(&now), ..Kernels::new(&tables_before) }.with_totals_of(&was);
-            for (leaf, old) in leaves.iter().zip(old.iter_mut()) {
-                if old.to_bits() == VALUE_UNSET {
-                    let Some(v) = was.leaf(&leaf, 0) else { return Ok(None) };
-                    *old = v;
-                }
-            }
-        }
-        for ((leaf, new), old) in leaves.iter().zip(new).zip(old) {
-            if !new.is_finite() || !old.is_finite() {
-                return Ok(None);
-            }
-            if new != old {
-                differences.push(((*leaf).into(), new, old));
-            }
-        }
-    }
-    Ok(Some((version, deps, differences)))
-}
-
-/// The last value computed for a consolidation, brought up to date through
-/// `leaf_differences`. `None` when there is no such value or the changes
-/// cannot be followed.
-pub(super) fn updated_consolidation(
-    model: &Model,
-    cube: &Cube,
-    compiled: &Compiled,
-    dims: &[Arc<Dimension>],
-    coords: &[ElementId],
-    structure: u64,
-    stamp: u64,
-) -> Result<Option<f64>> {
-    use crate::cube::{leaf_weight, RuleLatest, LATEST_UPDATES};
-    let Some(known) = cube.rule_latest_get(coords) else { return Ok(None) };
-    if known.structure != structure || known.updates >= LATEST_UPDATES {
-        return Ok(None);
-    }
-    let weights: Vec<crate::dimension::LeafWeights> =
-        dims.iter().zip(coords).map(|(d, &c)| d.leaf_weights(c)).collect();
-    let region: Region =
-        weights.iter().map(|w| Some(Arc::new(w.iter().map(|(e, _)| e).collect::<FxHashSet<_>>()))).collect();
-    let Some((version, deps, differences)) =
-        leaf_differences(model, cube, compiled, dims, &region, known.version, &known.deps)?
-    else {
-        return Ok(None);
-    };
-    if !known.sum.value().is_finite() {
-        return Ok(None);
-    }
-    // Each changed leaf's term as it is now is added and its term as it
-    // was taken away (value times weight, as `consolidate_leaves` adds
-    // them), not their difference: see `Sums::change`.
-    let mut sum = known.sum;
-    let mut moved = 0.0;
-    for (leaf, new, old) in &differences {
-        let w = leaf_weight(&weights, leaf).unwrap_or(0.0);
-        let (is, was) = (new * w, old * w);
-        sum.add(is);
-        sum.add(-was);
-        moved += is.abs() + was.abs();
-    }
-    // (Left too small to be told from rounding: summed from the leaves.)
-    let Some(value) = sum.settled(moved) else { return Ok(None) };
-    stats::bump(|s| s.values_updated += 1);
-    cube.rule_cache_put(structure, stamp, coords, value);
-    let sum = sum.normalized();
-    cube.rule_latest_put(coords, RuleLatest { structure, version, deps: deps.into(), sum, updates: known.updates + 1 });
-    Ok(Some(value))
 }
 
 /// What `evaluate_leaves` took (for the traces).

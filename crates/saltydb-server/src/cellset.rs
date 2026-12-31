@@ -249,8 +249,7 @@ impl Cellset {
             return Ok(());
         }
         let Ok(cube) = model.cube(&self.cube) else { return Ok(()) };
-        // (One reader at a time: the others wait for what it works out.)
-        let _working = self.working.lock();
+        let _working = self.working()?;
         // (A cell a rule gives shows no picklist. Where other nodes are asked
         // which those are, they are asked of all the cells together.)
         need.rules |= need.picklists && self.unknown_rules(model, cube).is_some_and(|r| r.elsewhere());
@@ -263,9 +262,11 @@ impl Cellset {
                 let ruled = rules.as_ref().map(|rules| self.ruled(rules, &address)).transpose()?;
                 let mut cells = self.cells.write();
                 let before = cells.bytes();
-                if let Some((rules, ruled)) = rules.zip(ruled) {
+                // (Whoever reads: a cell a rule leaves its value is an
+                // input to a reader who may not write it, too.)
+                if let (Some(rules), Some(ruled)) = (&rules, ruled) {
                     cells.set_ruled(&ruled);
-                    cells.mark_rule_derived_where(|coords| address.holds(coords) && rules.covers(coords));
+                    cells.mark_hidden(|coords| address.holds(coords) && rules.covers(coords));
                 }
                 self.bytes.fetch_add(cells.bytes().saturating_sub(before), Ordering::Relaxed);
                 self.rules_pending.store(false, Ordering::Release);
@@ -311,6 +312,23 @@ impl Cellset {
         let after = cells.bytes();
         self.bytes.fetch_add(after.saturating_sub(before), Ordering::Relaxed);
         met.map_or(Ok(()), Err)
+    }
+
+    /// The turn of the reader who works out what the query left out. One at a
+    /// time: the others wait for what it works out, until they are cancelled
+    /// (rules are evaluated and other nodes asked meanwhile).
+    fn working(&self) -> saltydb_core::Result<parking_lot::MutexGuard<'_, ()>> {
+        if let Some(working) = self.working.try_lock() {
+            return Ok(working);
+        }
+        let _waiting =
+            saltydb_core::cancel::waiting_for(|| "what another request works out of the same cellset".into());
+        loop {
+            saltydb_core::cancel::check()?;
+            if let Some(working) = self.working.try_lock_for(Duration::from_millis(20)) {
+                return Ok(working);
+            }
+        }
     }
 
     /// Whether a rule gives each cell; an error where that could not be asked
@@ -366,7 +384,7 @@ impl Cellset {
             return self.complete_flags(model, need);
         }
         self.complete_flags(model, Need { picklists: false, ..need })?;
-        let _working = self.working.lock();
+        let _working = self.working()?;
         let mut held = self.cells.write();
         if !self.picklists_pending.load(Ordering::Acquire) {
             return Ok(());
@@ -1075,6 +1093,55 @@ mod tests {
         assert_eq!(Cellset::selects_lazy(None, &DEFAULT_CELL_PROPERTIES), Need::NOTHING);
         assert_eq!(Cellset::selects_lazy(None, &["Ordinal", "Updateable"]), Need::ALL);
         assert_eq!(Cellset::selects_lazy(None, &["Ordinal", "RuleDerived"]), Need::RULES);
+    }
+
+    /// Who waits for what another reader works out of a cellset stops when
+    /// cancelled, and says meanwhile what it waits for: a reader of them all,
+    /// and one of a page's picklists alone (that one could not be cancelled).
+    #[test]
+    fn a_wait_for_another_reader_of_the_cellset_ends_when_cancelled() {
+        use saltydb_core::Op;
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = saltydb_core::DatabaseConfig::in_dir("P", dir.path().join("data"));
+        cfg.storage.sync_mode = saltydb_core::config::SyncMode::Never;
+        let db = saltydb_core::Database::open(cfg).unwrap();
+        db.execute(vec![
+            Op::CreateDimension { name: "R".into() },
+            Op::CreateDimension { name: "C".into() },
+            Op::CreateCube { name: "K".into(), dimensions: vec!["R".into(), "C".into()] },
+        ])
+        .unwrap();
+        let model = db.model();
+        let dims = model.cube_dimensions(model.cube("K").unwrap()).unwrap();
+        let store = CellsetStore::new(Duration::from_secs(60), 100, 0);
+        let cs = store.insert(&TEST_OWNER, None, "K".into(), dims, Vec::new(), cells(100), None, true, false, None);
+        let readers: [&(dyn Fn() -> saltydb_core::Result<()> + Sync); 2] =
+            [&|| cs.complete_flags(&model, Need::PICKLISTS), &|| {
+                cs.complete_flags_of(&model, Need::PICKLISTS, [0].into_iter())
+            }];
+        for (n, read) in readers.into_iter().enumerate() {
+            let at_work = cs.working.lock();
+            let token = saltydb_core::cancel::Token::new();
+            let (tell, told) = std::sync::mpsc::channel();
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    let _token = saltydb_core::cancel::installed(Some(token.clone()));
+                    let admin = saltydb_core::security::Principal::new("Admin".into(), Vec::new(), true);
+                    let _ = tell.send(crate::rest::with_principal(admin, read));
+                });
+                let from = Instant::now();
+                while token.waiting().is_none() && from.elapsed() < Duration::from_secs(20) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let waits = token.waiting().map(|w| w.0);
+                token.cancel();
+                let got = told.recv_timeout(Duration::from_secs(20));
+                // (Let go first: where the reader waits for good, the test fails and does not hang.)
+                drop(at_work);
+                assert!(matches!(got, Ok(Err(saltydb_core::Error::Cancelled))), "reader {n}: {got:?}");
+                assert!(waits.is_some_and(|w| w.contains("cellset")), "reader {n} does not say what it waits for");
+            });
+        }
     }
 
     /// The oldest cellsets go when the store passes its byte budget; the

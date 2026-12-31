@@ -72,11 +72,19 @@ impl std::borrow::Borrow<str> for NameKey {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Names put in their normalized form by `with_key` on this thread.
+    pub(crate) static KEYS_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Runs `f` with the normalized form of `name` (as [`NameKey`] has it),
 /// without allocating for names that are short and ASCII. Maps keyed by
 /// `NameKey` can be searched with it.
 #[inline]
 pub fn with_key<R>(name: &str, f: impl FnOnce(&str) -> R) -> R {
+    #[cfg(test)]
+    KEYS_MADE.set(KEYS_MADE.get() + 1);
     if is_key_form(name) {
         return f(name);
     }

@@ -8,7 +8,7 @@ use super::*;
 const A: &str = "Dimensions('A')/Hierarchies('A')";
 
 /// The cookie of `user`'s session (signed in once a test).
-fn session(s: &Server, user: &str) -> String {
+pub(super) fn session(s: &Server, user: &str) -> String {
     thread_local! {
         static OPEN: std::cell::RefCell<std::collections::HashMap<(String, String), String>> = Default::default();
     }

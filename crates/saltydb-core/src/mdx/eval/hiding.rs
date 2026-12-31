@@ -29,6 +29,7 @@ impl<'a> Evaluator<'a> {
     /// `v`, worked out in a function over a set: where it is a hidden
     /// cell's, so is the function at `key`, and the set need not be gone
     /// through again at the query's other cells.
+    #[inline]
     pub(super) fn keep_hidden<T>(&mut self, key: Option<&KeptKey>, v: Result<T>) -> Result<T> {
         if v.is_err() && self.hid && self.collecting.is_none() {
             if let Some(key) = key {
@@ -54,5 +55,82 @@ impl<'a> Evaluator<'a> {
             self.hidden_cell()?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Values worked out in full by `eval_value` (a number and a member
+    /// found before are not).
+    static WORKED_OUT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Expressions answered by `eval_hiding`, their value beside whether a
+    /// hidden member was met.
+    static ASKED_HIDING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[inline(always)]
+pub(super) fn note_worked_out() {
+    #[cfg(test)]
+    WORKED_OUT.set(WORKED_OUT.get() + 1);
+}
+
+#[inline(always)]
+pub(super) fn note_asked_hiding() {
+    #[cfg(test)]
+    ASKED_HIDING.set(ASKED_HIDING.get() + 1);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CellWrite, Database, DatabaseConfig, Op};
+
+    /// A condition asked at every member of a set: its member and its number
+    /// are read without being worked out in full, and a value read is not
+    /// asked beside it whether a hidden member was met.
+    #[test]
+    fn a_condition_takes_the_short_ways_to_its_values() {
+        const N: usize = 200;
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = DatabaseConfig::in_dir("D", dir.path());
+        config.storage.sync_mode = crate::config::SyncMode::Never;
+        let db = Database::open(config).unwrap();
+        let mut ops = Vec::new();
+        let names = |d: &str, n: usize| (0..n).map(|i| format!("{d}{i}")).collect::<Vec<_>>();
+        for (dim, names) in [("Quay", names("q", N)), ("Crate", names("c", 2))] {
+            ops.push(Op::CreateDimension { name: dim.into() });
+            ops.extend(names.into_iter().map(|name| Op::AddElement {
+                dimension: dim.into(),
+                hierarchy: String::new(),
+                name,
+                element_type: ElementType::Numeric,
+            }));
+        }
+        ops.push(Op::CreateCube { name: "Dock".into(), dimensions: vec!["Quay".into(), "Crate".into()] });
+        let cell = |i: usize| CellWrite { coords: vec![i as ElementId, 0], value: CellValue::Number(i as f64) };
+        ops.push(Op::WriteCells { cube: "Dock".into(), cells: (0..N).map(cell).collect() });
+        db.execute(ops).unwrap();
+        let model = db.model();
+        let counts = |condition: &str| {
+            let query = format!(
+                "SELECT FILTER({{[Quay].[Quay].Members}}, {condition}) ON 0 FROM [Dock] WHERE ([Crate].[Crate].[c1])"
+            );
+            let parsed = crate::mdx::parse_query(&query).unwrap();
+            let before = (WORKED_OUT.get(), ASKED_HIDING.get());
+            let r = crate::mdx::execute(&model, &parsed, crate::mdx::MdxOptions::default(), &crate::mdx::AllowAll);
+            assert_eq!(r.unwrap().axes[0].tuples.len(), N - 3, "{condition}");
+            (WORKED_OUT.get() - before.0, ASKED_HIDING.get() - before.1)
+        };
+        // (Each condition is asked twice at a member, once to note the cells
+        // to read ahead; a member's name is looked up once.)
+        let (short, hiding) = counts("[Crate].[Crate].[c0] > 2");
+        assert!(short <= 2 * N + 1, "{short}: the condition itself, neither of its sides");
+        assert_eq!(hiding, 0);
+        // The function and its text are worked out, and none of it asks.
+        let (long, hiding) = counts("[Crate].[Crate].[c0] > LEN('ab')");
+        assert!(long >= 6 * N, "{long}");
+        assert_eq!(hiding, 0);
+        // (A part of a sum does ask.)
+        assert!(counts("[Crate].[Crate].[c0] + 0 > 2").1 >= 2 * N);
     }
 }

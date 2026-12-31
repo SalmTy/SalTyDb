@@ -43,14 +43,16 @@ impl<'a> Evaluator<'a> {
 
     pub(super) fn apply_tuple(&mut self, ctx: &[Mem], t: &[Mem]) -> Vec<Mem> {
         let mut c = ctx.to_vec();
+        let n = self.dims.len();
         for m in t {
             let hi = &self.hiers[m.h as usize];
             if let Some(p) = hi.pos {
                 // (Beside a member of another hierarchy of its dimension,
                 // not in its place: see `Meet`.)
-                let n = self.dims.len();
-                if let Some(at) = c.iter().skip(n).position(|x| x.h == m.h) {
-                    c.remove(n + at);
+                if c.len() > n {
+                    if let Some(at) = c[n..].iter().position(|x| x.h == m.h) {
+                        c.remove(n + at);
+                    }
                 }
                 if self.must_meet(c[p], *m) {
                     c[p] = self.meet(c[p], *m);
@@ -68,7 +70,6 @@ impl<'a> Evaluator<'a> {
                 // (Of a dimension outside the cube: after the cube's
                 // positions, one member of each hierarchy, in the order
                 // they came, as a `Meet` holds them.)
-                let n = self.dims.len();
                 match c.iter_mut().skip(n).find(|x| x.h == m.h) {
                     Some(same) => *same = *m,
                     None => c.push(*m),
@@ -125,18 +126,30 @@ impl<'a> Evaluator<'a> {
     }
 
     pub(super) fn eval_scalar(&mut self, e: &Expr, ctx: &[Mem]) -> Result<V> {
+        // (What most conditions and formulas are made of, asked at every tuple
+        // of a set: neither asks for a default member, so neither has to say
+        // that it is a value's.)
+        match e {
+            Expr::Number(n) => return Ok(V::Num(*n)),
+            Expr::Id(parts) => {
+                if let Some(m) = self.members_by_id.get(parts.as_slice()) {
+                    let c = self.apply_tuple(ctx, &[*m]);
+                    return self.cell(&c);
+                }
+            }
+            _ => {}
+        }
         let in_value = std::mem::replace(&mut self.in_value, true);
         let v = self.eval_value(e, ctx);
         self.in_value = in_value;
         v
     }
 
+    #[inline(always)]
     fn eval_value(&mut self, e: &Expr, ctx: &[Mem]) -> Result<V> {
+        hiding::note_worked_out();
         if let Expr::Id(parts) = e {
-            // (A member found before is no attribute.)
-            if let Some(m) = self.members_by_id.get(parts.as_slice()) {
-                return self.scalar(V::Member(Some(*m)), ctx);
-            }
+            // (A member found before is no attribute: see `eval_scalar`.)
             if let Some(v) = self.attribute_shorthand(parts, ctx, true)? {
                 return Ok(v);
             }

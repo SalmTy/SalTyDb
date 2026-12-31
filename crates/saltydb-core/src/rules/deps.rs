@@ -18,6 +18,9 @@ pub(super) struct Reach {
     /// Where each of those stands among the model's cubes (`None`: there is
     /// none of the name).
     places: Vec<Option<usize>>,
+    /// Whether they lead back to the cube itself, by way of one of these
+    /// or straight.
+    pub(super) back: bool,
     /// Whether the rules of the cube or of one of these read the clock
     /// (see `Compiled::clock`).
     pub(super) clock: bool,
@@ -424,6 +427,7 @@ fn find_reach(
     let mut places = Vec::new();
     let mut seen: FxHashSet<NameKey> = FxHashSet::default();
     seen.insert(cube.key().clone());
+    let mut back = false;
     let mut over = Over::default();
     over.cube(cube, id);
     // Attributes read are cells of their cube where rules give them.
@@ -439,6 +443,7 @@ fn find_reach(
     attributes(dims.as_deref(), &mut todo)?;
     while let Some(name) = todo.pop() {
         let key = NameKey::new(&name);
+        back |= key == *cube.key();
         if seen.contains(&key) {
             continue;
         }
@@ -475,7 +480,7 @@ fn find_reach(
         s.reaches_found += 1;
         s.reach_cubes += cubes.len() as u64;
     });
-    Some(Reach { cubes, places, clock, dims, over: over.dims, shape: over.shape })
+    Some(Reach { cubes, places, back, clock, dims, over: over.dims, shape: over.shape })
 }
 
 /// Puts together `Reach::over` and `Reach::shape`.
