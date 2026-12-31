@@ -126,45 +126,45 @@ alternating.
 
 | 171 requests (147 MDX queries, 14 long axes, 10 metadata reads) | Reference server | SalTyDB | |
 | --- | --- | --- | --- |
-| First run, every request | 59.7 s | 10.8 s | **5.5× faster** |
-| Warm (best of two more runs) | 43.7 s | 1.1 s | **41× faster**; faster on 163 of 171 requests, the other 8 tied at 1–2 ms |
-| Writing an input cell | 14–77 ms | 3–4 ms | **5–19× faster** |
-| Sales total read right after that write (through rules) | 2.9 s | 10–33 ms | **90–290× faster** |
-| KPI total read right after that write (rules over the ledger) | 1.9–2.0 s | 40–49 ms | **41–49× faster** |
-| Memory after the run (private bytes) | 3,271 MB | 710 MB | **78% less** |
-| Peak working set | 2,862 MB | 918 MB | **68% less** |
+| First run, every request | 41.9 s | 9.9 s | **4.3× faster** |
+| Warm (best of two more runs) | 38.3 s | 1.0 s | **39× faster**; faster on 157 of 171 requests, the other 14 tied at 1–2 ms |
+| Writing an input cell | 9–116 ms | 3–5 ms | **3–23× faster** |
+| Sales total read right after that write (through rules) | 2.1–2.2 s | 0.16–0.21 s | **10–14× faster** |
+| KPI total read right after that write (rules over the ledger) | 1.6–2.2 s | 0.33–0.44 s | **4–5× faster** |
+| Memory after the run (private bytes) | 3,514 MB | 781 MB | **78% less** |
+| Peak working set | 3,142 MB | 1,083 MB | **66% less** |
 
-Measured 2026-12-24 on an Intel Core i7-10750H (6 cores, 32 GB), Windows 11, SalTyDB started
-fresh on a fresh port, the reference server as it had been running since 2026-12-17 (its peak
-working set is from before the run). Where the answers differ, the reference server is the one
+Measured 2026-12-31 with 0.9.0-beta.28 on an Intel Core i7-10750H (6 cores, 32 GB), Windows 11,
+SalTyDB started fresh on a fresh port, the reference server started the same day. The two totals
+read right after a write are slower than in 0.9.0-beta.27 (10–33 ms and 40–49 ms), which is being
+worked on. Where the answers differ, the reference server is the one
 that is off: totals over rule cells that its feeders do not reach (1,791 cells of one payroll
 query), zero-suppressed rows its feeders reach that hold nothing or miss that hold values, and
 sums taken in another order (the 16th significant digit). SalTyDB is still behind on the first
-read of 11 of the 171 shapes (the slowest: a zero-suppressed crossjoin of 70,821 ledger tuples,
-0.9 s there against 1.7 s here), and ahead or level on every one of them warm.
+read of 12 of the 171 shapes (the slowest: a zero-suppressed crossjoin of 70,821 ledger tuples,
+0.9 s there against 1.9 s here), and ahead or level on every one of them warm.
 
 Other server activities on the same two servers and the same model (both warm; everything
 written was put back):
 
 | Activity | Reference server | SalTyDB | |
 | --- | --- | --- | --- |
-| Start to the first answer | 20 s | 2.8 s | **7× faster** |
-| Writing 1,000 cells in one request | 0.42–0.45 s | 17–21 ms | **20–26× faster** |
-| Writing 10,000 cells in one request | 4.3–4.4 s | 103–112 ms | **39–42× faster** |
-| Sales, ledger and KPI totals read after those 10,000 cells changed | 5.3–5.4 s | 0.83–1.01 s | **5–6× faster** |
-| A process looping a million times | 0.47 s | 0.12–0.13 s | **4× faster** |
-| A process doing 200,000 string operations | 0.23–0.24 s | 0.10–0.11 s | **2.2× faster** |
-| A process reading cells one at a time | 1.1 s | 0.65–0.66 s | **1.6× faster** |
-| A process reading and writing cells one at a time | 0.65–0.70 s | 0.31–0.32 s | **2.1–2.2× faster** |
-| The same totals read in a sandbox after a write in it | 5.7–5.9 s | 1.3–1.4 s | **4× faster** |
-| Creating a dimension of 20,000 elements | 1.7–1.8 s | 99–104 ms | **17–18× faster** |
-| The totals read after an element was added to a dimension in use | 5.4–5.5 s | 0.94–0.97 s | **6× faster** |
-| The totals read after a cube's rules were saved again unchanged (SalTyDB sees the same rules and keeps its totals) | 5.4–6.4 s | 4.0–4.2 ms | **1,300–1,500× faster** |
-| Eight sessions reading those totals, nobody writing | 7.3–7.5 reads/s | 1,550–1,590 reads/s | **210× more** |
-| The same eight beside a session writing a cell 50 times: median read | 1.7–1.8 s | 9.5–10 ms | **180× faster** |
+| Start to the first answer | 25 s | 3.3 s | **7× faster** |
+| Writing 1,000 cells in one request | 0.45–0.68 s | 15–22 ms | **30–32× faster** |
+| Writing 10,000 cells in one request | 4.0–5.6 s | 87–114 ms | **46–49× faster** |
+| Sales, ledger and KPI totals read after those 10,000 cells changed | 4.5–4.7 s | 0.78–0.92 s | **5–6× faster** |
+| A process looping a million times | 0.42 s | 0.08 s | **5× faster** |
+| A process doing 200,000 string operations | 0.20–0.21 s | 0.08 s | **2.5× faster** |
+| A process reading cells one at a time | 0.87–0.94 s | 0.54–0.56 s | **1.6× faster** |
+| A process reading and writing cells one at a time | 0.60 s | 0.26–0.28 s | **2.1–2.4× faster** |
+| The same totals read in a sandbox after a write in it | 4.8–5.7 s | 1.0–1.1 s | **5× faster** |
+| Creating a dimension of 20,000 elements | 1.6 s | 95–105 ms | **15–17× faster** |
+| The totals read after an element was added to a dimension in use | 4.6–4.7 s | 0.65–0.66 s | **7× faster** |
+| The totals read after a cube's rules were saved again unchanged (SalTyDB sees the same rules and keeps its totals) | 5.0–5.5 s | 6–16 ms | **340–850× faster** |
+| Eight sessions reading those totals, nobody writing | 6–9 reads/s | 1,450–1,760 reads/s | **200–230× more** |
+| The same eight beside a session writing a cell 50 times: median read | 1.2–2.2 s | 8–10 ms | **150–210× faster** |
 
-Measured 2026-12-24, each figure twice; the start to the first answer 2026-12-17, the reference
-server's as its own log gives it for its last start.
+Measured 2026-12-31, each figure twice; the reference server's start as its own log gives it.
 
 On a second, generated stress model (measured 2026-11; ragged hierarchies 7 levels deep, elements under 12 parents,
 weights from 1e-12 to 1e9, billions of rule-derived cells, a cube where every cell is calculated):
