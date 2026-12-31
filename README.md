@@ -11,7 +11,7 @@
 [![Sponsor](https://img.shields.io/badge/sponsor-SalmTy-EA4AAA?logo=githubsponsors&logoColor=white)](https://github.com/sponsors/SalmTy)
 
 **A TM1-compatible, in-memory OLAP database, written in Rust: no feeders, consistent snapshots,
-clustering, and 41× faster over a warm query workload than a leading commercial in-memory OLAP
+clustering, and 39× faster over a warm query workload than a leading commercial in-memory OLAP
 server ([measured below](#performance)).**
 
 SalTyDB serves the TM1 OData v4 REST API. [Which client programs were run with it, with what
@@ -21,6 +21,24 @@ sandboxes and security run on it unchanged, so a planning model keeps its logic.
 new engine: rules are evaluated without
 feeders, readers never wait for writers, every change is durable before it is acknowledged, and a
 database can span a cluster.
+
+## Contents
+
+- [Download](#download)
+  - [Quick start](#quick-start)
+  - [A full-stack example](#a-full-stack-example)
+  - [Ways to install](#ways-to-install)
+- [Performance](#performance)
+- [TM1 and SalTyDB](#tm1-and-saltydb)
+  - [No bundles to sign in](#no-bundles-to-sign-in)
+  - [Scales out, not only up](#scales-out-not-only-up)
+- [Beyond TM1](#beyond-tm1)
+- [Built for data integrity](#built-for-data-integrity)
+- [Migrating from TM1](#migrating-from-tm1)
+- [Repository](#repository)
+- [License](#license)
+- [Tested with client programs](#tested-with-client-programs)
+- [Notices](#notices)
 
 ## Download
 
