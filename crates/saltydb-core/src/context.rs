@@ -32,6 +32,8 @@ pub struct Carried {
     /// Whether it is part of working out the aliases rules give, whose
     /// names are looked up without them (see `CubeRules::published_at`).
     aliases: bool,
+    /// What it is within that other work may wait for.
+    in_hand: crate::rules::InHand,
     /// The thread the work is on.
     of: std::thread::ThreadId,
 }
@@ -48,6 +50,7 @@ impl Carried {
             hop: crate::rules::hop_from_here(),
             router: crate::rules::router_to_carry(),
             aliases: crate::rules::working_out_aliases(),
+            in_hand: crate::rules::InHand::here(),
             of: std::thread::current().id(),
         }
     }
@@ -56,7 +59,7 @@ impl Carried {
     /// snapshot and where it reads, acting for its user. What the thread
     /// was doing before is put back afterwards.
     pub fn run<R>(self, f: impl FnOnce() -> R) -> R {
-        let Carried { token, read_at, pin, user, unreached, hop, router, aliases, of } = self;
+        let Carried { token, read_at, pin, user, unreached, hop, router, aliases, in_hand, of } = self;
         // (Under the router, the work is this thread's own: `Hop::Here`.)
         let f = move || match router {
             Some(router) => crate::rules::hopped(crate::rules::Hop::Here, || {
@@ -66,6 +69,7 @@ impl Carried {
             None if of == std::thread::current().id() => crate::rules::hopped(hop, f),
             None => crate::rules::without_router(|| crate::rules::hopped(hop, f)),
         };
+        let _in_hand = in_hand.installed();
         let _token = crate::cancel::installed(token);
         let _unreached = crate::unreached::install(unreached);
         // (Each as the work has it, also where it has none: what the thread
@@ -117,6 +121,7 @@ mod tests {
             unreached: Some(Default::default()),
             hop: crate::rules::hop_from_here(),
             router: None,
+            in_hand: Default::default(),
             aliases: true,
             of: std::thread::current().id(),
         };

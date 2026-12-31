@@ -211,7 +211,7 @@ impl Totals<'_> {
         if let Some(known) = self.known.get(&asked) {
             return Ok(known.clone());
         }
-        if self.known.len() >= MOST_ASKED || depth > 16 {
+        if self.known.len() >= MOST_ASKED || depth > deepest() {
             return Ok(None);
         }
         self.known.insert(asked, None);

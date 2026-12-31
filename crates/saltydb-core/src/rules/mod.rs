@@ -143,6 +143,12 @@ pub mod stats {
         pub slices_computed: u64,
         pub slices_updated: u64,
         pub slices_reused: u64,
+        /// Leaves worked out as they were before a write, to bring kept
+        /// totals up to date (not found kept).
+        pub leaves_as_they_were: u64,
+        /// Times a query waited for another to have brought a slice up to
+        /// date.
+        pub slices_waited: u64,
         /// Slices answered from a kept slice whose cells include theirs.
         pub slices_contained: u64,
         /// Single consolidations brought up to date from the cells changed
@@ -475,7 +481,10 @@ pub(crate) static LOCALS: &[crate::kept_threads::Local] = {
     &[
         Local { name: "saltydb-core/src/rules/compile/given.rs ASKED", empty: || !ASKED.get() },
         Local { name: "saltydb-core/src/rules/consolidate.rs SPLITTING", empty: || !SPLITTING.get() },
-        Local { name: "saltydb-core/src/rules/consolidate.rs FLYING", empty: || !FLYING.get() },
+        Local {
+            name: "saltydb-core/src/rules/consolidate/upkeep.rs IN_HAND",
+            empty: || IN_HAND.with_borrow(InHand::is_empty),
+        },
         Local { name: "saltydb-core/src/rules/eval.rs CHAIN", empty: || CHAIN.with_borrow(Vec::is_empty) },
         Local {
             name: "saltydb-core/src/rules/eval.rs ACTIVE_TOTALS",
@@ -536,6 +545,7 @@ pub use eval::*;
 
 mod consolidate;
 pub use consolidate::*;
+pub(crate) use consolidate::{InHand, Upkeep};
 
 /// Thresholds of the leaf kernels (tests lower them to exercise kernels and
 /// their threads on small models).
@@ -677,6 +687,18 @@ pub mod tuning {
     /// meanwhile). 0: none.
     #[doc(hidden)]
     pub static PAUSE_AFTER_DETACHING_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    /// Time (µs) an update of kept totals waits once it is under way, before
+    /// any leaf is worked out (for tests of who comes meanwhile). 0: none.
+    #[doc(hidden)]
+    pub static PAUSE_IN_UPDATE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    pub(super) fn pause_in_update() {
+        let us = PAUSE_IN_UPDATE_US.load(Ordering::Relaxed);
+        if us > 0 {
+            std::thread::sleep(std::time::Duration::from_micros(us));
+        }
+    }
 
     pub(super) fn pause_after_detaching() {
         let us = PAUSE_AFTER_DETACHING_US.load(Ordering::Relaxed);

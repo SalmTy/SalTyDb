@@ -357,7 +357,7 @@ standard error in a program that keeps no log (a test, a measurement).
 `crates/saltydb-core/tests/profile_query.rs` profiles one query, or several in turn, against a
 database directory; with the trace on, each consolidation that takes 20 ms or more is logged
 with the time spent listing its candidates and evaluating them (`[cons]` for one total,
-`[slice]` for totals summed together).
+`[slice]` for totals summed together), and so is each update of kept totals (`[update]`).
 
 Results are cached per cube for one state of the data: of the cube and of every cube its rules
 lead to through `DB`, directly or through those cubes' rules. After a write, what was computed
@@ -377,9 +377,15 @@ before is brought up to date where possible instead of being computed again:
   are and as they were, and the differences added. This needs leaves a kernel can evaluate (see
   above) and changes that can be followed (a statement whose reads cannot be told, such as a
   computed cube name, computes the consolidation again). After 1,024 updates a value is computed
-  from its leaves again (differences add rounding errors).
+  from its leaves again (differences add rounding errors). Following the changes and working
+  the leaves out as they were may take half the work (counted in cells and sets gone through,
+  not in time) the value took from its leaves; past that it is given up, the value is worked out
+  from its leaves, and is so without trying the next time, the next two after a second time in
+  vain, up to 32.
 * **Consolidations read together** (a view) are kept as a slice and brought up to date the same
-  way.
+  way. One query does it, and others that ask for the same slice meanwhile wait for it, until
+  they are cancelled. Nothing is locked while leaves are worked out: a leaf may need totals of
+  its own cube by way of other cubes, those of the period before.
 
 In a cluster, `DB` reads cubes led by other nodes remotely (and such consolidations are not
 cached). Placing rule-dependent cubes in the same shard is part of the sharding roadmap.

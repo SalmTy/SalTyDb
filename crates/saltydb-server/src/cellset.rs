@@ -249,8 +249,14 @@ impl Cellset {
             return Ok(());
         }
         let Ok(cube) = model.cube(&self.cube) else { return Ok(()) };
-        // (One reader at a time: the others wait for what it works out.)
-        let _working = self.working.lock();
+        // (One reader at a time: the others wait for what it works out, until
+        // they are cancelled: rules are evaluated and other nodes asked.)
+        let _working = loop {
+            if let Some(working) = self.working.try_lock_for(Duration::from_millis(20)) {
+                break working;
+            }
+            saltydb_core::cancel::check()?;
+        };
         // (A cell a rule gives shows no picklist. Where other nodes are asked
         // which those are, they are asked of all the cells together.)
         need.rules |= need.picklists && self.unknown_rules(model, cube).is_some_and(|r| r.elsewhere());

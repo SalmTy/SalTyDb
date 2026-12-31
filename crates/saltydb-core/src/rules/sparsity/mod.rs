@@ -21,6 +21,21 @@ pub(in crate::rules) use stored::*;
 pub(in crate::rules) use support::*;
 pub(in crate::rules) use totals::*;
 
+/// Sources gone through one beneath the other for a set of cells; past it
+/// the set is not bounded.
+const SET_DEPTH: u32 = 16;
+/// The same where changes are followed, which a budget bounds (see
+/// `follows`).
+const FOLLOWED_DEPTH: u32 = 256;
+
+fn deepest() -> u32 {
+    if delta_mode() {
+        FOLLOWED_DEPTH
+    } else {
+        SET_DEPTH
+    }
+}
+
 /// Leaf cells in `region` that may be non-zero: stored cells plus what the
 /// leaf statements can produce. `None` when unbounded (a region dimension
 /// is open and a statement needs to enumerate it). `dense` allows falling
@@ -137,7 +152,13 @@ pub(super) fn nonzero_keys(
         FRAMES_USED.with(|u| u.borrow_mut().push(busy));
         return Ok(approx);
     }
+    if delta {
+        if let Some(out) = resting(&busy) {
+            return Ok(out);
+        }
+    }
     let started = std::time::Instant::now();
+    let mut around: Vec<FrameKey> = Vec::new();
     let _seeds = SeenSeedsGuard(busy);
     // What re-entry answers: the cells the last round added.
     let mut fresh: Option<Arc<KeySet>> = Some(Arc::new(KeySet::empty(dims.len())));
@@ -156,9 +177,10 @@ pub(super) fn nonzero_keys(
             single: single.clone(),
             approx: fresh.clone(),
             reentered: false,
+            round: next_round(),
         });
         let mark = round.mark;
-        let r = nonzero_keys_uncached(model, cube, compiled, dims, region, depth, dense);
+        let r = crate::with_stack(|| nonzero_keys_uncached(model, cube, compiled, dims, region, depth, dense));
         let frame = round.end();
         // Approximations used below this frame: our own are resolved by the
         // loop, enclosing ones taint the result.
@@ -166,6 +188,7 @@ pub(super) fn nonzero_keys(
         let outer: Vec<_> = used.into_iter().filter(|k| *k != busy).collect();
         if !outer.is_empty() {
             used_outer = true;
+            around.extend(outer.iter().copied());
             FRAMES_USED.with(|u| u.borrow_mut().extend(outer));
         }
         let r = r?;
@@ -255,13 +278,20 @@ pub(super) fn nonzero_keys(
         s.nonzero_sets += 1;
         s.nonzero_keys += out.as_ref().map_or(0, |k| k.len() as u64);
     });
+    let cells = out.as_ref().map_or(0, |k| k.len());
+    if !delta {
+        note_work(set_units(cells));
+    }
     if delta {
+        followed(cells);
         if !used_outer {
             DELTA.with(|d| {
                 if let Some(d) = d.borrow_mut().as_mut() {
                     d.sets.insert(busy, out.clone());
                 }
             });
+        } else {
+            keep_resting(busy, &out, around);
         }
         return Ok(out);
     }
@@ -302,14 +332,23 @@ pub(super) fn nonzero_keys_uncached(
         return doubtful_keys(model, cube, compiled, dims, region, depth, &doubts);
     }
     let delta = delta_mode();
-    if depth > 16 {
-        // (Not bounded; when bringing a set up to date, nothing to add.)
-        return Ok(delta.then(|| KeySet::empty(dims.len())));
+    if depth > deepest() {
+        // (Not bounded; when following changes, that they lead further is
+        // not known. Taken as leading nowhere, the totals of a figure that
+        // rests on another by way of seventeen more stayed as they were when
+        // that one was written.)
+        if delta {
+            delta_failed();
+        }
+        return Ok(None);
     }
     // The cells of a cube led by another node are not here: which of them
     // are non-zero is unknown (the area that reads them is enumerated).
     if routed(|r| r.is_some_and(|r| !r.local(cube))) {
         return Ok(delta.then(|| KeySet::empty(dims.len())));
+    }
+    if delta && !follows() {
+        return Ok(None);
     }
     let stored = if delta { added_keys(cube, region) } else { stored_keys(cube, dims, region) };
     let Some(compiled) = compiled else { return Ok(Some(stored)) };

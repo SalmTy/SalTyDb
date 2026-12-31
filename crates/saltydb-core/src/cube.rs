@@ -2277,8 +2277,8 @@ pub(crate) struct RuleLatest {
     pub deps: Arc<[u64]>,
     /// Its sum, with the digits it keeps beyond its value.
     pub sum: Sum,
-    /// Times brought up to date since it was computed from its leaves.
-    pub updates: u32,
+    /// Whether bringing it up to date pays.
+    pub upkeep: crate::rules::Upkeep,
 }
 
 /// Single consolidations kept per cube to be brought up to date.

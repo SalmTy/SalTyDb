@@ -428,8 +428,8 @@ impl Cube {
         self.used();
         {
             // Reused or brought up to date under the slot's lock (cheap).
-            let mut guard = slot.lock();
-            if let Some(e) = guard.as_mut() {
+            let mut kept = slot.lock();
+            if let Some(e) = kept.entry.as_mut() {
                 if e.version == version {
                     crate::rules::stats::bump(|s| s.slices_reused += 1);
                     return e.values();
@@ -445,7 +445,7 @@ impl Cube {
                             // targets' elements (worked out once per
                             // element), without mapping every leaf of the
                             // slice.
-                            let mut sums = e.sums.clone();
+                            let mut sums = e.sums.to_vec();
                             let mut moved = vec![0.0; targets.len()];
                             let mut memo: Vec<Vec<(u32, f64)>> =
                                 dims.iter().map(|d| vec![(0, 0.0); d.id_capacity()]).collect();
@@ -506,7 +506,7 @@ impl Cube {
                         // (A cell left too small to be told from rounding:
                         // the slice is summed again below.)
                         if let Some(sums) = moved {
-                            e.sums = sums;
+                            e.sums = Arc::new(sums);
                             e.version = version;
                             crate::rules::stats::bump(|s| s.slices_updated += 1);
                             return e.values();
@@ -520,15 +520,15 @@ impl Cube {
         crate::rules::stats::bump(|s| s.slices_computed += 1);
         let sums = consolidate_many(v, dims, targets);
         let values = values(&sums);
-        let mut guard = slot.lock();
-        if guard.as_ref().is_none_or(|e| e.version < version) {
-            *guard = Some(crate::slice::SliceEntry {
+        let mut kept = slot.lock();
+        if kept.entry.as_ref().is_none_or(|e| e.version < version) {
+            kept.entry = Some(crate::slice::SliceEntry {
                 deps: Vec::new(),
                 version,
-                sums: sums.iter().map(|s| s.normalized()).collect(),
+                sums: Arc::new(sums.iter().map(|s| s.normalized()).collect()),
                 leaves: None,
-                updates: 0,
                 slice: None,
+                upkeep: Default::default(),
             });
         }
         values

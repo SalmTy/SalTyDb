@@ -295,6 +295,7 @@ pub(super) fn read_inner(
     }
     let _active = ActiveGuard(active);
     stats::bump(|s| s.reads += 1);
+    note_work(1);
     stats::trace();
     let kind = kind_of(cube, dims, coords);
     let ctx = Ctx { model, cube, compiled, dims, coords, leaf: kind == CellKind::Numeric, totals: None };

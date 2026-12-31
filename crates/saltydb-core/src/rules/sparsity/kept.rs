@@ -43,9 +43,57 @@ pub(in crate::rules) struct Delta {
     pub(in crate::rules) sets: FxHashMap<(usize, u64, bool), Option<Arc<KeySet>>>,
     /// A fixpoint did not converge: the set is computed in full instead.
     pub(in crate::rules) failed: bool,
+    /// What following the changes may still take (see `follows`).
+    budget: Arc<Budget>,
     /// Follow every cell the statements read (where a change can change a
     /// value) instead of where they can be non-zero.
     pub(in crate::rules) dependency: bool,
+    /// The sets that rest on sets still being computed around them, each
+    /// with those it used and the round they were in: the same for as long as
+    /// each of these is in that round.
+    resting: FxHashMap<FrameKey, RestingSet>,
+}
+
+/// A set being computed: the cube, its region's fingerprint and whether
+/// areas may be enumerated.
+pub(in crate::rules) type FrameKey = (usize, u64, bool);
+type RestingSet = (Option<Arc<KeySet>>, Vec<(FrameKey, u64)>);
+
+/// The round the set of a key is in, where it is being computed.
+fn round_of(key: &FrameKey) -> Option<u64> {
+    IN_PROGRESS.with_borrow(|p| p.iter().rev().find(|f| f.key == *key).map(|f| f.round))
+}
+
+/// Keeps a set found as changes are followed that used the sets `used`, which
+/// are being computed around it. (Without, three cubes that read each other's
+/// totals had such sets gone through again down every way to them.)
+pub(in crate::rules) fn keep_resting(key: FrameKey, out: &Option<Arc<KeySet>>, mut used: Vec<FrameKey>) {
+    used.sort_unstable();
+    used.dedup();
+    let Some(used) = used.into_iter().map(|k| Some((k, round_of(&k)?))).collect() else { return };
+    DELTA.with_borrow_mut(|d| {
+        if let Some(d) = d {
+            d.resting.insert(key, (out.clone(), used));
+        }
+    });
+}
+
+/// A set kept so, where what it used is as it was (and is used now by who
+/// asks).
+pub(in crate::rules) fn resting(key: &FrameKey) -> Option<Option<Arc<KeySet>>> {
+    let (out, used) = DELTA.with_borrow(|d| d.as_ref()?.resting.get(key).cloned())?;
+    if used.iter().any(|(k, round)| round_of(k) != Some(*round)) {
+        return None;
+    }
+    IN_PROGRESS.with_borrow_mut(|p| {
+        for (k, _) in &used {
+            if let Some(f) = p.iter_mut().rev().find(|f| f.key == *k) {
+                f.reentered = true;
+            }
+        }
+    });
+    FRAMES_USED.with_borrow_mut(|u| u.extend(used.into_iter().map(|(k, _)| k)));
+    Some(out)
 }
 
 thread_local! {
@@ -56,24 +104,24 @@ pub(in crate::rules) fn delta_mode() -> bool {
     DELTA.with(|d| d.borrow().is_some())
 }
 
-/// Ends delta mode when dropped (errors included).
-struct DeltaGuard;
-
-impl Drop for DeltaGuard {
-    fn drop(&mut self) {
-        DELTA.with(|d| *d.borrow_mut() = None);
-    }
-}
-
 /// What `f` gives in delta mode over the cells `added` (see `Delta`), and
 /// whether a set it asked for could not be told so (`Delta::failed`).
 pub(in crate::rules) fn in_delta<T>(
     added: FxHashMap<usize, Arc<KeySet>>,
     dependency: bool,
+    budget: &Arc<Budget>,
     f: impl FnOnce() -> T,
 ) -> (T, bool) {
-    DELTA.with(|d| *d.borrow_mut() = Some(Delta { added, sets: FxHashMap::default(), failed: false, dependency }));
-    let _guard = DeltaGuard;
+    let delta = Delta {
+        added,
+        sets: FxHashMap::default(),
+        failed: false,
+        dependency,
+        budget: budget.clone(),
+        resting: FxHashMap::default(),
+    };
+    // (What was being followed before, if anything, goes on after it.)
+    let _delta = crate::ScopedRef::set(&DELTA, Some(delta));
     let out = f();
     (out, DELTA.with(|d| d.borrow().as_ref().is_none_or(|d| d.failed)))
 }
@@ -89,6 +137,52 @@ pub(in crate::rules) fn delta_failed() {
 
 /// Whether delta mode follows every cell the statements read (see
 /// `Delta::dependency`).
+/// Units of work (see `consolidate::metered`) a set followed counts for, and
+/// how many of its cells for another.
+const SET_UNITS: u64 = 64;
+const CELLS_A_UNIT: usize = 8;
+
+/// Runs `f` as if no changes were being followed: totals that a name in a
+/// rule rests on are asked for as changes are followed, and are of all their
+/// cells, not of those that changed.
+pub(in crate::rules) fn not_following<R>(f: impl FnOnce() -> R) -> R {
+    if !delta_mode() {
+        return f();
+    }
+    let _delta = crate::ScopedRef::set(&DELTA, None);
+    let _frames = crate::ScopedRef::set(&IN_PROGRESS, Vec::new());
+    let _used = crate::ScopedRef::set(&FRAMES_USED, Vec::new());
+    let _choices = crate::ScopedRef::set(&CHOICES, FxHashMap::default());
+    f()
+}
+
+/// The units that listing a set of so many cells counts for.
+pub(in crate::rules) fn set_units(cells: usize) -> u64 {
+    SET_UNITS + (cells / CELLS_A_UNIT) as u64
+}
+
+/// Whether the changes are followed into one more set, which the budget has
+/// to cover; `false`: what they lead to is given up. (A set that rests on
+/// one being followed is not kept for whoever asks next, and three cubes that
+/// read each other's totals in four ways each were gone through again and
+/// again, down every way to it: 3.4 s for four totals that take 0.08 afresh.)
+pub(in crate::rules) fn follows() -> bool {
+    let budget = DELTA.with_borrow(|d| d.as_ref().map(|d| d.budget.clone()));
+    let goes = budget.is_none_or(|b| b.take(SET_UNITS));
+    if !goes {
+        delta_failed();
+    }
+    goes
+}
+
+/// Counts the cells of a set followed.
+pub(in crate::rules) fn followed(cells: usize) {
+    let budget = DELTA.with_borrow(|d| d.as_ref().map(|d| d.budget.clone()));
+    if budget.is_some_and(|b| !b.take((cells / CELLS_A_UNIT) as u64)) {
+        delta_failed();
+    }
+}
+
 pub(in crate::rules) fn dependency_mode() -> bool {
     DELTA.with(|d| d.borrow().as_ref().is_some_and(|d| d.dependency))
 }
@@ -178,7 +272,11 @@ pub(in crate::rules) fn updated_set(
     let out = if added.is_empty() {
         keys
     } else {
-        let (more, failed) = in_delta(added, false, || nonzero_keys(model, cube, compiled, dims, region, 0, key.dense));
+        // (As many units as the set has cells: what listing it again goes
+        // through at least.)
+        let budget = Budget::for_cells(keys.len());
+        let (more, failed) =
+            in_delta(added, false, &budget, || nonzero_keys(model, cube, compiled, dims, region, 0, key.dense));
         let more = more?;
         match more {
             Some(more) if !failed => {
@@ -239,6 +337,14 @@ pub(in crate::rules) struct Frame {
     pub(in crate::rules) single: Vec<bool>,
     pub(in crate::rules) approx: Option<Arc<KeySet>>,
     pub(in crate::rules) reentered: bool,
+    /// Which round of a set's computation it is: another for every one.
+    pub(in crate::rules) round: u64,
+}
+
+/// A number no other round has.
+pub(in crate::rules) fn next_round() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Most rounds of a self-referencing non-zero set before it is treated as

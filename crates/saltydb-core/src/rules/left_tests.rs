@@ -20,7 +20,14 @@ impl CellRouter for Nobody {
 }
 
 fn frame(cube: usize) -> sparsity::Frame {
-    sparsity::Frame { key: (cube, 1, false), parts: Vec::new(), single: Vec::new(), approx: None, reentered: false }
+    sparsity::Frame {
+        key: (cube, 1, false),
+        parts: Vec::new(),
+        single: Vec::new(),
+        approx: None,
+        reentered: false,
+        round: 1,
+    }
 }
 
 pub(crate) const ROWS: &[Row] = &[
@@ -29,8 +36,8 @@ pub(crate) const ROWS: &[Row] = &[
         f()
     }),
     ("SPLITTING", |f| crate::scoped(&SPLITTING, true, f)),
-    ("FLYING", |f| {
-        let (flight, waited) = consolidate::Flight::join((usize::MAX, 1, 2, thread_number()));
+    ("IN_HAND", |f| {
+        let (flight, waited) = consolidate::Flight::join((usize::MAX, 1, 2, thread_number()))?;
         assert!(flight.is_some() && !waited);
         f()
     }),
@@ -88,7 +95,7 @@ pub(crate) const ROWS: &[Row] = &[
             said.into_inner().expect("the pass ran")
         })
     }),
-    ("DELTA", |f| sparsity::in_delta(FxHashMap::default(), false, f).0),
+    ("DELTA", |f| sparsity::in_delta(FxHashMap::default(), false, &Budget::for_cells(0), f).0),
     ("IN_PROGRESS", |f| {
         let round = sparsity::Round::begin(frame(7));
         f()?;

@@ -388,8 +388,9 @@ impl Walk<'_> {
         if changed.is_empty() {
             return Ok(Some(Found::None));
         }
+        let budget = Budget::for_cells(LATEST_LEAVES as usize);
         let (leaves, failed) = crate::scoped(&FOR_A_RIGHT, false, || {
-            in_delta(changed, true, || {
+            in_delta(changed, true, &budget, || {
                 nonzero_keys(self.model, self.cube, Some(self.compiled), self.dims, region, 0, true)
             })
         });
