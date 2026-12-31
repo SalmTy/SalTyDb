@@ -70,6 +70,33 @@ impl InHand {
         !self.flying && self.updating.is_none() && self.meter.is_none() && self.spare.is_none()
     }
 
+    /// One of two kinds, for the leak tests: within a flight, or within an
+    /// update that is metered and has something to spare.
+    #[cfg(test)]
+    pub(crate) fn of_kind(n: usize) -> InHand {
+        match n {
+            0 => InHand { flying: true, ..InHand::default() },
+            _ => InHand {
+                flying: false,
+                updating: Some(Arc::new(Updating { slot: Slot::default(), within: None })),
+                meter: Some(Arc::default()),
+                spare: Some(Budget::of(1)),
+            },
+        }
+    }
+
+    /// Which of the two kinds it is (`None`: nothing), and no part of the other.
+    #[cfg(test)]
+    pub(crate) fn kind(&self) -> Option<usize> {
+        let second = [self.updating.is_some(), self.meter.is_some(), self.spare.is_some()];
+        assert!(
+            second == [!self.flying; 3] || second == [false; 3],
+            "one work's and another's: {} {second:?}",
+            self.flying
+        );
+        (!self.is_empty()).then_some(usize::from(!self.flying))
+    }
+
     fn updates(&self, slot: &Slot) -> bool {
         std::iter::successors(self.updating.as_ref(), |u| u.within.as_ref()).any(|u| Arc::ptr_eq(&u.slot, slot))
     }

@@ -590,3 +590,83 @@ fn a_right_to_run_is_not_given_ahead_of_the_process() {
         s.write("sa", cube, &["later", "Runs"], "READ").ok();
     }
 }
+
+/// What a load is made of (cells, elements, edges, attributes) is let in
+/// unasked, whatever comes with it is asked about: a run and a change set that
+/// write much and give an alias, or a right, on the way.
+#[test]
+fn a_load_takes_nothing_else_in_with_it() {
+    let s = with_lists();
+    s.group("Calls");
+    s.user("ann", &["Calls"]);
+    let load = |end: &str| {
+        format!(
+            "n = 1; WHILE(n <= 300); sE = 'e' | NumberToString(n); DimensionElementInsertDirect('A', '', sE, 'N');
+             CellPutN(n, 'C', sE, 'v'); CellIncrementN(1, 'C', sE, 'v'); n = n + 1; END; {end}"
+        )
+    };
+    // Nothing is made under a name that became an alias in the same run or
+    // change set, by a write that is let in unasked.
+    aliased(&s, ADMIN, "}Cubes", "C", "").ok();
+    aliased(&s, ADMIN, "}Dimensions", "A", "").ok();
+    for (list, object, made) in
+        [("}Cubes", MEMBERS, "CubeCreate('later', 'A', 'M');"), ("}Dimensions", "A", "DimensionCreate('later');")]
+    {
+        let (path, kind) =
+            if list == "}Cubes" { ("Cubes", "Cubes('later')") } else { ("Dimensions", "Dimensions('later')") };
+        let run = s.unsaved(ADMIN, &load(&format!("AttrPutS('later', '{list}', '{object}', 'Caption'); {made}")));
+        assert_ne!(run.body["ProcessExecuteStatusCode"], "CompletedSuccessfully", "{list}: {}", run.text);
+        assert_eq!(s.get(ADMIN, kind).status, 404, "{list}, by a process");
+        s.write(ADMIN, &format!("}}ElementAttributes_{list}"), &[object, "Caption"], "").ok();
+        let alias = json!({ "Cells": [{ "Tuple": [object, "Caption"] }], "Value": "later" });
+        let new = match path {
+            "Cubes" => json!({ "Name": "later", "Dimensions@odata.bind": ["Dimensions('A')", "Dimensions('M')"] }),
+            _ => json!({ "Name": "later" }),
+        };
+        let cell = json!({ "Cells": [{ "Tuple": ["a", "v"] }], "Value": 77 });
+        let set = s.batch(
+            &s.session(ADMIN, "pw"),
+            &[
+                ("g", "POST", &act("Cubes('C')", "Update"), cell),
+                ("g", "POST", &act(&at_cube(&format!("}}ElementAttributes_{list}")), "Update"), alias),
+                ("g", "POST", path, new),
+            ],
+        );
+        assert!(set.iter().any(|(status, _)| *status == 400), "{list}: {set:?}");
+        assert_eq!(s.get(ADMIN, kind).status, 404, "{list}, by a change set");
+        assert_ne!(s.cell("a", "v"), json!(77), "{list}: the change set is made in part");
+    }
+    // Nor is security of a control cube, which would hold nothing.
+    let guard = "}CellSecurity_}ClientGroups";
+    s.unsaved(ADMIN, &load(&format!("CubeCreate('{guard}', '}}Clients', '}}Groups');")));
+    let binds = json!(["Dimensions('%7DClients')", "Dimensions('%7DGroups')"]);
+    s.in_change_set(ADMIN, "POST", "Cubes", json!({ "Name": guard, "Dimensions@odata.bind": binds }))
+        .refused(400, "278");
+    assert_eq!(s.get(ADMIN, &at_cube(guard)).status, 404);
+    // A run without security access changes no right on the way, by whichever
+    // of the operations a load is made of.
+    s.attribute("}Clients", "Caption", "Alias");
+    let right = || s.cell_of(ADMIN, RIGHTS, &[("}Cubes", MEMBERS), ("}Groups", "Calls")]);
+    for (n, end) in [
+        "CellPutS('WRITE', '}CubeSecurity', '}ClientGroups', 'Calls');",
+        "CellPutS('ADMIN', '}ClientGroups', 'ann', 'ADMIN');",
+        "CellIncrementN(1, '}ClientProperties', 'ann', 'IsDisabled');",
+        "DimensionElementInsertDirect('}Clients', '', 'zoe', 'N');",
+        "DimensionElementInsertDirect('}Clients', '', 'All', 'C'); DimensionElementComponentAddDirect('}Clients', '', 'All', 'ann', 1);",
+        "AttrPutS('boss', '}Clients', 'ann', 'Caption');",
+        "DimensionElementDeleteDirect('}Cubes', '', '}ClientGroups');",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let before = (right(), s.names(ADMIN, "Users"), groups_of(&s, "ann"));
+        let process = format!("loads{n}");
+        s.admin("POST", "Processes", json!({ "Name": process, "PrologProcedure": load(end) }));
+        s.rights(PROCESSES, "Calls", &format!("{process}:READ"));
+        let r = s.by("ann", "POST", &act(&format!("Processes('{process}')"), "Execute"), json!({}));
+        assert!(r.status >= 400, "{end}: {} {}", r.status, r.text);
+        assert_eq!((right(), s.names(ADMIN, "Users"), groups_of(&s, "ann")), before, "{end}");
+        assert!(s.names(ADMIN, "Cubes").contains(&MEMBERS.to_string()), "{end}");
+        s.get("ann", "ActiveUser").ok();
+    }
+}

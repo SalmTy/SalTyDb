@@ -363,6 +363,14 @@ const CONTEXTS: &[Context] = &[
             Some(usize::from(Arc::as_ptr(&here).cast::<()>() != Arc::as_ptr(&ROUTERS[0]).cast()))
         },
     },
+    Context {
+        name: "work others wait for",
+        with: |n, f| {
+            let _in_hand = crate::rules::InHand::of_kind(n).installed();
+            f()
+        },
+        seen: || crate::rules::InHand::here().kind(),
+    },
 ];
 
 fn seen_here() -> Vec<Option<usize>> {
@@ -412,18 +420,21 @@ carried! {
     an_executors_work_has_its_own_pin Executor "pin";
     an_executors_work_has_its_own_notes_of_errors Executor "notes of errors";
     an_executors_work_has_its_own_router Executor "router";
+    an_executors_work_has_its_own_waits Executor "work others wait for";
     a_part_has_its_own_user Parts "user";
     a_part_has_its_own_token Parts "token";
     a_part_has_its_own_snapshot Parts "snapshot";
     a_part_has_its_own_pin Parts "pin";
     a_part_has_its_own_notes_of_errors Parts "notes of errors";
     a_part_has_its_own_router Parts "router";
+    a_part_has_its_own_waits Parts "work others wait for";
     work_done_together_has_its_own_user Together "user";
     work_done_together_has_its_own_token Together "token";
     work_done_together_has_its_own_snapshot Together "snapshot";
     work_done_together_has_its_own_pin Together "pin";
     work_done_together_has_its_own_notes_of_errors Together "notes of errors";
     work_done_together_has_its_own_router Together "router";
+    work_done_together_has_its_own_waits Together "work others wait for";
 }
 
 /// The parts of the work on aliases look names up as that work does, and no

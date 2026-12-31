@@ -413,6 +413,8 @@ mod tests {
         let text = |ops: &[Op]| format!("{ops:?}");
         assert!(ask_nothing(&load()));
         keep_unlocked(&model, &load()).unwrap();
+        keep_shapes(&model, &load()).unwrap();
+        keep_listed(&model, &load()).unwrap();
         assert!(!load().iter().any(clears_accounts));
         assert_eq!(text(&with_guards_deleted(&model, load())), text(&load()));
         assert_eq!(text(&with_users_deleted(&model, load(), 1, 1).unwrap()), text(&load()));
@@ -423,6 +425,13 @@ mod tests {
             Op::ClearCube { cube: "C".into() },
             Op::DeleteElement { dimension: of(), hierarchy: hierarchy(), name: "a".into() },
             Op::DeleteUser { name: "Rowan".into() },
+            // (What `keep_listed` asks about.)
+            Op::CreateCube { name: "New".into(), dimensions: vec![of(), "E".into()] },
+            Op::CreateDimension { name: "New".into() },
+            Op::CreateEmptyDimension { name: "New".into() },
+            Op::AddAttribute { dimension: "E".into(), name: "New".into(), kind: AttributeKind::String },
+            Op::SetProcess { process: crate::ti::Process::new("New") },
+            Op::SetChore { chore: crate::ti::Chore::new("New", 0) },
         ] {
             assert!(!ask_nothing(&[load().remove(0), op.clone()]), "{op:?}");
         }
