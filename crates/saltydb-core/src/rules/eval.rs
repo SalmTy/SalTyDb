@@ -667,7 +667,12 @@ pub fn applies(
 /// value (`STET`, `CONTINUE`): what is told of a cell the reader may not
 /// see. Asked of the rules and the dimensions alone, never of data.
 pub fn covers(cube: &Cube, compiled: &Compiled, dims: &[Arc<Dimension>], coords: &[ElementId]) -> bool {
-    statement_for(compiled, coords, kind_of(cube, dims, coords)).is_some()
+    covering_line(cube, compiled, dims, coords).is_some()
+}
+
+/// The line of the first statement that is for the cell (see [`covers`]).
+pub fn covering_line(cube: &Cube, compiled: &Compiled, dims: &[Arc<Dimension>], coords: &[ElementId]) -> Option<usize> {
+    statement_for(compiled, coords, kind_of(cube, dims, coords)).map(|s| s.line)
 }
 
 /// Whether a rule gives the cell its value whatever the data: a statement

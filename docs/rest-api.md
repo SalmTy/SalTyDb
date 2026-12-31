@@ -399,7 +399,7 @@ and are computed from their weighted leaves. Numeric cells accept numbers or num
 
 | Request | Description |
 | --- | --- |
-| `POST Cubes('c')/tm1.TraceCellCalculation` | `{"Tuple@odata.bind": [...]}`: how the cell gets its value. `Type` is `Simple` (stored), `Consolidation` or `Rule`; `Value`; `Statements` holds the rule statement that calculates the cell (empty where the user does not read the cube's rules, though `Type` is `Rule`); `Status`, `Components`. The cell is read as a query reads it: a cube read masked is refused (`400`, `65`), an element the user may not read is not found (`404`), a cell that cell security hides gives `""` |
+| `POST Cubes('c')/tm1.TraceCellCalculation` | `{"Tuple@odata.bind": [...]}`: how the cell gets its value. `Type` is `Simple` (stored), `Consolidation` or `Rule`; `Value`; `Statements` holds the rule statement that calculates the cell (empty where the user does not read the cube's rules, though `Type` is `Rule`; of a cell cell security hides, the first statement for it, whether or not that gives its value, and `Rule` where there is one); `Status`, `Components`. The cell is read as a query reads it: a cube read masked is refused (`400`, `65`), an element the user may not read is not found (`404`), a cell that cell security hides gives `""` |
 | `POST Cubes('c')/tm1.TraceFeeders`, `tm1.CheckFeeders` | Answered for clients that call them: no cell feeds another and no cell is unfed (`FedCells`, `Statements` and the list of unfed cells are empty), because consolidations need no feeders here |
 
 ### Entity tags

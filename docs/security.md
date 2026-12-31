@@ -928,9 +928,9 @@ that holds a value, its cells shown empty: the user learns that the cell is not 
 other condition and order of an axis takes such a cell as empty, see
 [compatibility](tm1-compatibility.md#zero-suppression)). The same shows by a spread: one that scales what
 is there, at a total the user may write, is refused where the hidden leaf holds a value and made where
-it is empty. And of a hidden cell a cellset still says whether a rule gives it (`RuleDerived`) and its
-`FormatString`, and `TraceCellCalculation` its `Type` (and the rule's statement with `Security.RulesTextForReaders`, see
-[the text of rules](#the-text-of-rules)). Where the first may not be known,
+it is empty. And of a hidden cell a cellset still says whether a statement of the rules is for it (`RuleDerived`) and its
+`FormatString`, and `TraceCellCalculation` its `Type` (and the statement with `Security.RulesTextForReaders`, see
+[the text of rules](#the-text-of-rules)): both only that a statement is for the cell, the first one, not how a condition in it came out. Where the first may not be known,
 restrict the totals above the cell as well. Where the second may not, keep the user from the
 element itself: an element at `NONE` ([object security](#object-security)) is in no set, so it
 has no row to keep. Where such an element is the one leaf two members share, their cell is

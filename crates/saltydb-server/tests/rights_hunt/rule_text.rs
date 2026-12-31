@@ -243,6 +243,36 @@ fn a_trace_of_a_hidden_cell_has_its_type_and_the_statement_by_the_setting() {
     }
 }
 
+/// Nor does it say how a condition over data came out: whether the rule leaves
+/// the hidden cell its value, or which of two statements gives it. (A cellset
+/// says as little: see its `RuleDerived`.) Of a cell the user sees it does.
+#[test]
+fn a_trace_of_a_hidden_cell_tells_nothing_of_its_conditions() {
+    for open in [false, true] {
+        let s = ruled(open);
+        s.rules("C", "['w'] = N: IF(['v'] > 5, 1, STET);\n['x'] = N: IF(['v'] > 5, 1, CONTINUE);\n['x'] = N: 2;");
+        s.cells("G1", &[("a", "w", "NONE"), ("a", "x", "NONE"), ("a", "v", "NONE")]);
+        let told = |at: [&str; 2]| {
+            let trace = act("Cubes('C')", "TraceCellCalculation");
+            let b = s.by("u1", "POST", &trace, json!({ "Tuple": at })).ok().body.clone();
+            let write = s.write("u1", "C", &at, 1);
+            let q = format!("SELECT {{[M].[M].[{}]}} ON 0 FROM [C] WHERE ([A].[A].[{}])", at[1], at[0]);
+            let cell = s.mdx("u1", "$expand=Cells($select=RuleDerived,Updateable)", &q).ok().body["Cells"][0].clone();
+            let marks = (cell["RuleDerived"].clone(), cell["Updateable"].clone());
+            (b["Type"].clone(), b["Statements"].clone(), marks, (write.status, write.text))
+        };
+        let mut before = None;
+        for v in [1, 9] {
+            s.put("C", &["a", "v"], v);
+            let now = [told(["a", "w"]), told(["a", "x"])];
+            assert!(now.iter().all(|t| t.0 == "Rule" && t.2 .0 == true), "{now:?}");
+            assert_eq!(*before.get_or_insert(now.clone()), now, "open {open}: with {v}");
+            s.put("C", &["b", "v"], v);
+            assert_eq!(told(["b", "w"]).0, if v == 9 { "Rule" } else { "Simple" });
+        }
+    }
+}
+
 /// What is wrong with a cube's rules quotes them: a reader is told where,
 /// not what.
 #[test]

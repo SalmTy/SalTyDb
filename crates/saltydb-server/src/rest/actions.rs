@@ -605,12 +605,18 @@ fn cube_action(
                 CellValue::String(s) => Value::String(s),
             };
             // (The statement to who reads the cube's rules; that a rule gives
-            // the cell to everybody.)
+            // the cell to everybody. Of a hidden cell, the first one that is
+            // for it: whether that leaves the cell its value, or passes it on,
+            // may rest on data. See `Cells::mark_hidden`.)
             let mut statements = Vec::new();
             let mut ruled = false;
             if let Some(r) = model.cube_rules(cube) {
                 if let Ok(compiled) = &*r.compiled(model, cube) {
-                    if let Some(line) = saltydb_core::rules::calculating_line(model, cube, compiled, &dims, &coords)? {
+                    let line = match hidden {
+                        true => saltydb_core::rules::covering_line(cube, compiled, &dims, &coords),
+                        false => saltydb_core::rules::calculating_line(model, cube, compiled, &dims, &coords)?,
+                    };
+                    if let Some(line) = line {
                         ruled = true;
                         let mut text = String::new();
                         for l in r.text.lines().skip(line.saturating_sub(1)) {
