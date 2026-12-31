@@ -376,4 +376,13 @@ impl<'a> RuleFlags<'a> {
             Err(_) => Ok(false),
         }
     }
+
+    /// Whether a statement of the rules is for the cell at `ids`, though it
+    /// may leave the cell its value (see [`crate::rules::covers`]).
+    pub fn covers(&self, ids: &[ElementId]) -> bool {
+        match self.compiled.as_ref() {
+            Ok(c) => crate::rules::covers(self.cube, c, &self.dims, ids),
+            Err(_) => false,
+        }
+    }
 }

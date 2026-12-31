@@ -662,6 +662,14 @@ pub fn applies(
     Ok(false)
 }
 
+/// Whether a statement of the rules is for the cell (its area holds it
+/// and its qualifier fits the cell), whether or not it leaves the cell its
+/// value (`STET`, `CONTINUE`): what is told of a cell the reader may not
+/// see. Asked of the rules and the dimensions alone, never of data.
+pub fn covers(cube: &Cube, compiled: &Compiled, dims: &[Arc<Dimension>], coords: &[ElementId]) -> bool {
+    statement_for(compiled, coords, kind_of(cube, dims, coords)).is_some()
+}
+
 /// Whether a rule gives the cell its value whatever the data: a statement
 /// for it that holds every cell of its area (no `STET` or `CONTINUE` in
 /// it) is reached whatever the data, the statements before it passing the

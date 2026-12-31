@@ -729,6 +729,13 @@ pub(crate) fn apply_cell_security(
         restrict_writes(model, cube, &mut result.cells, &crate::rest::principal(), |_| true);
     }
     hide_cells(model, cube, &mut result.cells);
+    // (Where the rule flags were worked out with the cells; otherwise as
+    // they are: see `Cellset::complete_flags`.)
+    if !result.flags_pending && result.cells.any_hidden() {
+        if let Ok(Some(rules)) = saltydb_core::mdx::RuleFlags::new(model, cube) {
+            result.cells.mark_hidden(|coords| rules.covers(coords));
+        }
+    }
 }
 
 /// The cells the caller may not read show no value (cell security, and a

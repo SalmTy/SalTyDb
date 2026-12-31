@@ -1014,8 +1014,9 @@ fn the_cells_changed_in_a_sandbox_are_marked_by_the_first_reader_as_of_the_query
 /// pass every one on (`CONTINUE`), of leaves, consolidations and text; readers
 /// with `READ` of the cube, an element or a cell, all rights, and nobody's
 /// under a lock and a reservation; through a listing, the streamed writer,
-/// the query's answer, `$filter` and a sandbox. A hidden cell is told as
-/// before: read-only, with no value.
+/// the query's answer, `$filter` and a sandbox. Of a hidden cell it is told
+/// whether a statement is for it, not what that comes to: a condition over
+/// cells the reader may not see would show by it.
 #[test]
 fn what_gives_a_cell_its_value_is_the_same_to_every_reader() {
     let s = serve_secured();
@@ -1062,7 +1063,7 @@ fn what_gives_a_cell_its_value_is_the_same_to_every_reader() {
         for q in ["q1", "q2", "q3", "qT"] {
             rights.push_str(&format!("CellPutS('{}', '}}ElementSecurity_Quay', '{q}', '{g}');\n", level("Gated")));
             for f in figures {
-                let level = if g == "Blind" && q == "q1" { "NONE" } else { level("Spotted") };
+                let level = if g == "Blind" && (q == "q1" || q == "q2") { "NONE" } else { level("Spotted") };
                 rights.push_str(&format!("CellPutS('{level}', '}}CellSecurity_Berths', '{q}', '{f}', '{g}');\n"));
             }
         }
@@ -1124,6 +1125,9 @@ fn what_gives_a_cell_its_value_is_the_same_to_every_reader() {
         [no, no, no, no, no, yes, yes, no, no, yes, no],
     ]
     .concat();
+    // Of the two rows hidden from one reader (`cond`, `kept` and `area` are a
+    // rule's in one of them alone):
+    let hidden = [no, yes, yes, yes, yes, yes, no, yes, yes, yes, yes];
     let readers = ["Admin", "wr", "lk", "gt", "sp", "bl"];
     let all = |state: &str, sandbox: &str| {
         for who in readers.into_iter().filter(|w| sandbox.is_empty() || *w == "Admin" || *w == "wr") {
@@ -1131,16 +1135,13 @@ fn what_gives_a_cell_its_value_is_the_same_to_every_reader() {
                 for i in 0..want.len() {
                     let cell =
                         format!("{who}, {road}, {state}: q{} {}", i / figures.len() + 1, figures[i % figures.len()]);
-                    if who == "bl" && i < figures.len() {
-                        // (Hidden: read-only, whatever gives it.)
-                        assert!(bits.is_empty() || bits[i] & 0x1000_0003 == 0x1000_0001, "{cell}");
-                        continue;
-                    }
-                    assert_eq!(ruled[i], want[i], "{cell}");
+                    let unseen = who == "bl" && i < 2 * figures.len();
+                    let want = if unseen { hidden[i % figures.len()] } else { want[i] };
+                    assert_eq!(ruled[i], want, "{cell}");
                     // (Who may not write reads the write bits alone otherwise.)
-                    let read_only = matches!(who, "lk" | "gt" | "sp") || state == "locked";
+                    let read_only = unseen || matches!(who, "lk" | "gt" | "sp") || state == "locked";
                     if !bits.is_empty() && read_only {
-                        assert_eq!(bits[i], if want[i] { READ_RULE } else { READ }, "{cell}");
+                        assert_eq!(bits[i], if want { READ_RULE } else { READ }, "{cell}");
                     }
                 }
             }
