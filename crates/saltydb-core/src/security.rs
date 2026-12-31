@@ -46,6 +46,7 @@ use crate::value::CellValue;
 
 mod by_group;
 mod memberships;
+mod opened;
 mod passwords;
 mod shape;
 pub mod work;
@@ -337,13 +338,18 @@ pub fn touches_security(op: &crate::Op) -> bool {
 /// their cube. (Cells are asked about as cells are.) Whoever manages
 /// security too (`manages_security`) may make a security cube, change the
 /// rules of one or delete it, but not change those of the two that say who
-/// is an administrator and who may sign in, nor delete them; and defines
-/// attributes of users and groups.
+/// is an administrator and who may sign in, nor delete them; nor give rules
+/// to those that say who writes the memberships and who runs a process or a
+/// chore (what a rule comes to give cannot be told from it, and one taken
+/// away shows the rights written beneath it); and defines attributes of users
+/// and groups.
 pub fn is_administrators_change(op: &crate::Op, manages_security: bool) -> bool {
     use crate::Op;
     match op {
         Op::SetRules { cube, .. } | Op::ClearCube { cube } | Op::DeleteCube { name: cube } => {
-            let who = [CLIENT_GROUPS, CLIENT_PROPERTIES].iter().any(|c| crate::name::names_equal(c, cube));
+            let one_of = |cubes: &[&str]| cubes.iter().any(|c| crate::name::names_equal(c, cube));
+            let who = one_of(&[CLIENT_GROUPS, CLIENT_PROPERTIES])
+                || matches!(op, Op::SetRules { .. }) && one_of(&[CUBE_SECURITY, PROCESS_SECURITY, CHORE_SECURITY]);
             (is_security_cube(cube) && (who || !manages_security))
                 || (is_security_attribute_cube(cube) && !manages_security)
         }
@@ -643,6 +649,9 @@ pub struct Principal {
     /// Who is in which group, and the cube and its version that was read
     /// from (see `memberships`).
     members: RefCell<Option<((u64, u64), std::sync::Arc<Memberships>)>>,
+    /// The groups asked about so far whose members make administrators (see
+    /// `makes_administrators`).
+    openers: RefCell<HashMap<ElementId, bool>>,
     /// What is known of the user's cell rights per cell security cube (by
     /// its address), between one asker and the next: a query masks cells
     /// by them, the server then marks the cellset's cells by them, a write
@@ -859,6 +868,7 @@ impl Principal {
             counted: RefCell::new(Vec::new()),
             group_ids: RefCell::new(None),
             members: RefCell::new(None),
+            openers: Default::default(),
             cell_rights: RefCell::new(Vec::new()),
             home: None,
             asked: Default::default(),
@@ -982,7 +992,8 @@ impl Principal {
     /// not write, being a security administrator (whatever its other groups
     /// may write): one of `ADMIN`, as on the reference server, where that
     /// column of `}ClientGroups` is read-only to `SecurityAdmin`; and one of
-    /// `DataAdmin` of a user who is not in it, as only an administrator makes
+    /// `DataAdmin`, or of a group whose members write the memberships
+    /// themselves, of a user who is not in it, as only an administrator makes
     /// a data administrator. (One who is may be taken out. Any other writer
     /// of `}ClientGroups` writes them.)
     pub fn membership_read_only(&self, model: &Model, cube: &str, coords: &[ElementId]) -> bool {
@@ -994,7 +1005,9 @@ impl Principal {
             return false;
         }
         let group = groups.element_name(g);
-        names_equal(group, ADMIN) || names_equal(group, DATA_ADMIN) && !memberships::holds(model, user, g)
+        names_equal(group, ADMIN)
+            || (names_equal(group, DATA_ADMIN) || self.makes_administrators(model, g))
+                && !memberships::holds(model, user, g)
     }
 
     /// Whether the user reads the text of a cube's rules, being one who reads

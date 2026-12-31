@@ -953,3 +953,43 @@ fn rules_logs_and_data_administrators_are_held_alike_at_every_node() {
         assert_eq!((status, &refused["error"]["code"]), (400, &json!("67")), "{}: {refused}", node.id);
     }
 }
+
+/// Whichever node is asked: a security administrator gives no group the
+/// memberships to write, nor a process that changes security to run, and puts
+/// nobody into a group that an administrator let write them.
+#[test]
+fn what_leads_to_the_administrators_is_an_administrators_to_give_at_every_node() {
+    let cl = Cluster::start(2);
+    cl.make("Groups", json!({ "Name": "Crew" }));
+    cl.make("Users", json!({ "Name": "kim", "Password": "pw" }));
+    let sue = json!({ "Name": "sue", "Password": "pw", "Groups@odata.bind": ["Groups('SecurityAdmin')"] });
+    cl.make("Users", sue);
+    let grants = json!({ "Name": "grants", "HasSecurityAccess": true, "PrologProcedure": "nX = 1;" });
+    cl.make("Processes", grants);
+    cl.make("Processes", json!({ "Name": "calls", "PrologProcedure": "ExecuteProcess('grants');" }));
+    cl.cube("}CubeSecurity", &["}Cubes", "}Groups"]);
+    cl.cube("}ProcessSecurity", &["}Processes", "}Groups"]);
+    cl.settle();
+    let write = |node: &Node, cube: &str, object: &str, value: &str| {
+        let path = format!("Cubes('%7D{cube}')/{SCHEMA_ALIAS}.UpdateCells");
+        let body = json!({ "Updates": [{ "Tuple": [object, "Crew"], "Value": value }] });
+        let (status, said) = node.call(("sue", "pw"), "POST", &path, &body);
+        (status, said["error"]["code"].as_str().unwrap_or_default().to_string())
+    };
+    let no = (400, "285".to_string());
+    for node in &cl.nodes {
+        assert_eq!(write(node, "CubeSecurity", "}ClientGroups", "WRITE"), no, "{}", node.id);
+        assert_eq!(write(node, "CubeSecurity", "}ClientGroups", "READ").0, 204, "{}", node.id);
+        for process in ["grants", "calls"] {
+            assert_eq!(write(node, "ProcessSecurity", process, "READ"), no, "{} {process}", node.id);
+        }
+    }
+    cl.put(1, "%7DCubeSecurity", &["}ClientGroups", "Crew"], json!("WRITE"));
+    cl.settle();
+    let into = json!({ "Groups@odata.bind": ["Groups('Crew')"] });
+    for node in &cl.nodes {
+        // (Every node has the right once it has the change of the model.)
+        let (status, said) = node.call(("sue", "pw"), "PATCH", "Users('kim')", &into);
+        assert_eq!((status, &said["error"]["code"]), (400, &json!("63")), "{}: {said}", node.id);
+    }
+}

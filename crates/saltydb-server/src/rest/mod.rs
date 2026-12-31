@@ -36,7 +36,7 @@ pub(crate) use credentials::without_password;
 mod elsewhere;
 pub(crate) mod ended;
 mod graph;
-mod reach;
+pub(crate) mod reach;
 mod render;
 mod tags;
 mod within;
@@ -815,6 +815,7 @@ pub(crate) fn check_ops(model: &Model, p: &saltydb_core::security::Principal, op
                 {
                     return Err(Error::denied(Denial::NoAdmin));
                 }
+                reach.check(op)?;
             }
         }
     }

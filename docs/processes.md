@@ -660,4 +660,5 @@ Making, changing, deleting and debugging processes and chores require administra
 users see and run those their groups have `READ` on in `}ProcessSecurity` and `}ChoreSecurity`
 ([process security](security.md#process-security)). Inside a run, cell and element security is not
 checked: whoever may run a process does all it does, but for changes of security, which need its
-`HasSecurityAccess`.
+`HasSecurityAccess`. The `READ` that lets a group run such a process, one that calls it or a chore of either is
+given by `ADMIN` alone, not by `SecurityAdmin` ([what leads to the administrators](security.md#who-makes-a-data-administrator)).

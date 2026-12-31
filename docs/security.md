@@ -403,7 +403,8 @@ server: a client obtains the token from the provider and sends it.
   too, and takes any administrator, the last too, out of `ADMIN` (nothing stops it). To a security
   administrator the `ADMIN` column
   is read-only (`149` in a cellset's `PATCH`, `285` by the update action), whatever its other
-  groups may write, and so are, on this server, the cells of the `DataAdmin` column of the users who are not in it
+  groups may write, and so are, on this server, the cells of the `DataAdmin` column of the users who are not in it, and
+  those of a group that has `WRITE` on `}ClientGroups`. That right itself is given by `ADMIN` alone
   ([who makes a data administrator](#who-makes-a-data-administrator)). The configured administrator stays one out of `ADMIN` (see
   [the configured administrator](#the-configured-administrator)), as the reference server's
   built-in `Admin` does, so a database whose `ADMIN` is emptied still has it; give `WRITE` on
@@ -496,9 +497,9 @@ server: a client obtains the token from the provider and sends it.
 | --- | --- |
 | `ADMIN` | Everything; security cubes do not apply. |
 | `DataAdmin` | Change the model (dimensions, cubes, rules, views, subsets), but not who may do what: the elements and hierarchies of `}Clients` and `}Groups`, their attributes (definitions, values and the rules of `}ElementAttributes_}Clients` and `}ElementAttributes_}Groups`, whose cells it reads: a write is refused `400`, code `285`), an element taken out of `}Features`, `}Permissions`, `}ClientProperties`, `}SecurityOverlay` or `}ApplicationEntries`, a security cube's making (an empty one hides what it is for from everybody else), its rules, its deletion (`400`, code `63`; the reference server lets it make one and write those attributes). In `SecurityAdmin` too, it makes security cubes and defines the attributes. Read and write every other cube but the security cubes, every element and every cell: `}CubeSecurity`, element and cell security do not reach it, the entries of its other groups (`NONE`, `READ`) and rights put for `DataAdmin` itself included, as on the reference server. **`}DimensionSecurity` does reach it**: once that cube is there, a dimension none of its groups has `READ` on is not listed or found over REST (`404`, one it has just made too), though cubes over it are queried; write `READ` for `DataAdmin` there. [Overlays](#security-overlays) and [reservations](#data-reservations) hold it as they hold ordinary users. Lock any element that has no entry of its own. Read the security cubes, read-only, with `Security.SecurityCubesByRights`. |
-| `SecurityAdmin` | Manage users and groups, and write the cells of the security cubes (without an entry). Making or deleting one of those cubes, or giving it rules, needs `ADMIN`, or `DataAdmin` and `SecurityAdmin` together. See every element of every dimension (of those `}DimensionSecurity` lets it find), and list every other cube. **Where there is a `}CubeSecurity`**, its cells show no value and are read-only, whatever its other groups have on the cube (`DataAdmin` among them), in queries, views and a cube named inside another cube's query alike, and a write is refused (`400`, `67`), as on the reference server. **Without `}CubeSecurity`** (which is not there until somebody makes it) nothing keeps cubes from anybody: it reads and writes the values of the model's cubes as every user does. To keep them from security administrators, make `}CubeSecurity` and write in it what the other groups may. |
-| `SecurityAdmin` (what the mask is not) | **It is no barrier to a security administrator who wants the values**: it masks one sign-in, for as long as that user is in the group. It may make an ordinary user in a group that reads a cube, set the password of an ordinary user or make a token for one, or give a group a right, and see the values as that user; and give a group `READ` on a process that has `HasSecurityAccess`, and do what that does. Who manages security can reach the data that ordinary users read, and more where [such a process or another database](#who-makes-a-data-administrator) lets it. The audit log records it; where that is not enough, let another person hold the role than the one the values are kept from. |
-| `SecurityAdmin` (limits) | The administrators are out of its reach: it cannot put anyone into `ADMIN` or take anyone out, nor change, disable or delete an administrator, set its password or make a token for it (`400`, code `63`; its password: code `67`). **Nor does it make a data administrator**, itself included, or sign in as one: see [below](#who-makes-a-data-administrator). |
+| `SecurityAdmin` | Manage users and groups, and write the cells of the security cubes (without an entry). Making or deleting one of those cubes, or giving it rules, needs `ADMIN`, or `DataAdmin` and `SecurityAdmin` together; the rules of `}CubeSecurity`, `}ProcessSecurity` and `}ChoreSecurity`, and anything of `}ClientGroups` and `}ClientProperties` but their cells, `ADMIN`. See every element of every dimension (of those `}DimensionSecurity` lets it find), and list every other cube. **Where there is a `}CubeSecurity`**, its cells show no value and are read-only, whatever its other groups have on the cube (`DataAdmin` among them), in queries, views and a cube named inside another cube's query alike, and a write is refused (`400`, `67`), as on the reference server. **Without `}CubeSecurity`** (which is not there until somebody makes it) nothing keeps cubes from anybody: it reads and writes the values of the model's cubes as every user does. To keep them from security administrators, make `}CubeSecurity` and write in it what the other groups may. |
+| `SecurityAdmin` (what the mask is not) | **It is no barrier to a security administrator who wants the values**: it masks one sign-in, for as long as that user is in the group. It may make an ordinary user in a group that reads a cube, set the password of an ordinary user or make a token for one, or give a group a right, and see the values as that user. Who manages security can reach the data that ordinary users read, and more where [another database](#who-makes-a-data-administrator) lets it. The audit log records it; where that is not enough, let another person hold the role than the one the values are kept from. |
+| `SecurityAdmin` (limits) | The administrators are out of its reach: it cannot put anyone into `ADMIN` or take anyone out, nor change, disable or delete an administrator, set its password or make a token for it (`400`, code `63`; its password: code `67`). **Nor does it make a data administrator**, itself included, or sign in as one, **nor give what leads there**: `WRITE` on `}ClientGroups`, a place in a group that has it, `READ` on a process or a chore that changes security. See [below](#who-makes-a-data-administrator). |
 | `OperationsAdmin` | See and cancel everyone's threads and sessions in its database, read the audit log and the event log (`AuditLogEntries`, `MessageLogEntries`), the cluster's status and the whole configuration but its secrets, set the loggers and the one setting that can change while the server runs (`Server.BatchParallelReads`). **Not the log of the cells written** (`TransactionLogEntries`), which is for `ADMIN` alone (`403`, code `63`): it has every value written since the last checkpoint, with the names of its elements, whatever the rights on them. The audit log names elements and has what is written in the security cubes: give the group to those who may know that. The event log, the loggers and the configuration are the server's: on a server of several databases only the default database's operators read all of `MessageLogEntries`, set loggers and change the configuration; another database's read the lines that name their database (`database=<name>`). |
 
 ### Who makes a data administrator
@@ -507,9 +508,9 @@ A data administrator reads and writes every cube. So **only an administrator (`A
 `DataAdmin`**. A security administrator who is not in `ADMIN` does not, themselves neither, one who is in `DataAdmin`
 too included. This is a barrier of this server's own ([compatibility](tm1-compatibility.md)).
 
-| A security administrator, of a user | In `DataAdmin` | In `ADMIN` | In neither |
+| A security administrator, of a user | In `DataAdmin`, or in a group that writes `}ClientGroups` | In `ADMIN` | In neither |
 | --- | --- | --- | --- |
-| Puts them into `DataAdmin` (`Users`, by `POST` and `PATCH`) | is in it: may stay | `400`, `63` | `400`, `63` |
+| Puts them into `DataAdmin`, or into a group that writes `}ClientGroups` (`Users`, by `POST` and `PATCH`) | is in it: may stay | `400`, `63` | `400`, `63` |
 | The same by the cell of `}ClientGroups`, or a load | may be written | `400`, `285` | `400`, `285` (a cellset's `PATCH`: `149`) |
 | Sets the password | `400`, `67` | `400`, `67` | yes |
 | Makes an application token for them | `400`, `63` | `400`, `63` | yes |
@@ -517,13 +518,37 @@ too included. This is a barrier of this server's own ([compatibility](tm1-compat
 | Takes them out of the group | yes | no (`63`, `285`) | |
 | Disables or deletes them, revokes a token | yes | `400`, `63` | yes |
 
+**What leads there is `ADMIN`'s to give too**, by whatever road (a cell, a cellset, a load, a change set, a sandbox, acting as
+a user), whoever else may write the cube of rights: a security administrator, and an ordinary user with `WRITE` on it. Taking
+away stays theirs, and what an administrator has given may be written back as it is.
+
+| Right | For `ADMIN` alone | Refused |
+| --- | --- | --- |
+| `}CubeSecurity`, a group on `}ClientGroups` | `WRITE` or more: whoever writes the memberships makes themselves an administrator. `READ` is anybody's to give who writes the rights | `400`, `285` |
+| `}ElementSecurity_}Clients`, a group on a user | `WRITE` or more, while some group has `WRITE` on `}ClientGroups`: it says at which users that group writes. So are the rules of that cube then, and its deletion, after which everybody has `WRITE` on themselves | `400`, `285`; rules and deletion `63` |
+| `}ProcessSecurity` | `READ` on a process with `HasSecurityAccess`, or on one that calls such a process, through others too | `400`, `285` (a cellset's `PATCH`: `149`) |
+| `}ChoreSecurity` | `READ` on a chore with a task that runs such a process | the same |
+| The rules of `}CubeSecurity`, `}ProcessSecurity` and `}ChoreSecurity` | All of them: what a rule comes to give is not to be told from its text, and one taken away shows the rights written beneath it | `400`, `63` |
+
+* **Which process calls which** is read from its text: a name written there, or in a variable that is given nothing
+  else. A name that only the run knows (a parameter, a cell, a text put together from them) may be any
+  process's, so a process that calls by one counts as changing security, as long as the database has a
+  process with `HasSecurityAccess`. What a program does that a process starts (`ExecuteCommand`) is not known.
+* **It counts when the right is given.** A process that is given `HasSecurityAccess`, or a call, later is an
+  administrator's doing, and whoever could run it still may: look at its row in `}ProcessSecurity`, and at the chores it
+  is in, before you do. So are the users in a group when it is given `WRITE` on `}ClientGroups`: they may write it from then on.
+* The cells of a membership or a right that is `ADMIN`'s to give show read-only (`Updateable`). A right on
+  `}ClientGroups` does not, as it may be written up to `READ`; nor does one on a user.
+* The reference server's ordinary user who has `WRITE` on `}ClientGroups`, because an administrator gave it, is one here
+  too: they give any membership in the rows they write, `ADMIN` and `DataAdmin` too.
+
 * A session is ended as before, by whoever may ([REST](rest-api.md#users-groups-and-sessions)): one of a data administrator is
   no exception, and one who is disabled or deleted has none.
 * The group is known by any spelling and by an alias. A change set is held to it request by request.
 * A data administrator in `SecurityAdmin` too, who [acts as another user](#acting-as-another-user), does none of it
   with that user's rights either, and puts nobody into `ADMIN` by them. Their own password and tokens are theirs.
-* A process without `HasSecurityAccess` changes no membership, whoever runs it. One with it does what its author, an
-  administrator, wrote, for whoever may run it; and a security administrator may let itself run it (below).
+* A process without `HasSecurityAccess` changes no membership and no right, whoever runs it. One with it does what its author,
+  an administrator, wrote, for whoever may run it.
 * An identity provider's token puts a user into the group only with `OAuth.AdministratorGroupsFromToken`: whoever
   manages the groups there makes data administrators then.
 
@@ -531,16 +556,13 @@ too included. This is a barrier of this server's own ([compatibility](tm1-compat
 
 * A security administrator reaches the values ordinary users read, by the ways of the table above: a new
   user in a group that reads the cube, the password or a token of a user who does, a right given to a group.
-* An ordinary user with `WRITE` on `}ClientGroups` gives any membership in the rows it writes, `ADMIN` and
-  `DataAdmin` too, as on the reference server. **A security administrator can give a group that right** and use it as a user
-  in that group. The rows are the user's own alone, unless `}ElementSecurity_}Clients` says more, which is enough. `Security.SecurityCubesByRights`
-  off closes this one: nobody but `ADMIN` and `SecurityAdmin` finds the security cubes then.
-* **A saved process with `HasSecurityAccess` does what it was written for, also for a security administrator**, who
-  joins an ordinary group and gives that group `READ` on it in `}ProcessSecurity`, or on a chore that runs it in
-  `}ChoreSecurity`. One that puts the user of a parameter into the group of a parameter makes them a data administrator
-  or an administrator so, and one that sets any user's password sets theirs. `Security.SecurityCubesByRights` does not
-  change that. Only an administrator closes it, in the process: have it refuse `ADMIN` and `DataAdmin` and the users
-  who are in them, or do without such a process.
+* **A group that an administrator has let run a process with `HasSecurityAccess` (or a chore of it) is a group as any other**: a
+  security administrator puts a user into it, themselves too, who then does by the process what its author wrote. One that puts the
+  user of a parameter into the group of a parameter makes them an administrator so, and one that sets any user's
+  password sets an administrator's. So have such a process refuse `ADMIN` and `DataAdmin` and the users who are in them, whoever
+  it is for: the group's ordinary users can do the same by it.
+* **Rights that an administrator lets go by other cells.** Where a rule of a cube of rights reads a cube or an attribute, whoever
+  writes that gives the right ([object security](#object-security)).
 * **A database that takes this one's users** ([`Security.TrustUsersOf`](configuration.md#databasessecurity) there names
   this one) takes those a security administrator makes here too: a user made here under the name of a data
   administrator or an administrator of that database reads and writes there as they do, by queries of
@@ -838,6 +860,16 @@ security does not reach `DataAdmin` on the reference server, an entry for it inc
   same procedure keeps them. A leaf that is given its first child loses them too, and a group made
   again has none. Where dimensions are rebuilt, write cell security anew after it, or give it by a rule,
   which is not lost;
+* **on a cluster, a right that a rule takes from the cells of an ordinary cube can lag for a moment** at a node other than
+  the one through which such a cell was written; there it counts at once. (So in every security cube, not in those of cells alone.)
+  The rule reads the node's own copy of that cube, and the copy follows its leader: it answers with what the leader
+  had committed when the node last heard from it, which is every 100 ms and with every write, so normally the lag is of
+  milliseconds. A copy whose leader has been silent for 1 second is not read, and the leader is asked: **the lag is 1 second at
+  most**, and the time the leader's last message was on its way. (With five copies of a shard or more, a copy that
+  is cut off from the others together with their old leader goes on hearing from that one, and can lag for as long as
+  they are cut off.) With
+  [`Cluster.FollowerReads`](configuration.md#cluster) at `false` every such cell is read at its leader. A right written in the
+  security cube itself reaches the other nodes as every change of the model does, normally within milliseconds;
 * a cell security cube may be made before its cube, and holds from when the cube is made. A cube
   that lacks one of its dimensions is refused (`400`): delete the old `}CellSecurity_<cube>`
   first. The same is asked of an overlay;
@@ -1077,7 +1109,8 @@ Processes follow `}ProcessSecurity` (`}Processes` x `}Groups`), as on the refere
   and taking an element out of a dimension those cells are kept by (`UseSandbox` out of
   `}Features` would lift every `DENY` of it),
   whatever the user may write in the cube, as on the reference server. With it, whoever may run
-  the process changes security. Each process goes by its own `HasSecurityAccess`: one called with
+  the process changes security, so `ADMIN` alone gives `READ` on it, on what calls it and on their chores
+  ([who makes a data administrator](#who-makes-a-data-administrator)). Each process goes by its own `HasSecurityAccess`: one called with
   `ExecuteProcess` (or `RunProcess`) by a process that has it does not inherit it, and one that has
   it changes security when called by a process that does not.
 

@@ -594,10 +594,17 @@ fn a_security_administrator_gives_no_membership_by_a_rule() {
     rule("}ClientGroups", "['sa','ADMIN'] = S: 'ADMIN';").refused(400, "63");
     rule("}ClientProperties", "['Admin','IsDisabled'] = N: 1;").refused(400, "63");
     assert_eq!(s.get("sa", "ActiveUser").body["Type"], "SecurityAdmin");
-    // The rights of groups are its to give.
+    // Nor one that may come to give a group the memberships to write. The
+    // rights of groups are its to give by their cells, and by the rules of
+    // the elements' and the cells' rights.
     s.get("u1", "Cubes('C')").refused(404, "278");
-    rule("}CubeSecurity", "['C','G1'] = S: 'READ';").ok();
+    rule("}CubeSecurity", "['C','G1'] = S: 'READ';").refused(400, "63");
+    s.write("sa", "}CubeSecurity", &["C", "G1"], "READ").ok();
     s.get("u1", "Cubes('C')").ok();
+    s.elements("A", "G1", "");
+    s.get("u1", &format!("{}/Elements('a')", hier("A"))).refused(404, "278");
+    rule("}ElementSecurity_A", "['a','G1'] = S: 'READ';").ok();
+    s.get("u1", &format!("{}/Elements('a')", hier("A"))).ok();
 }
 
 #[test]

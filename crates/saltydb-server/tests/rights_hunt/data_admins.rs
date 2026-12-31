@@ -36,21 +36,7 @@ fn staffed() -> Server {
 
 /// One text a cell of the memberships, as `LoadCells` takes them.
 fn load(s: &Server, who: &str, user: &str, group: &str, value: &str) -> Answer {
-    let mut b = b"SDLC\x01".to_vec();
-    let text = |b: &mut Vec<u8>, t: &str| {
-        b.extend((t.len() as u32).to_le_bytes());
-        b.extend(t.as_bytes());
-    };
-    b.extend(2u32.to_le_bytes());
-    for name in [user, group] {
-        b.extend(1u32.to_le_bytes());
-        text(&mut b, name);
-    }
-    b.extend([1u32, 0, 0].iter().flat_map(|n| n.to_le_bytes()));
-    b.push(1);
-    text(&mut b, value);
-    let octets = [("Content-Type", "application/octet-stream")];
-    s.raw(who, &octets, "POST", &format!("{}/saltydb.LoadCells", at_cube(MEMBERS)), &b)
+    super::ways_up::load_text(s, who, MEMBERS, [user, group], value)
 }
 
 /// The roads by which a membership of `DataAdmin` is given to `user`: what
@@ -293,7 +279,11 @@ fn acting_as_a_user_makes_no_data_administrator_either() {
     s.acting("both", "kim", "POST", &act(&at_cube(PROPERTIES), "Update"), on).refused(400, "63");
     assert_eq!(s.sign_in("da", "known").status, 401);
     // An ordinary user's, as before; and an administrator does either.
-    s.acting("both", "kim", "POST", &make, json!({ "Name": "t" })).ok();
+    // (Not of one in a group that writes the memberships, as kim is.)
+    s.group("G2");
+    s.user("lee", &["G2"]);
+    s.acting("both", "lee", "POST", &make, json!({ "Name": "t" })).ok();
+    s.acting("both", "kim", "POST", &make, json!({ "Name": "t" })).refused(400, "63");
     s.acting("both", "kim", "POST", &update, cell("u1", "OperationsAdmin")).ok();
     s.acting("boss", "da", "POST", &make, json!({ "Name": "t" })).ok();
     s.acting("boss", "kim", "POST", &update, cell("u1", "DataAdmin")).ok();
@@ -418,11 +408,11 @@ fn the_log_of_the_cells_is_for_administrators_alone() {
 }
 
 /// What `docs/security.md` says is not closed is as it says: an ordinary
-/// user's password shows a security administrator what that user reads, and
-/// a right to write the memberships, which they may give, makes an ordinary
-/// user what it likes; not so without `Security.SecurityCubesByRights`.
+/// user's password shows a security administrator what that user reads. The
+/// right to write the memberships is no way on from there, with
+/// `Security.SecurityCubesByRights` or without.
 #[test]
-fn what_the_barrier_does_not_close_is_as_documented() {
+fn a_security_administrator_reads_as_an_ordinary_user_and_gets_no_further() {
     for by_rights in [true, false] {
         let s = started_with(|d| d.security.security_cubes_by_rights = by_rights);
         s.user("sa", &["SecurityAdmin"]);
@@ -434,23 +424,24 @@ fn what_the_barrier_does_not_close_is_as_documented() {
         let read = json!({ "MDX": "SELECT {[M].[M].[v]} ON 0 FROM [C] WHERE ([A].[A].[a])" });
         let r = s.with(&mole, "POST", "ExecuteMDX?$expand=Cells($select=Value)", read);
         assert_eq!(r.ok().body["Cells"][0]["Value"], 10);
-        s.write("sa", "}CubeSecurity", &[MEMBERS, "G1"], "WRITE").ok();
+        s.write("sa", "}CubeSecurity", &[MEMBERS, "G1"], "WRITE").refused(400, "285");
+        s.write("sa", "}CubeSecurity", &[MEMBERS, "G1"], "READ").ok();
         let body = json!({ "Cells": [{ "Tuple": ["mole", "DataAdmin"] }], "Value": "DataAdmin" });
         let r = s.with(&mole, "POST", &act(&at_cube(MEMBERS), "Update"), body);
-        assert_eq!(r.status < 300, by_rights, "{} {}", r.status, r.text);
-        assert_eq!(groups_of(&s, "mole").contains(&"DataAdmin".to_string()), by_rights);
-        // (The audit log says who gave the right, and who made the user.)
+        assert_eq!(r.status, if by_rights { 400 } else { 404 }, "{}", r.text);
+        assert_eq!(groups_of(&s, "mole"), ["G1"]);
+        // (The audit log says who made the user.)
         let log = s.audited("db");
-        assert!(log.iter().any(|(user, object, _)| user == "sa" && object == "}CubeSecurity"), "{log:?}");
         assert!(log.iter().any(|(user, object, _)| user == "sa" && object == "mole"), "{log:?}");
     }
 }
 
-/// Nor is a process with `HasSecurityAccess`, which does what its author
-/// wrote: a security administrator gives a group of theirs the right to run
-/// it, or a chore of it, with `Security.SecurityCubesByRights` or without.
+/// Nor does a process with `HasSecurityAccess` lead there: a security
+/// administrator gives no group the right to run it, or a chore of it. One
+/// whom an administrator lets run it does what its author wrote, and so does a
+/// security administrator who joins such a group, as the documentation says.
 #[test]
-fn a_process_with_security_access_does_what_its_author_wrote_for_whom_a_security_administrator_lets_run_it() {
+fn a_process_with_security_access_is_run_by_whom_an_administrator_lets() {
     for by_rights in [true, false] {
         let s = started_with(|d| d.security.security_cubes_by_rights = by_rights);
         for (user, groups) in [("sa", "SecurityAdmin"), ("da", "DataAdmin")] {
@@ -459,11 +450,7 @@ fn a_process_with_security_access_does_what_its_author_wrote_for_whom_a_security
         let adds = json!({ "Name": "adds", "HasSecurityAccess": true,
             "PrologProcedure": "AssignClientToGroup(pUser, pGroup);",
             "Parameters": [{ "Name": "pUser", "Value": "u1" }, { "Name": "pGroup", "Value": "DataAdmin" }] });
-        let sets = json!({ "Name": "sets", "HasSecurityAccess": true,
-            "PrologProcedure": "AssignClientPassword('da', 'known');" });
-        for process in [adds, sets] {
-            s.admin("POST", "Processes", process);
-        }
+        s.admin("POST", "Processes", adds);
         s.admin(
             "POST",
             "Chores",
@@ -472,29 +459,17 @@ fn a_process_with_security_access_does_what_its_author_wrote_for_whom_a_security
         );
         s.rights("}ProcessSecurity", "G1", "");
         s.rights("}ChoreSecurity", "G1", "");
-        let run = |process: &str, user: &str, group: &str| {
-            let with =
-                json!({ "Parameters": [{ "Name": "pUser", "Value": user }, { "Name": "pGroup", "Value": group }] });
-            let with = if process == "adds" { with } else { json!({}) };
-            s.by("sa", "POST", &act(&format!("Processes('{process}')"), "Execute"), with)
-        };
-        assert!(run("adds", "sa", "DataAdmin").status >= 400);
-        // The right is the security administrator's own to give.
         s.group("Runs");
         s.by("sa", "PATCH", "Users('sa')", in_groups(&["SecurityAdmin", "Runs"])).ok();
-        for process in ["adds", "sets"] {
-            s.write("sa", "}ProcessSecurity", &[process, "Runs"], "READ").ok();
-        }
-        s.write("sa", "}ChoreSecurity", &["nightly", "Runs"], "READ").ok();
-        s.by("sa", "POST", &act("Chores('nightly')", "Execute"), json!({})).ok();
+        s.write("sa", "}ProcessSecurity", &["adds", "Runs"], "READ").refused(400, "285");
+        s.write("sa", "}ChoreSecurity", &["nightly", "Runs"], "READ").refused(400, "285");
+        let run = || s.by("sa", "POST", &act("Processes('adds')", "Execute"), json!({})).status;
+        let chore = || s.by("sa", "POST", &act("Chores('nightly')", "Execute"), json!({})).status;
+        assert!(run() >= 400 && chore() >= 400);
+        assert_eq!(groups_of(&s, "u1"), ["G1"]);
+        s.put("}ProcessSecurity", &["adds", "Runs"], "READ");
+        assert!(run() < 300);
         assert_eq!(groups_of(&s, "u1"), ["DataAdmin", "G1"]);
-        run("sets", "", "").ok();
-        s.sign_in("da", "known").ok();
-        run("adds", "sa", "ADMIN").ok();
-        assert_eq!(groups_of(&s, "sa"), ["ADMIN", "Runs", "SecurityAdmin"]);
-        // (The audit log says who gave the right.)
-        let log = s.audited("db");
-        assert!(log.iter().any(|(user, object, _)| user == "sa" && object == "}ProcessSecurity"), "{log:?}");
     }
 }
 

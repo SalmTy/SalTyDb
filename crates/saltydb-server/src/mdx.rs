@@ -547,6 +547,10 @@ fn update_cellset_as(
         let control_dims = set
             .filter(|(other, _, c)| coded && !masked_cube && !read_only_cube && other.is_none() && c.is_control())
             .and_then(|(_, m, c)| m.cube_dimensions(c).ok());
+        // (What is an administrator's alone to write there.)
+        let reach = set
+            .filter(|(other, _, c)| other.is_none() && crate::rest::reach::Reach::has_read_only(c.name()))
+            .map(|(_, m, _)| crate::rest::reach::Reach::of(m, &principal));
         let mut pages = GridPages::default();
         // (The list, until a value has its cell asked about by itself.)
         let mut list = match &updates {
@@ -591,7 +595,7 @@ fn update_cellset_as(
                 if dims.iter().zip(cell_coords.iter()).any(|(d, &e)| {
                     !principal.element_allows(target_model, d.name(), e, Level::Write)
                         && principal.element_allows(target_model, d.name(), e, Level::Read)
-                }) || principal.membership_read_only(target_model, target_cube.name(), cell_coords)
+                }) || reach.as_ref().is_some_and(|r| r.read_only(target_cube.name(), cell_coords))
                 {
                     return Err(code("149", "No write access to an element of the cell."));
                 }
@@ -780,8 +784,8 @@ fn hide_cells(model: &saltydb_core::Model, cube: &saltydb_core::Cube, cells: &mu
 /// Marks read-only the cells of `cube` `p` may not write for every other
 /// reason a write is refused: a lock, and for users other than
 /// administrators a read-only user, cube and element security, the
-/// security overlay, data reservations and the memberships a security
-/// administrator may not change. What depends on a cell's
+/// security overlay, data reservations and the memberships and rights that
+/// are an administrator's alone to give. What depends on a cell's
 /// elements is worked out of the cells `holds` says the cube still has
 /// alone (a cellset read after its dimensions changed: the ids of the
 /// others are of other elements, see `Cellset::addressing`); those are
@@ -847,11 +851,12 @@ pub(crate) fn restrict_writes(
             }
         }
     }
-    // Memberships of `ADMIN` and `DataAdmin`: read-only to a security
-    // administrator (see `Principal::membership_read_only`).
-    if cube.name().eq_ignore_ascii_case(saltydb_core::security::CLIENT_GROUPS) {
+    // Memberships of `ADMIN` and `DataAdmin`, and rights to run what changes
+    // security (see `Reach::read_only`).
+    if crate::rest::reach::Reach::has_read_only(cube.name()) {
+        let reach = crate::rest::reach::Reach::of(model, p);
         for i in 0..n {
-            if cells.coords(i).is_some_and(|k| holds(k) && p.membership_read_only(model, cube.name(), k)) {
+            if cells.coords(i).is_some_and(|k| holds(k) && reach.read_only(cube.name(), k)) {
                 cells.restrict(i);
             }
         }

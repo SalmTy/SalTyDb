@@ -7,6 +7,7 @@
 //! above the engine (`saltydb-core`), which stores processes and chores
 //! (`saltydb_core::ti`) and never runs one.
 
+pub mod calls;
 pub mod chore;
 pub mod compat;
 mod dates;
