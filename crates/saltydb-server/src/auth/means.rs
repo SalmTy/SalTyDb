@@ -149,7 +149,7 @@ impl Means {
     }
 
     /// Who signed in, with the groups they have now.
-    fn principal(&self, model: &saltydb_core::Model) -> Option<Principal> {
+    pub(crate) fn principal(&self, model: &saltydb_core::Model) -> Option<Principal> {
         principal_with(model, &self.by, &self.groups, self.administers)
     }
 

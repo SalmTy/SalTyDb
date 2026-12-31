@@ -604,10 +604,14 @@ fn cube_action(
                 CellValue::Number(n) => num(n),
                 CellValue::String(s) => Value::String(s),
             };
+            // (The statement to who reads the cube's rules; that a rule gives
+            // the cell to everybody.)
             let mut statements = Vec::new();
+            let mut ruled = false;
             if let Some(r) = model.cube_rules(cube) {
                 if let Ok(compiled) = &*r.compiled(model, cube) {
                     if let Some(line) = saltydb_core::rules::calculating_line(model, cube, compiled, &dims, &coords)? {
+                        ruled = true;
                         let mut text = String::new();
                         for l in r.text.lines().skip(line.saturating_sub(1)) {
                             text.push_str(l.trim());
@@ -616,15 +620,17 @@ fn cube_action(
                             }
                             text.push(' ');
                         }
-                        statements.push(Value::String(text));
+                        if p.reads_rules(model, cube.name()) {
+                            statements.push(Value::String(text));
+                        }
                     }
                 }
             }
             let consolidated = coords.iter().zip(&dims).any(|(e, d)| !d.element_type(*e).is_leaf());
-            let kind = match (statements.is_empty(), consolidated) {
-                (false, _) => "Rule",
-                (true, true) => "Consolidation",
-                (true, false) => "Simple",
+            let kind = match (ruled, consolidated) {
+                (true, _) => "Rule",
+                (false, true) => "Consolidation",
+                (false, false) => "Simple",
             };
             let all =
                 json!({ "Type": kind, "Status": "Data", "Value": value, "Statements": statements, "Components": [] });
@@ -662,8 +668,14 @@ fn cube_action(
                 Some(text) => saltydb_core::rules::check(text, model, cube),
                 None => Vec::new(),
             };
+            // (What is wrong quotes the rules: told to who reads them.)
+            let shown = principal().reads_rules(model, cube.name());
+            let told = |message: &str| match shown {
+                true => Value::from(message),
+                false => "The line is wrong; what it says is for those who may read the rules.".into(),
+            };
             let value: Vec<Value> =
-                errors.iter().map(|e| json!({ "LineNumber": e.line, "Message": e.message })).collect();
+                errors.iter().map(|e| json!({ "LineNumber": e.line, "Message": told(&e.message) })).collect();
             Ok(Reply::json(
                 201,
                 json!({ "@odata.context": format!("../$metadata#Collection({})", crate::compat::type_name("RuleSyntaxError")), "value": value }),

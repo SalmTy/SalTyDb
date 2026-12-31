@@ -99,6 +99,11 @@ pub(super) fn groups_of(model: &Model, user: ElementId) -> Vec<ElementId> {
     ids
 }
 
+/// Whether a user is in a group, by their ids, as the cube has it stored.
+pub(super) fn holds(model: &Model, user: ElementId, group: ElementId) -> bool {
+    groups_of(model, user).contains(&group)
+}
+
 /// The memberships kept with their cube, of one version of it: asked about
 /// once at a version (an import that adds one user at a time asks so), they
 /// are gone through for that user; the second question has them kept.

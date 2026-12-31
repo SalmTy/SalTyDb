@@ -888,3 +888,53 @@ fn the_cluster_is_changed_by_full_administrators_alone() {
     let status = |user: &str| node.call((user, "pw"), "POST", "saltydb.ClusterStatus", &json!({})).0;
     assert_eq!([status("oto"), status("dan"), status("kim")], [200, 400, 400]);
 }
+
+/// Whichever node is asked, one that leads the cube's shard or not: the text
+/// of its rules is for administrators and data administrators, the log of
+/// the cells written for administrators, and a security administrator puts
+/// nobody into `DataAdmin`, nor signs in as one who is in it.
+#[test]
+fn rules_logs_and_data_administrators_are_held_alike_at_every_node() {
+    let cl = Cluster::start(2);
+    let made = [("dan", "DataAdmin"), ("sue", "SecurityAdmin"), ("oto", "OperationsAdmin")];
+    for (user, group) in made {
+        let bind = [format!("Groups('{group}')")];
+        cl.make("Users", json!({ "Name": user, "Password": "pw", "Groups@odata.bind": bind }));
+    }
+    cl.make("Users", json!({ "Name": "kim", "Password": "pw" }));
+    cl.nodes[0].ok("PATCH", "Cubes('Pier')", json!({ "Rules": "['r2'] = N: 40 + 2;" }));
+    cl.settle();
+    let into = json!({ "Groups@odata.bind": ["Groups('DataAdmin')"] });
+    for node in &cl.nodes {
+        // (Asked again while the shard has no leader the node knows of.)
+        let ask = |user: &str, method: &str, path: &str, body: &Value| {
+            until(&format!("{method} {path}"), || match node.call((user, "pw"), method, path, body) {
+                (503, v) => Err(v.to_string()),
+                answer => Ok(answer),
+            })
+        };
+        let trace = json!({ "Tuple": ["r2", "v"] });
+        let trace_at = format!("Cubes('Pier')/{SCHEMA_ALIAS}.TraceCellCalculation");
+        for (user, shown) in [("dan", true), ("sue", false), ("oto", false), ("kim", false)] {
+            let at = format!("{user} at {}", node.id);
+            let (status, cube) = ask(user, "GET", "Cubes('Pier')?$select=Name,Rules", &Value::Null);
+            assert_eq!((status, cube["Rules"].is_string()), (200, shown), "{at}: {cube}");
+            let (_, found) = ask(user, "GET", "ModelCubes()?$filter=contains(Rules,'40')", &Value::Null);
+            assert_eq!(found["value"].as_array().unwrap().len(), usize::from(shown), "{at}: {found}");
+            let (status, traced) = ask(user, "POST", &trace_at, &trace);
+            assert_eq!(
+                (status, &traced["Type"], &traced["Value"]),
+                (201, &json!("Rule"), &json!(42)),
+                "{at}: {traced}"
+            );
+            assert_eq!(traced["Statements"].as_array().unwrap().len(), usize::from(shown), "{at}: {traced}");
+            let (status, log) = ask(user, "GET", "TransactionLogEntries", &Value::Null);
+            assert_eq!((status, &log["error"]["code"]), (403, &json!("63")), "{at}: {log}");
+        }
+        assert_eq!(ask("oto", "GET", "AuditLogEntries?$top=1", &Value::Null).0, 200);
+        let (status, refused) = ask("sue", "PATCH", "Users('kim')", &into);
+        assert_eq!((status, &refused["error"]["code"]), (400, &json!("63")), "{}: {refused}", node.id);
+        let (status, refused) = ask("sue", "PATCH", "Users('dan')", &json!({ "Password": "known" }));
+        assert_eq!((status, &refused["error"]["code"]), (400, &json!("67")), "{}: {refused}", node.id);
+    }
+}

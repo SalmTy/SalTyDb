@@ -403,7 +403,8 @@ server: a client obtains the token from the provider and sends it.
   too, and takes any administrator, the last too, out of `ADMIN` (nothing stops it). To a security
   administrator the `ADMIN` column
   is read-only (`149` in a cellset's `PATCH`, `285` by the update action), whatever its other
-  groups may write. The configured administrator stays one out of `ADMIN` (see
+  groups may write, and so are, on this server, the cells of the `DataAdmin` column of the users who are not in it
+  ([who makes a data administrator](#who-makes-a-data-administrator)). The configured administrator stays one out of `ADMIN` (see
   [the configured administrator](#the-configured-administrator)), as the reference server's
   built-in `Admin` does, so a database whose `ADMIN` is emptied still has it; give `WRITE` on
   `}ClientGroups` with care all the same. Without the setting nobody else sees them: for other
@@ -460,7 +461,7 @@ server: a client obtains the token from the provider and sends it.
 * **Where users' names still show.** The rule above is about the elements of `}Clients`. A name shows
   where it stands in something else a user may read, or is asked for by name:
   * whoever is in `OperationsAdmin` reads who is signed in and what each runs (`Sessions`, `Threads`), and
-    who did what in the logs (`TransactionLogEntries`, `AuditLogEntries`, `MessageLogEntries`), though
+    who did what in the logs (`AuditLogEntries`, `MessageLogEntries`), though
     `Users` and `}Clients` show them themselves alone;
   * the author of an annotation, and who changed it last (`Creator`, `LastUpdatedBy`), to whoever
     reads its cell;
@@ -496,9 +497,50 @@ server: a client obtains the token from the provider and sends it.
 | `ADMIN` | Everything; security cubes do not apply. |
 | `DataAdmin` | Change the model (dimensions, cubes, rules, views, subsets), but not who may do what: the elements and hierarchies of `}Clients` and `}Groups`, their attributes (definitions, values and the rules of `}ElementAttributes_}Clients` and `}ElementAttributes_}Groups`, whose cells it reads: a write is refused `400`, code `285`), an element taken out of `}Features`, `}Permissions`, `}ClientProperties`, `}SecurityOverlay` or `}ApplicationEntries`, a security cube's making (an empty one hides what it is for from everybody else), its rules, its deletion (`400`, code `63`; the reference server lets it make one and write those attributes). In `SecurityAdmin` too, it makes security cubes and defines the attributes. Read and write every other cube but the security cubes, every element and every cell: `}CubeSecurity`, element and cell security do not reach it, the entries of its other groups (`NONE`, `READ`) and rights put for `DataAdmin` itself included, as on the reference server. **`}DimensionSecurity` does reach it**: once that cube is there, a dimension none of its groups has `READ` on is not listed or found over REST (`404`, one it has just made too), though cubes over it are queried; write `READ` for `DataAdmin` there. [Overlays](#security-overlays) and [reservations](#data-reservations) hold it as they hold ordinary users. Lock any element that has no entry of its own. Read the security cubes, read-only, with `Security.SecurityCubesByRights`. |
 | `SecurityAdmin` | Manage users and groups, and write the cells of the security cubes (without an entry). Making or deleting one of those cubes, or giving it rules, needs `ADMIN`, or `DataAdmin` and `SecurityAdmin` together. See every element of every dimension (of those `}DimensionSecurity` lets it find), and list every other cube. **Where there is a `}CubeSecurity`**, its cells show no value and are read-only, whatever its other groups have on the cube (`DataAdmin` among them), in queries, views and a cube named inside another cube's query alike, and a write is refused (`400`, `67`), as on the reference server. **Without `}CubeSecurity`** (which is not there until somebody makes it) nothing keeps cubes from anybody: it reads and writes the values of the model's cubes as every user does. To keep them from security administrators, make `}CubeSecurity` and write in it what the other groups may. |
-| `SecurityAdmin` (what the mask is not) | **It is no barrier to a security administrator who wants the values**: it masks one sign-in, for as long as that user is in the group. The user may put themselves into another group, make a user in `DataAdmin` and sign in as it, set the password of one or make a token for it, and give a group of theirs `READ` on a process that has `HasSecurityAccess`. Who manages security can reach all data; the audit log is where it shows. |
-| `SecurityAdmin` (limits) | The administrators are out of its reach: it cannot put anyone into `ADMIN` or take anyone out, nor change, disable or delete an administrator, set its password or make a token for it (`400`, code `63`; its password: code `67`). |
-| `OperationsAdmin` | See and cancel everyone's threads and sessions in its database, read the logs (`TransactionLogEntries`, `AuditLogEntries`, `MessageLogEntries`), the cluster's status and the whole configuration but its secrets, set the loggers and the one setting that can change while the server runs (`Server.BatchParallelReads`). **`TransactionLogEntries` shows every cell written since the last checkpoint, with its value and the names of its elements, also of cubes, elements and cells this user may not read**, and the audit log names elements too: give the group to those who may know them. The event log, the loggers and the configuration are the server's: on a server of several databases only the default database's operators read all of `MessageLogEntries`, set loggers and change the configuration; another database's read the lines that name their database (`database=<name>`). |
+| `SecurityAdmin` (what the mask is not) | **It is no barrier to a security administrator who wants the values**: it masks one sign-in, for as long as that user is in the group. It may make an ordinary user in a group that reads a cube, set the password of an ordinary user or make a token for one, or give a group a right, and see the values as that user; and give a group `READ` on a process that has `HasSecurityAccess`. Who manages security can reach the data that ordinary users read. The audit log records it; where that is not enough, let another person hold the role than the one the values are kept from. |
+| `SecurityAdmin` (limits) | The administrators are out of its reach: it cannot put anyone into `ADMIN` or take anyone out, nor change, disable or delete an administrator, set its password or make a token for it (`400`, code `63`; its password: code `67`). **Nor does it make a data administrator**, itself included, or sign in as one: see [below](#who-makes-a-data-administrator). |
+| `OperationsAdmin` | See and cancel everyone's threads and sessions in its database, read the audit log and the event log (`AuditLogEntries`, `MessageLogEntries`), the cluster's status and the whole configuration but its secrets, set the loggers and the one setting that can change while the server runs (`Server.BatchParallelReads`). **Not the log of the cells written** (`TransactionLogEntries`), which is for `ADMIN` alone (`403`, code `63`): it has every value written since the last checkpoint, with the names of its elements, whatever the rights on them. The audit log names elements and has what is written in the security cubes: give the group to those who may know that. The event log, the loggers and the configuration are the server's: on a server of several databases only the default database's operators read all of `MessageLogEntries`, set loggers and change the configuration; another database's read the lines that name their database (`database=<name>`). |
+
+### Who makes a data administrator
+
+A data administrator reads and writes every cube. So **only an administrator (`ADMIN`) puts a user into
+`DataAdmin`**. A security administrator who is not in `ADMIN` does not, themselves neither, one who is in `DataAdmin`
+too included. This is a barrier of this server's own ([compatibility](tm1-compatibility.md)).
+
+| A security administrator, of a user | In `DataAdmin` | In `ADMIN` | In neither |
+| --- | --- | --- | --- |
+| Puts them into `DataAdmin` (`Users`, by `POST` and `PATCH`) | is in it: may stay | `400`, `63` | `400`, `63` |
+| The same by the cell of `}ClientGroups`, or a load | may be written | `400`, `285` | `400`, `285` (a cellset's `PATCH`: `149`) |
+| Sets the password | `400`, `67` | `400`, `67` | yes |
+| Makes an application token for them | `400`, `63` | `400`, `63` | yes |
+| Enables them again (the user, or `IsDisabled`) | `400`, `63` | `400`, `63` | yes |
+| Takes them out of the group | yes | no (`63`, `285`) | |
+| Disables or deletes them, revokes a token | yes | `400`, `63` | yes |
+
+* A session is ended as before, by whoever may ([REST](rest-api.md#users-groups-and-sessions)): one of a data administrator is
+  no exception, and one who is disabled or deleted has none.
+* The group is known by any spelling and by an alias. A change set is held to it request by request.
+* A data administrator in `SecurityAdmin` too, who [acts as another user](#acting-as-another-user), does none of it
+  with that user's rights either, and puts nobody into `ADMIN` by them. Their own password and tokens are theirs.
+* A process without `HasSecurityAccess` changes no membership, whoever runs it. One with it does what its author, an
+  administrator, wrote: give `READ` on such a process to those who may do what it does.
+* An identity provider's token puts a user into the group only with `OAuth.AdministratorGroupsFromToken`: whoever
+  manages the groups there makes data administrators then.
+
+**What this does not close.** Know it before you give somebody the role:
+
+* A security administrator reaches the values ordinary users read, by the ways of the table above: a new
+  user in a group that reads the cube, the password or a token of a user who does, a right given to a group.
+* An ordinary user with `WRITE` on `}ClientGroups` gives any membership in the rows it writes, `ADMIN` and
+  `DataAdmin` too, as on the reference server. **A security administrator can give a group that right** and use it as a user
+  in that group. The rows are the user's own alone, unless `}ElementSecurity_}Clients` says more, which is enough. `Security.SecurityCubesByRights`
+  off closes this one: nobody but `ADMIN` and `SecurityAdmin` finds the security cubes then.
+* A password a security administrator set while the user was in no such group stays theirs to know. When you
+  put a user into `DataAdmin` or `ADMIN`, set a new password and look through their tokens
+  (`Users('name')/saltydb.ApiTokens`).
+
+The remedy is the same for all: the audit log records each of these changes with who made it (memberships, passwords,
+tokens, rights), so have somebody else read it, and let the role be held by a person the values need not be kept from.
 
 ### Capabilities
 
@@ -661,10 +703,29 @@ Effect of the rights (checked against the reference server):
 **What every reader of a cube or a dimension sees as it is written.** These texts are not gone through for names
 of hidden elements or cubes:
 
-* the rules of a cube and its drill rules (`Cubes('c')?$select=Rules,DrillthroughRules`), to whoever has
-  `READ` on the cube, a security administrator too: keep names and figures that not every reader may
-  know out of rules, in a cube the rule reads;
+* the rules of a cube and its drill rules, to those who [read rules](#the-text-of-rules);
 * the `Expression` of a public subset and the `MDX` of a public view (the members listed are the user's own).
+
+### The text of rules
+
+A cube's rules name elements, cubes and figures their reader may have no right to. Their text is for `ADMIN` and
+`DataAdmin`, and that of the security cubes for `SecurityAdmin` too, who has to know which rights they give. **To
+everybody else who reads the cube**:
+
+* `Rules` and `DrillthroughRules` are `null`, as for a cube without rules. **So `null` may mean "not shown".** It is no
+  error: a list of cubes that selects them goes on working. `$filter`, `$orderby` and `$count` find `null` too, and
+  the cube's `ETag` does not change with them, so that nothing is found out by asking;
+* `tm1.TraceCellCalculation` leaves `Statements` empty. `Type` still says `Rule`, and `Value` is there;
+* `tm1.CheckRules` names the lines that are wrong and not what is wrong with them, which quotes them.
+
+`Security.RulesTextForReaders` (off unless configured) shows all of it to whoever reads the cube, a security administrator
+too, whose values are masked. Turn it on where users are meant to see how figures are made, and then keep names
+and figures that not every reader may know out of rules, in a cube the rule reads. Of a cube of another database
+that one's setting counts.
+
+What a rule gives stays as it was: its values, that a cell is a rule's (`RuleDerived`, `Type`), the names of the drills of a cell. A process reads
+rules as its author wrote it. The event log's diagnostic loggers (`SalTyDB.RuleTrace`, `.RuleChain`), an operator's, name cubes, elements and the
+lines of rules, not their text.
 
 **Positions tell that something is hidden.** An element's `Index` and a member's `Ordinal` are its
 place among all the elements of the dimension, hidden ones too, as on the reference server: a user

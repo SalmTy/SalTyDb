@@ -21,9 +21,9 @@ FEEDERS;                                       # everything after this is ignore
 
 | Request | Description |
 | --- | --- |
-| `GET Cubes('c')?$select=Rules` | Rule text (`null` without rules), to everybody who may read the cube, whatever elements and cubes it names |
+| `GET Cubes('c')?$select=Rules` | Rule text (`null` without rules). To `ADMIN` and `DataAdmin`, and that of the security cubes to `SecurityAdmin`; `null` to everybody else who reads the cube, unless [`Security.RulesTextForReaders`](security.md#the-text-of-rules) is on |
 | `PATCH Cubes('c')` `{"Rules": "..."}` | Sets the rules; `{"Rules": null}` removes them |
-| `POST Cubes('c')/tm1.CheckRules` | Compile errors of the cube's rules, or of the `{"Rules": "..."}` given (by those who may change rules: else `400`, code `63`): `[{"LineNumber", "Message"}]`, empty when valid |
+| `POST Cubes('c')/tm1.CheckRules` | Compile errors of the cube's rules, or of the `{"Rules": "..."}` given (by those who may change rules: else `400`, code `63`): `[{"LineNumber", "Message"}]`, empty when valid. To who does not read the rules the `Message` says no more than that the line is wrong |
 
 As in TM1, rules that do not compile are stored but inactive (cells read as if there were no
 rules); `tm1.CheckRules` reports why. Three security cubes are the exception, where a cell without

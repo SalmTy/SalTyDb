@@ -336,7 +336,11 @@ fn the_logs_and_the_review_of_rights_are_for_those_they_are_given_to() {
                 assert!(r.status == 403 || r.status == 400, "{who} {path}: {} {}", r.status, r.text);
             }
         }
-        s.get("op", log).ok();
+        // (The cells written, an administrator's alone.)
+        match log {
+            "TransactionLogEntries" => s.get("op", log).refused(403, "63"),
+            _ => s.get("op", log).ok(),
+        };
     }
     let review = |who: &str| s.by(who, "POST", "saltydb.AccessReview", json!({})).status;
     assert!([review("u1"), review("da"), review("op")].iter().all(|r| *r >= 400));

@@ -192,13 +192,15 @@ when no member has that name. Dynamic subsets are evaluated at query time.
 
 ## Cubes
 
-Cube rules (read by whoever reads the cube): `PATCH Cubes('c') {"Rules": "..."}`, `POST Cubes('c')/tm1.CheckRules`; see
+Cube rules (their text is for `ADMIN` and `DataAdmin`, and that of the security cubes for `SecurityAdmin`;
+**to other readers of the cube `Rules` and `DrillthroughRules` are `null`**, which so may mean "not shown" as well as "no rules", in
+`$filter` and `$orderby` too: see [security.md](security.md#the-text-of-rules), and `Security.RulesTextForReaders` to show it to them): `PATCH Cubes('c') {"Rules": "..."}`, `POST Cubes('c')/tm1.CheckRules`; see
 [rules.md](rules.md).
 
 
 | Request | Description |
 | --- | --- |
-| `GET Cubes` | List cubes (including attribute control cubes). Properties: `Name`, `Rules`, `DrillthroughRules`, `LastSchemaUpdate`, `LastDataUpdate`, `Attributes`. Navigation: `Dimensions` |
+| `GET Cubes` | List cubes (including attribute control cubes). Properties: `Name`, `Rules`, `DrillthroughRules` (both `null` without rules, or where they are not shown to the user), `LastSchemaUpdate`, `LastDataUpdate`, `Attributes`. Navigation: `Dimensions` |
 | `POST Cubes` | `{"Name": "c", "Dimensions@odata.bind": ["Dimensions('a')", "Dimensions('b')"]}` (two or more dimensions), with `"Rules"` if it has any |
 | `PATCH Cubes('c')` | `Rules`, `DrillthroughRules`. `Name` and `Dimensions@odata.bind` are taken when they are the cube's own (a client sending back what it read); other dimensions are `400` |
 | `GET Cubes('c')/MeasuresDimension` | The dimension the measures are in: the one the cube's `MEASURES_DIMENSION` property names, else its last |
@@ -397,7 +399,7 @@ and are computed from their weighted leaves. Numeric cells accept numbers or num
 
 | Request | Description |
 | --- | --- |
-| `POST Cubes('c')/tm1.TraceCellCalculation` | `{"Tuple@odata.bind": [...]}`: how the cell gets its value. `Type` is `Simple` (stored), `Consolidation` or `Rule`; `Value`; `Statements` holds the rule statement that calculates the cell; `Status`, `Components`. The cell is read as a query reads it: a cube read masked is refused (`400`, `65`), an element the user may not read is not found (`404`), a cell that cell security hides gives `""` |
+| `POST Cubes('c')/tm1.TraceCellCalculation` | `{"Tuple@odata.bind": [...]}`: how the cell gets its value. `Type` is `Simple` (stored), `Consolidation` or `Rule`; `Value`; `Statements` holds the rule statement that calculates the cell (empty where the user does not read the cube's rules, though `Type` is `Rule`); `Status`, `Components`. The cell is read as a query reads it: a cube read masked is refused (`400`, `65`), an element the user may not read is not found (`404`), a cell that cell security hides gives `""` |
 | `POST Cubes('c')/tm1.TraceFeeders`, `tm1.CheckFeeders` | Answered for clients that call them: no cell feeds another and no cell is unfed (`FedCells`, `Statements` and the list of unfed cells are empty), because consolidations need no feeders here |
 
 ### Entity tags
@@ -558,7 +560,8 @@ POST /api/v1/Annotations
 ## Users, groups and sessions
 
 See [security.md](security.md). Reading other users needs `ADMIN` or `SecurityAdmin`; everyone
-may read their own user. Changes need `ADMIN` or `SecurityAdmin` (else `400`, code `63`).
+may read their own user. Changes need `ADMIN` or `SecurityAdmin` (else `400`, code `63`); of the administrators, and of who
+comes into `DataAdmin` or is in it, `ADMIN` ([which](security.md#who-makes-a-data-administrator)).
 
 | Request | Description |
 | --- | --- |
@@ -579,13 +582,13 @@ Security cubes (`}CubeSecurity`, `}ElementSecurity_<dim>`, ...) are ordinary cub
 
 ## Logs
 
-For `ADMIN` and `OperationsAdmin`. `$filter`, `$orderby`, `$top`, `$skip` and `$count` apply.
-`TransactionLogEntries` is not held to the rights on cubes, elements and cells: it shows an operator every
-value written.
+For `ADMIN` and `OperationsAdmin`; `TransactionLogEntries` for `ADMIN` alone (else `403`, code `63`): it is not
+held to the rights on cubes, elements and cells and shows every value written. `$filter`, `$orderby`, `$top`,
+`$skip` and `$count` apply.
 
 | Request | Description |
 | --- | --- |
-| `GET TransactionLogEntries` | The cell changes still in the write-ahead logs (since the last checkpoint), with only what a log record holds: `LSN`, `Shard` (for a shard's log), `TimeStamp` (to the microsecond), `Cube`, `Tuple` (element names), and `NewValue`, or `Increment` for an amount added, and `User`: who made the change (left out for changes made by no user, and for records of releases before 0.9.0-beta.11). `OldValue`, what the cell held before the change, where the write logged it (`Engine.LogOldValues`; writes of one process run to one cell are one change, from the value before the run to the value it left). No transaction log is kept beside the write-ahead log. Pull deltas with `$filter=TimeStamp gt '...'`; a query that would gather more than 1,000,000 entries asks for a narrower `$filter` |
+| `GET TransactionLogEntries` | (`ADMIN` alone.) The cell changes still in the write-ahead logs (since the last checkpoint), with only what a log record holds: `LSN`, `Shard` (for a shard's log), `TimeStamp` (to the microsecond), `Cube`, `Tuple` (element names), and `NewValue`, or `Increment` for an amount added, and `User`: who made the change (left out for changes made by no user, and for records of releases before 0.9.0-beta.11). `OldValue`, what the cell held before the change, where the write logged it (`Engine.LogOldValues`; writes of one process run to one cell are one change, from the value before the run to the value it left). No transaction log is kept beside the write-ahead log. Pull deltas with `$filter=TimeStamp gt '...'`; a query that would gather more than 1,000,000 entries asks for a narrower `$filter` |
 | `GET AuditLogEntries` | Model changes, rights written as cells, sign-ins and sign-outs, programs started by processes ([what it holds](security.md#what-the-audit-log-holds)), when `Engine.AuditLog` is on (the default): `ID`, `TimeStamp`, `UserName`, `Description`, `ObjectType`, `ObjectName` |
 | `GET MessageLogEntries`, `GET MessageLog()` | The server's event log: `ID`, `ThreadID` and `SessionID` (0), `Level`, `TimeStamp`, `Logger` (the module), `Message`. The entries of the latest 100,000 lines (an `ID` is the entry's line in the whole log, from 0); older ones are in the log's files |
 | `GET Loggers` (`$filter`, `$select`, `$top`, `$skip`), `PATCH Loggers('SalTyDB.Process') {"Level": "Debug"}` | The event log's levels (`Off`, `Fatal`, `Error`, `Warning`, `Info`, `Debug`; in a `PATCH` also by number, as TM1's clients send them: 0 Fatal, 1 Error, 2 Warning, 3 Info, 4 Debug, 6 Off), changed while the server runs: `SalTyDB` (everything) and `SalTyDB.Server`, `.Process`, `.Chore`, `.Rules`, `.Storage`, `.Cluster`, `.Security`; and the engine's diagnostic switches `SalTyDB.RuleTrace`, `.RuleChain`, `.CacheReport` (`Debug` on, any other level off; see [rules](rules.md)) |

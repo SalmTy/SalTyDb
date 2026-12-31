@@ -160,7 +160,10 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
     let Call { svc, method, segs, opts, body, prefix, count_only, .. } = *call;
     let what = segs[0].name.to_ascii_lowercase();
     let p = principal();
-    if !p.can_operate() {
+    // (The values of every cell written, and the names of its elements,
+    // whatever the rights on them: no operator's to read.)
+    let allowed = if what == "transactionlogentries" { p.admin } else { p.can_operate() };
+    if !allowed {
         return Err(Reply::error(403, "63", "ObjectSecurityNoAdminRights"));
     }
     if what == "loggers" {

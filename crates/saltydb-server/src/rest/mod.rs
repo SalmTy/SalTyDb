@@ -36,6 +36,7 @@ pub(crate) use credentials::without_password;
 mod elsewhere;
 pub(crate) mod ended;
 mod graph;
+mod reach;
 mod render;
 mod tags;
 mod within;
@@ -636,15 +637,10 @@ pub(crate) fn check_ops(model: &Model, p: &saltydb_core::security::Principal, op
     if p.admin {
         return Ok(());
     }
-    // The administrators are out of a security administrator's reach, as
-    // they are when it acts as another user: who is one, an administrator's
-    // password, tokens and account are an administrator's to change. (A
-    // security administrator made itself one otherwise.)
-    use saltydb_core::security::{is_admin_group, Principal};
-    // (Of as many users as the request names, by one look at who is in
-    // which group.)
-    let is_admin = |user: &str| Principal::among(model, user, &p.memberships(model)).is_some_and(|u| u.admin);
-    let admins_only = || Error::denied(Denial::NoAdmin);
+    use saltydb_core::security::Principal;
+    // (Who is an administrator, and what of them a security administrator
+    // may not touch.)
+    let reach = reach::Reach::of(model, p);
     // A publish: as the writes and the discard it needs rights for.
     let published = crate::sandbox::checked_as(model, ops);
     let ops = published.as_deref().unwrap_or(ops);
@@ -661,9 +657,7 @@ pub(crate) fn check_ops(model: &Model, p: &saltydb_core::security::Principal, op
             Op::WriteCells { cube, cells } | Op::SandboxWrite { cube, cells, .. } => {
                 check_cells(model, p, model.cube(cube)?, cells.iter().map(|c| c.coords.as_slice()), true)?;
                 // (By the cell as by the user: whoever writes the cube.)
-                if accounts(op).iter().any(|(user, _)| is_admin(user)) {
-                    return Err(admins_only());
-                }
+                reach.check(op)?;
             }
             // Annotations: for whoever may read the cell (and is not read-only).
             Op::SetAnnotation { annotation } => {
@@ -776,8 +770,8 @@ pub(crate) fn check_ops(model: &Model, p: &saltydb_core::security::Principal, op
                     return Err(Error::denied_as(Denial::NoAdmin, "CapabilityDenied: UseSandbox"));
                 }
                 if !to_owner.eq_ignore_ascii_case(&p.user) {
-                    if is_admin(to_owner) {
-                        return Err(admins_only());
+                    if reach.is_admin(to_owner) {
+                        return Err(Error::denied(Denial::NoAdmin));
                     }
                     let to = Principal::for_user(model, to_owner).ok_or_else(|| Error::not_found("User", to_owner))?;
                     let to = to.beside(p);
@@ -796,9 +790,10 @@ pub(crate) fn check_ops(model: &Model, p: &saltydb_core::security::Principal, op
             }
             // A user's own application tokens; anyone's for security admins.
             Op::CreateApiToken { user, .. } | Op::DeleteApiToken { user, .. } => {
-                if !user.eq_ignore_ascii_case(&p.user) && (!p.can_manage_security() || is_admin(user)) {
+                if !user.eq_ignore_ascii_case(&p.user) && !p.can_manage_security() {
                     return Err(Error::denied(Denial::NoAdmin));
                 }
+                reach.check(op)?;
             }
             // A user's own password and friendly name are theirs to change
             // (whether they are enabled, and their groups, are not).
@@ -812,26 +807,7 @@ pub(crate) fn check_ops(model: &Model, p: &saltydb_core::security::Principal, op
                 if !p.can_manage_security() {
                     return Err(Error::denied(Denial::NoAdmin));
                 }
-                // (An administrator's password, in the reference server's words.)
-                if matches!(op, Op::UpdateUser { name, password_hash: Some(_), .. } if is_admin(name)) {
-                    return Err(Error::denied_as(
-                        Denial::NoWrite,
-                        "You lack the security privileges to change an ADMIN's password.",
-                    ));
-                }
-                let reaches_admins = match op {
-                    Op::UpdateUser { name, .. } | Op::DeleteUser { name } => is_admin(name),
-                    // (The configured administrator is one as it is made.)
-                    Op::CreateUser { name, .. } => model.is_admin_user(name),
-                    Op::SetUserGroups { user, groups } => {
-                        is_admin(user) || groups.iter().any(|g| is_admin_group(model, g))
-                    }
-                    Op::DeleteGroup { name } => is_admin_group(model, name),
-                    _ => false,
-                };
-                if reaches_admins {
-                    return Err(admins_only());
-                }
+                reach.check(op)?;
             }
             _ => {
                 if !p.can_change_model()
@@ -1311,8 +1287,12 @@ pub(crate) fn entity(set: &str, name: &str) -> String {
     format!("{set}{}", key(name))
 }
 
+/// A cube as the caller is shown it: with the text of its rules where they
+/// read it, else as one without rules, whatever is asked of it (its
+/// properties, a filter, an order, its tag).
 pub(crate) fn cube_node(model: &Model, c: &Arc<Cube>) -> Node {
-    Node::Cube(c.clone(), model.cube_rules(c).map(|r| Arc::from(r.text.as_str())))
+    let shown = model.cube_rules(c).filter(|_| principal().reads_rules(model, c.name()));
+    Node::Cube(c.clone(), shown.map(|r| Arc::from(r.text.as_str())))
 }
 
 /// Adds a cube's or a dimension's attributes (`}CubeAttributes`,
@@ -1346,10 +1326,9 @@ fn object_attributes(model: &Model, node: &Node, props: &mut Map<String, Value>)
 fn model_props(model: &Model, node: &Node, props: &mut Map<String, Value>) {
     match node {
         Node::Cube(c, _) if props.contains_key("DrillthroughRules") => {
-            props.insert(
-                "DrillthroughRules".into(),
-                saltydb_core::drill::rules(model, c.name()).map_or(Value::Null, Value::String),
-            );
+            let shown = principal().reads_rules(model, c.name());
+            let rules = shown.then(|| saltydb_core::drill::rules(model, c.name())).flatten();
+            props.insert("DrillthroughRules".into(), rules.map_or(Value::Null, Value::String));
         }
         Node::Cell(cs, i) if props.contains_key("HasDrillthrough") => {
             let cells = cs.cells.read();

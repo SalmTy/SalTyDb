@@ -106,6 +106,10 @@ pub struct Model {
     /// publishes a model). A model of no database lets `}CubeSecurity`
     /// say, as the setting's default does.
     pub(crate) security_cubes_hidden: bool,
+    /// Whoever reads a cube reads the text of its rules (the database's
+    /// `Security.RulesTextForReaders`, set when it publishes a model). In a
+    /// model of no database only administrators do, as by default.
+    pub(crate) rules_text_for_readers: bool,
     /// The configured administrator, an administrator whatever its groups
     /// (the database's `Security.AdminUser`, set when it publishes a
     /// model). A model of no database has none.
@@ -141,6 +145,7 @@ impl Model {
         self.trim_text = engine.trim_text;
         self.mdx_ignores_case = !engine.mdx_case_sensitive;
         self.security_cubes_hidden = !config.security.security_cubes_by_rights;
+        self.rules_text_for_readers = config.security.rules_text_for_readers;
         if self.admin_user != config.security.admin_user {
             self.admin_user.clone_from(&config.security.admin_user);
         }

@@ -233,8 +233,9 @@ fn memberships_loaded_at_once_follow_the_rights_of_each() {
     load("sa", "ADMIN").refused(400, "285");
     load("u1", "ADMIN").refused(404, "278");
     assert_eq!(groups_of(&s, "u1"), ["G1"]);
-    load("sa", "DataAdmin").ok();
-    assert_eq!(groups_of(&s, "u1"), ["DataAdmin", "G1"]);
+    load("sa", "DataAdmin").refused(400, "285");
+    load("sa", "OperationsAdmin").ok();
+    assert_eq!(groups_of(&s, "u1"), ["G1", "OperationsAdmin"]);
 }
 
 /// Of the attribute cubes, those of the users and of the groups are kept

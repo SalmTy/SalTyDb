@@ -1544,8 +1544,11 @@ pub(super) fn check_control_cube_write<'c>(
     for cell in cells {
         // A writer of `}ClientGroups` writes memberships of `ADMIN` too, as on
         // the reference server (a user makes itself an administrator), but for
-        // a security administrator, to whom they are read-only.
-        read_only |= p.admin_membership_read_only(model, c.name(), cell);
+        // a security administrator, to whom they are read-only, and who puts
+        // nobody into `DataAdmin` either.
+        if p.membership_read_only(model, c.name(), cell) {
+            return Err(Error::denied_as(Denial::StringCell, reach::MEMBERSHIPS));
+        }
         a_number |= !Cube::is_text(&dims, cell);
         for (d, &e) in dims.iter().zip(cell) {
             if !p.element_allows(model, d.name(), e, Level::Write) {

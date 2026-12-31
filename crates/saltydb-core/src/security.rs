@@ -973,17 +973,39 @@ impl Principal {
         self.admin || self.in_group(SECURITY_ADMIN)
     }
 
-    /// Whether a cell of `cube` is a membership of `ADMIN` that the user
-    /// may read but not write: a security administrator's (whatever its
-    /// other groups may write), as on the reference server, where the
-    /// `ADMIN` column of `}ClientGroups` is read-only to `SecurityAdmin`.
-    /// (Any other writer of `}ClientGroups` writes it.)
-    pub fn admin_membership_read_only(&self, model: &Model, cube: &str, coords: &[ElementId]) -> bool {
-        if self.admin || !self.in_group(SECURITY_ADMIN) || !cube.eq_ignore_ascii_case(CLIENT_GROUPS) {
+    /// In `DataAdmin` (an administrator need not be).
+    pub fn is_data_admin(&self) -> bool {
+        self.data_admin
+    }
+
+    /// Whether a cell of `cube` is a membership that the user may read but
+    /// not write, being a security administrator (whatever its other groups
+    /// may write): one of `ADMIN`, as on the reference server, where that
+    /// column of `}ClientGroups` is read-only to `SecurityAdmin`; and one of
+    /// `DataAdmin` of a user who is not in it, as only an administrator makes
+    /// a data administrator. (One who is may be taken out. Any other writer
+    /// of `}ClientGroups` writes them.)
+    pub fn membership_read_only(&self, model: &Model, cube: &str, coords: &[ElementId]) -> bool {
+        if self.admin || !self.in_group(SECURITY_ADMIN) || !names_equal(cube, CLIENT_GROUPS) {
             return false;
         }
-        let (Ok(groups), Some(&g)) = (model.dimension(GROUPS), coords.get(1)) else { return false };
-        groups.element(g).is_some() && groups.element_name(g).eq_ignore_ascii_case(ADMIN)
+        let (Ok(groups), &[user, g]) = (model.dimension(GROUPS), coords) else { return false };
+        if groups.element(g).is_none() {
+            return false;
+        }
+        let group = groups.element_name(g);
+        names_equal(group, ADMIN) || names_equal(group, DATA_ADMIN) && !memberships::holds(model, user, g)
+    }
+
+    /// Whether the user reads the text of a cube's rules, being one who reads
+    /// the cube: administrators and data administrators, of a security cube a
+    /// security administrator too (who has to know which rights they give),
+    /// and everybody with `Security.RulesTextForReaders`. A text tells names
+    /// and figures its reader may not know, of any cube it names.
+    pub fn reads_rules(&self, model: &Model, cube: &str) -> bool {
+        self.can_change_model()
+            || model.rules_text_for_readers
+            || self.in_group(SECURITY_ADMIN) && is_security_cube(cube)
     }
 
     /// May run the server: see and cancel everyone's threads and sessions,

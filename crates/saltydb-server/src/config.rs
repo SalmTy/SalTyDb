@@ -235,6 +235,11 @@ pub struct SecurityConfig {
     /// all, as on the reference server. Off: only `ADMIN` and
     /// `SecurityAdmin` see them.
     pub security_cubes_by_rights: bool,
+    /// Whoever reads a cube reads the text of its rules (`Rules`,
+    /// `DrillthroughRules`, the statements of a trace). Off: only `ADMIN`
+    /// and `DataAdmin`, and `SecurityAdmin` those of the security cubes; to
+    /// others the properties are null.
+    pub rules_text_for_readers: bool,
     /// The databases of this server whose signed-in users are taken here
     /// for the users of the same names (queries and cell writes that reach
     /// this database from a request to one of them). Users, passwords and
@@ -263,6 +268,7 @@ impl Default for SecurityConfig {
             reauth_minutes: 0,
             hide_unknown_members: false,
             security_cubes_by_rights: false,
+            rules_text_for_readers: false,
             trust_users_of: Vec::new(),
         }
         .with_rules(&SecurityRules::default())
@@ -277,6 +283,7 @@ impl SecurityConfig {
             password_deny_common: self.password_deny_common,
             password_history: self.password_history,
             security_cubes_by_rights: self.security_cubes_by_rights,
+            rules_text_for_readers: self.rules_text_for_readers,
             admin_user: self.admin_user.clone(),
         }
     }
@@ -288,6 +295,7 @@ impl SecurityConfig {
             password_deny_common: rules.password_deny_common,
             password_history: rules.password_history,
             security_cubes_by_rights: rules.security_cubes_by_rights,
+            rules_text_for_readers: rules.rules_text_for_readers,
             admin_user: rules.admin_user.clone(),
             ..self
         }
@@ -1737,10 +1745,10 @@ RCPT TO:<x@y>"],"From":"a@b","Server":"m"}}}"#,
     const HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHQ$AAAAAAAAAAAAAAAAAAAAAA";
 
     /// A database's `Security` section with every key given.
-    const SECURITY_GIVEN: &str = r#"{"Mode":"Mixed","AdminUser":"Root","AdminPassword":"","AdminPasswordHash":"$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHQ$AAAAAAAAAAAAAAAAAAAAAA","SessionTimeoutMinutes":7,"SessionMaxHours":3,"PasswordChangeNeedsCurrent":true,"OAuth":{"Issuer":"https://id.example.org","Audience":"api://db","JwksUrl":"https://id.example.org/keys","JwksFile":"keys.json","UsernameClaim":"email","GroupsClaim":"realm.roles","AutoCreateUsers":false,"Algorithms":["ES256"],"AdministratorGroupsFromToken":true},"PasswordMinimumLength":9,"PasswordDenyCommon":true,"MaximumLoginAttempts":4,"PasswordMaxAgeDays":90,"PasswordHistory":5,"MaxInactiveDays":30,"ReauthMinutes":15,"HideUnknownMembers":true,"SecurityCubesByRights":false,"TrustUsersOf":["other"]}"#;
+    const SECURITY_GIVEN: &str = r#"{"Mode":"Mixed","AdminUser":"Root","AdminPassword":"","AdminPasswordHash":"$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHQ$AAAAAAAAAAAAAAAAAAAAAA","SessionTimeoutMinutes":7,"SessionMaxHours":3,"PasswordChangeNeedsCurrent":true,"OAuth":{"Issuer":"https://id.example.org","Audience":"api://db","JwksUrl":"https://id.example.org/keys","JwksFile":"keys.json","UsernameClaim":"email","GroupsClaim":"realm.roles","AutoCreateUsers":false,"Algorithms":["ES256"],"AdministratorGroupsFromToken":true},"PasswordMinimumLength":9,"PasswordDenyCommon":true,"MaximumLoginAttempts":4,"PasswordMaxAgeDays":90,"PasswordHistory":5,"MaxInactiveDays":30,"ReauthMinutes":15,"HideUnknownMembers":true,"SecurityCubesByRights":false,"RulesTextForReaders":true,"TrustUsersOf":["other"]}"#;
 
     /// The section as the defaults write it.
-    const SECURITY_DEFAULT: &str = r#"{"Mode":"None","AdminUser":"Admin","AdminPassword":"","AdminPasswordHash":"","SessionTimeoutMinutes":60,"SessionMaxHours":0,"PasswordChangeNeedsCurrent":false,"OAuth":null,"PasswordMinimumLength":12,"PasswordDenyCommon":false,"MaximumLoginAttempts":0,"PasswordMaxAgeDays":0,"PasswordHistory":0,"MaxInactiveDays":0,"ReauthMinutes":0,"HideUnknownMembers":false,"SecurityCubesByRights":true,"TrustUsersOf":[]}"#;
+    const SECURITY_DEFAULT: &str = r#"{"Mode":"None","AdminUser":"Admin","AdminPassword":"","AdminPasswordHash":"","SessionTimeoutMinutes":60,"SessionMaxHours":0,"PasswordChangeNeedsCurrent":false,"OAuth":null,"PasswordMinimumLength":12,"PasswordDenyCommon":false,"MaximumLoginAttempts":0,"PasswordMaxAgeDays":0,"PasswordHistory":0,"MaxInactiveDays":0,"ReauthMinutes":0,"HideUnknownMembers":false,"SecurityCubesByRights":true,"RulesTextForReaders":false,"TrustUsersOf":[]}"#;
 
     fn with_security(security: &str) -> Result<Config> {
         Config::from_json(&format!(r#"{{"Databases":[{{"Name":"d","Security":{security}}}]}}"#))
@@ -1763,6 +1771,7 @@ RCPT TO:<x@y>"],"From":"a@b","Server":"m"}}}"#,
         assert_eq!((s.password_minimum_length, s.password_deny_common, s.password_history), (9, true, 5));
         assert_eq!((s.maximum_login_attempts, s.password_max_age_days, s.max_inactive_days), (4, 90, 30));
         assert_eq!((s.reauth_minutes, s.hide_unknown_members, s.security_cubes_by_rights), (15, true, false));
+        assert!(s.rules_text_for_readers);
         assert_eq!(s.trust_users_of, ["other"]);
         let o = s.oauth.as_ref().unwrap();
         assert_eq!((o.issuer.as_str(), o.audience.as_str()), ("https://id.example.org", "api://db"));
@@ -1792,7 +1801,7 @@ RCPT TO:<x@y>"],"From":"a@b","Server":"m"}}}"#,
     fn the_security_section_is_refused_as_before() {
         let said = |security: &str| with_security(security).unwrap_err().to_string();
         for (security, error) in [
-            (r#"{"Mod":"Basic"}"#, "unknown field `Mod`, expected one of `Mode`, `AdminUser`, `AdminPassword`, `AdminPasswordHash`, `SessionTimeoutMinutes`, `SessionMaxHours`, `PasswordChangeNeedsCurrent`, `OAuth`, `PasswordMinimumLength`, `PasswordDenyCommon`, `MaximumLoginAttempts`, `PasswordMaxAgeDays`, `PasswordHistory`, `MaxInactiveDays`, `ReauthMinutes`, `HideUnknownMembers`, `SecurityCubesByRights`, `TrustUsersOf` at line 1 column 43"),
+            (r#"{"Mod":"Basic"}"#, "unknown field `Mod`, expected one of `Mode`, `AdminUser`, `AdminPassword`, `AdminPasswordHash`, `SessionTimeoutMinutes`, `SessionMaxHours`, `PasswordChangeNeedsCurrent`, `OAuth`, `PasswordMinimumLength`, `PasswordDenyCommon`, `MaximumLoginAttempts`, `PasswordMaxAgeDays`, `PasswordHistory`, `MaxInactiveDays`, `ReauthMinutes`, `HideUnknownMembers`, `SecurityCubesByRights`, `RulesTextForReaders`, `TrustUsersOf` at line 1 column 43"),
             (r#"{"Mode":"Token"}"#, "unknown variant `Token`, expected one of `None`, `Basic`, `OAuth`, `Mixed` at line 1 column 52"),
             (r#"{"OAuth":{"Isuer":"x"}}"#, "unknown field `Isuer`, expected one of `Issuer`, `Audience`, `JwksUrl`, `JwksFile`, `UsernameClaim`, `GroupsClaim`, `AutoCreateUsers`, `Algorithms`, `AdministratorGroupsFromToken` at line 1 column 54"),
             (r#"{"SessionTimeoutMinutes":"60"}"#, "invalid type: string \"60\", expected u64 at line 1 column 66"),
@@ -1829,7 +1838,7 @@ RCPT TO:<x@y>"],"From":"a@b","Server":"m"}}}"#,
         let engine = given.engine();
         let rules = &engine.security;
         assert_eq!((rules.password_minimum_length, rules.password_deny_common, rules.password_history), (9, true, 5));
-        assert!(!rules.security_cubes_by_rights);
+        assert!(!rules.security_cubes_by_rights && rules.rules_text_for_readers);
         let db = saltydb_core::Database::open(engine).unwrap();
         let kept = security(&db);
         assert_eq!((kept.mode, kept.reauth_minutes, kept.hide_unknown_members), (SecurityMode::Mixed, 15, true));

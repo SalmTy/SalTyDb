@@ -268,6 +268,10 @@ pub struct SecurityRules {
     /// gives them, and `DataAdmin` reads them all, as on the reference
     /// server. Off: only `ADMIN` and `SecurityAdmin` see them.
     pub security_cubes_by_rights: bool,
+    /// Whoever reads a cube reads the text of its rules and of its drill
+    /// rules (see `security::Principal::reads_rules`). Off: only `ADMIN` and
+    /// `DataAdmin`, and of the security cubes `SecurityAdmin`.
+    pub rules_text_for_readers: bool,
     /// The configured administrator (the server's `Security.AdminUser`):
     /// an administrator whatever its groups, as the reference server's
     /// built-in `Admin` is (empty: none).
@@ -281,6 +285,7 @@ impl Default for SecurityRules {
             password_deny_common: false,
             password_history: 0,
             security_cubes_by_rights: true,
+            rules_text_for_readers: false,
             admin_user: "Admin".into(),
         }
     }

@@ -143,6 +143,15 @@ pub fn questions() -> &'static [Question] {
             get("private subsets", &format!("{h}/PrivateSubsets?$select=Name,Expression")),
             get("cubes", "Cubes?$select=Name"),
             get("a cube", "Cubes('H')?$select=Name"),
+            // (Their text is the administrator's alone, of the users who ask here.)
+            get("the rules of cubes", "Cubes?$select=Name,Rules,DrillthroughRules"),
+            Question {
+                name: "which rule gives a cell",
+                method: "POST",
+                path: format!("Cubes('C')/{SCHEMA_ALIAS}.TraceCellCalculation"),
+                accept: None,
+                body: json!({ "Tuple": ["r2", "w"] }),
+            },
             get("processes", "Processes?$select=Name"),
             get("who I am", "ActiveUser?$select=Name,Type&$expand=Groups($select=Name)"),
             get("users", "Users?$select=Name"),
@@ -345,6 +354,8 @@ in_turns! {
     private_subsets_are_each_users_own "private subsets";
     cubes_are_each_users_own "cubes";
     a_cube_hidden_by_name_stays_hidden "a cube";
+    rules_are_read_by_who_may_read_them "the rules of cubes";
+    the_rule_of_a_cell_is_told_to_who_reads_rules "which rule gives a cell";
     processes_are_each_users_own "processes";
     who_asks_is_who_asks "who I am";
     users_are_listed_to_each_as_they_may_see "users";

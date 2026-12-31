@@ -591,7 +591,7 @@ fn update_cellset_as(
                 if dims.iter().zip(cell_coords.iter()).any(|(d, &e)| {
                     !principal.element_allows(target_model, d.name(), e, Level::Write)
                         && principal.element_allows(target_model, d.name(), e, Level::Read)
-                }) || principal.admin_membership_read_only(target_model, target_cube.name(), cell_coords)
+                }) || principal.membership_read_only(target_model, target_cube.name(), cell_coords)
                 {
                     return Err(code("149", "No write access to an element of the cell."));
                 }
@@ -780,8 +780,8 @@ fn hide_cells(model: &saltydb_core::Model, cube: &saltydb_core::Cube, cells: &mu
 /// Marks read-only the cells of `cube` `p` may not write for every other
 /// reason a write is refused: a lock, and for users other than
 /// administrators a read-only user, cube and element security, the
-/// security overlay, data reservations and the `ADMIN` memberships a
-/// security administrator may not change. What depends on a cell's
+/// security overlay, data reservations and the memberships a security
+/// administrator may not change. What depends on a cell's
 /// elements is worked out of the cells `holds` says the cube still has
 /// alone (a cellset read after its dimensions changed: the ids of the
 /// others are of other elements, see `Cellset::addressing`); those are
@@ -847,10 +847,11 @@ pub(crate) fn restrict_writes(
             }
         }
     }
-    // Memberships of `ADMIN`: read-only to a security administrator.
+    // Memberships of `ADMIN` and `DataAdmin`: read-only to a security
+    // administrator (see `Principal::membership_read_only`).
     if cube.name().eq_ignore_ascii_case(saltydb_core::security::CLIENT_GROUPS) {
         for i in 0..n {
-            if cells.coords(i).is_some_and(|k| holds(k) && p.admin_membership_read_only(model, cube.name(), k)) {
+            if cells.coords(i).is_some_and(|k| holds(k) && p.membership_read_only(model, cube.name(), k)) {
                 cells.restrict(i);
             }
         }

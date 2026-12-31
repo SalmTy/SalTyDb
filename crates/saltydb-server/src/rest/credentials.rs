@@ -36,7 +36,14 @@ pub(crate) fn check_acting(model: &Model, means: Option<&Means>, ops: &[Op]) -> 
         return Ok(());
     }
     match means.filter(|m| m.acting().is_some()) {
-        Some(means) if !means.manages_security(model) => Err(Error::denied_as(
+        // (Who does, but is no administrator, no more by a right of the
+        // user's than by their own: neither does what is the administrators'
+        // alone, see `Reach`.)
+        Some(means) if means.manages_security(model) => match means.principal(model).filter(|by| !by.admin) {
+            Some(by) => ops.iter().try_for_each(|op| super::reach::Reach::of(model, &by).check(op)),
+            None => Ok(()),
+        },
+        Some(_) => Err(Error::denied_as(
             Denial::NoAdmin,
             "Acting as another user, only a security administrator sets their password, makes tokens for them or writes the security cubes and the attributes of users and groups.",
         )),

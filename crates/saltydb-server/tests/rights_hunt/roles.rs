@@ -615,8 +615,8 @@ fn a_membership_of_admin_is_read_only_to_a_security_administrator_who_writes_the
     let patch = json!([{ "Ordinal": 0, "Value": "ADMIN" }]);
     s.by("sa", "PATCH", &format!("Cellsets('{id}')/Cells"), patch).refused(400, "149");
     assert_eq!(groups_of(&s, "sa"), ["G1", "SecurityAdmin"]);
-    s.write("sa", "}ClientGroups", &["u1", "DataAdmin"], "DataAdmin").ok();
-    assert_eq!(groups_of(&s, "u1"), ["DataAdmin", "G1"]);
+    s.write("sa", "}ClientGroups", &["u1", "OperationsAdmin"], "OperationsAdmin").ok();
+    assert_eq!(groups_of(&s, "u1"), ["G1", "OperationsAdmin"]);
 }
 
 #[test]

@@ -340,7 +340,7 @@ fn the_names_that_still_show_are_those_documented() {
     s.sign_in("u2", "pw").ok();
     let tells = |who: &str, path: &str| s.get(who, path).text.contains("u2");
     assert!(tells("oa", "Sessions?$expand=User") && tells("oa", "AuditLogEntries"));
-    assert!(tells("oa", "TransactionLogEntries") && !tells("u1", "Sessions?$expand=User"));
+    assert!(!tells("oa", "TransactionLogEntries") && !tells("u1", "Sessions?$expand=User"));
     assert_eq!(s.names("oa", "Users"), ["oa"]);
 }
 
