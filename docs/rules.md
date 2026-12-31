@@ -368,7 +368,9 @@ before is brought up to date where possible instead of being computed again:
   non-zero since (from each cube's log of recent changes) are followed through the rules, and
   what they lead to is added. Cells that went to zero stay in the set (they evaluate to zero)
   until 4,096 of them, or a quarter of the set, have accumulated; the set is then computed in
-  full again. So are sets when more than 65,536 cells of a cube changed.
+  full again. So are sets when more than 65,536 cells of a cube changed, and where following the
+  changes would take more than computing the set did (it is then computed in full the next times
+  without trying, as consolidations are, below).
 * **A consolidation read on its own.** Its last value is kept. For a cube without rules, and for
   cells no rule applies to, the differences of the changed cells are added. For rules, the
   leaves the changed cells can feed are followed through every cell the statements read (`[...]`
@@ -384,7 +386,10 @@ before is brought up to date where possible instead of being computed again:
   vain, up to 32.
 * **Consolidations read together** (a view) are kept as a slice and brought up to date the same
   way. One query does it, and others that ask for the same slice meanwhile wait for it, until
-  they are cancelled. Nothing is locked while leaves are worked out: a leaf may need totals of
+  they are cancelled. Where cells of a wider slice that is kept are asked for, that one is brought
+  up to date for them, but not at more than half of their part of its work (by the leaves beneath
+  them), and a few milliseconds' work beside; past that they are worked out from their leaves. (A
+  query that finds another at work on the wider slice waits for that one.) Nothing is locked while leaves are worked out: a leaf may need totals of
   its own cube by way of other cubes, those of the period before.
 
 In a cluster, `DB` reads cubes led by other nodes remotely (and such consolidations are not

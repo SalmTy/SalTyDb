@@ -136,6 +136,8 @@ pub mod stats {
         /// Sparsity sets brought up to date from the cells changed since
         /// they were computed.
         pub nonzero_updates: u64,
+        /// Times that was given up: the set was listed again after it.
+        pub nonzero_in_vain: u64,
         /// Of those, sets that had cells added in place: no reader held
         /// the set of the version before (it was copied).
         pub nonzero_updates_in_place: u64,
@@ -530,6 +532,8 @@ pub(crate) static LOCALS: &[crate::kept_threads::Local] = {
 
 #[cfg(test)]
 pub(crate) mod left_tests;
+#[cfg(test)]
+mod upkeep_tests;
 
 mod remote;
 pub use remote::*;

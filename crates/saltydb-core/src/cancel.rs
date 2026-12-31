@@ -16,6 +16,9 @@ use crate::error::{Error, Result};
 #[derive(Debug, Default)]
 struct State {
     cancelled: AtomicBool,
+    /// Asked so many times more, it is cancelled (0: not by that).
+    #[cfg(test)]
+    asked: std::sync::atomic::AtomicU32,
     /// What the work waits for, and since when, by number: its parts wait at
     /// the same time, and none ends in the order they began. The last is told.
     waiting: parking_lot::Mutex<(u64, Vec<(u64, String, Instant)>)>,
@@ -37,7 +40,17 @@ impl Token {
         self.0.cancelled.store(true, Ordering::Release);
     }
 
+    /// Is cancelled once the work has asked so many times whether it is.
+    #[cfg(test)]
+    pub(crate) fn cancel_after(&self, times: u32) {
+        self.0.asked.store(times + 1, Ordering::Release);
+    }
+
     pub fn is_cancelled(&self) -> bool {
+        #[cfg(test)]
+        if self.0.asked.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)) == Ok(1) {
+            self.cancel();
+        }
         self.0.cancelled.load(Ordering::Acquire)
     }
 

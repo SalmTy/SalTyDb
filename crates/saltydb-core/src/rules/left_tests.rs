@@ -95,7 +95,7 @@ pub(crate) const ROWS: &[Row] = &[
             said.into_inner().expect("the pass ran")
         })
     }),
-    ("DELTA", |f| sparsity::in_delta(FxHashMap::default(), false, &Budget::for_cells(0), f).0),
+    ("DELTA", |f| sparsity::in_delta(FxHashMap::default(), false, &Upkeep::default().set_budget(0), f).0),
     ("IN_PROGRESS", |f| {
         let round = sparsity::Round::begin(frame(7));
         f()?;

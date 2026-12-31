@@ -858,3 +858,61 @@ fn chain_of(links: usize) {
         assert_eq!(db.read("Beside", &totals("k1"))[0], of(80.0), "a part beside");
     }
 }
+
+/// Asked for a few cells of a wide kept slice after a write, a query does not
+/// pay for all of it: bringing that up to date may take what the part asked
+/// for is of it. The slice is still brought up to date for who asks for it.
+#[test]
+fn a_few_cells_of_a_wide_slice_cost_no_more_than_their_part() {
+    let _one = serial();
+    const LOTS: usize = 3000;
+    const YEARS: usize = 20;
+    let made = |v: f64| {
+        let db = Db::open();
+        let mut ops = Vec::new();
+        dimension(&mut ops, "Lot", "Every Lot", &names("l", LOTS), 100);
+        dimension(&mut ops, "Year", "Every Year", &names("y", YEARS), 0);
+        before(&mut ops, "Year", "y", YEARS);
+        ops.push(Op::CreateDimension { name: "Entry".into() });
+        ops.extend(["in", "held"].map(|e| element("Entry", e, ElementType::Numeric)));
+        ops.push(cube("Yard", &["Lot", "Year", "Entry"]));
+        db.run(ops);
+        // (Not a sum over the years before, which is given in closed form.)
+        db.rules(
+            "Yard",
+            "['held'] = N: ['in'] + MAX(DB('Yard', !Lot, ATTRS('Year', !Year, 'Before'), 'held'), 0) * 0.99;",
+        );
+        put_in(&db, LOTS, 1.0);
+        put_in(&db, LOTS / 3, v);
+        db
+    };
+    fn put_in(db: &Db, lots: usize, v: f64) {
+        let cells = (1..=lots).map(|l| (vec![format!("l{l}"), "y1".into(), "in".into()], v + l as f64));
+        db.write_all("Yard", &cells.collect::<Vec<_>>());
+    }
+    let groups = |n: usize| (0..n).map(|g| format!("Every Lot {g}")).collect::<Vec<_>>();
+    let wide = cross(&[groups(LOTS / 100), names("y", YEARS), vec!["held".into()]]);
+    let few = cross(&[groups(1), names("y", 2), vec!["held".into()]]);
+    let db = made(1.0);
+    stats::take();
+    db.read("Yard", &wide);
+    let took = |s: &stats::Stats| work(s) + s.rule_leaves_computed;
+    let whole = took(&stats::take());
+    // (A third of the leaves change: less than bringing all of it up to date
+    // may take, and more than that for a few cells.)
+    put_in(&db, LOTS / 3, 2.0);
+    stats::take();
+    let got = db.read("Yard", &few);
+    let did = stats::take();
+    let new = made(2.0);
+    stats::take();
+    same(&got, &new.read("Yard", &few), "a few");
+    let afresh = took(&stats::take());
+    println!("all of it {whole} units, a few {} after a write, {afresh} afresh", took(&did));
+    assert_eq!((did.slices_contained, did.leaves_as_they_were), (0, 0), "all of the slice brought up to date");
+    assert!(took(&did) <= 2 * afresh, "{} units, {afresh} afresh, all {whole}", took(&did));
+    stats::take();
+    let got = db.read("Yard", &wide);
+    assert_eq!(stats::take().slices_updated, 1, "the slice is not tried any more");
+    same(&got, &new.read("Yard", &wide), "all of it");
+}

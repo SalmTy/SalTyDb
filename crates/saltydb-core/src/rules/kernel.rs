@@ -1296,7 +1296,7 @@ impl<'a> Kernel<'a> {
                     .map(|w| Some(Arc::new(w.iter().map(|(e, _)| e).collect::<FxHashSet<_>>())))
                     .collect();
                 let budget = t.budget.clone()?;
-                let then = Then { version, deps, leaves: None, budget };
+                let then = Then { version, deps, leaves: None, budget, more: false };
                 let moved = leaf_differences(t.model, t.cube, compiled, t.dims, &region, &then).ok()??.differences;
                 let mut sum = crate::value::Sum::default();
                 sum.add(now);

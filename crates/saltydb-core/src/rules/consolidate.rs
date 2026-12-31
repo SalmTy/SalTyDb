@@ -8,7 +8,9 @@ use crate::name::names_equal;
 mod rounds;
 pub(super) use rounds::*;
 mod upkeep;
-pub(super) use upkeep::{changes_between, leaf_differences, note_work, Budget, Flight, Then, IN_HAND, LATEST_LEAVES};
+pub(super) use upkeep::{
+    changes_between, leaf_differences, note_work, Budget, Flight, Metering, Then, IN_HAND, LATEST_LEAVES,
+};
 use upkeep::{gathered, kept_values, metered, updated_consolidation, with_spare, AskedFor, Found};
 pub(crate) use upkeep::{InHand, Upkeep};
 
@@ -292,9 +294,9 @@ pub(super) fn consolidate_many_inner(
         if let Some(slot) = slot.filter(|s| s.lock().entry.as_ref().is_some_and(|e| e.upkeep.tries().is_ok())) {
             let (version, deps) = (cube.read_version(), dependency_versions(model, cube, compiled));
             let asked = AskedFor { model, cube, compiled, dims, structure, stamp, version, deps: &deps };
-            match kept_values(&asked, &slot, targets, false)? {
+            match kept_values(&asked, &slot, targets, None)? {
                 Found::Values(values) => return Ok(values),
-                Found::Afresh(upkeep) => again = Some(upkeep),
+                Found::Afresh(upkeep) | Found::InVain(upkeep) => again = Some(upkeep),
             }
         }
     }
@@ -1222,20 +1224,27 @@ pub(super) fn consolidate_slice(
         (None, None)
     };
     let asked = AskedFor { model, cube, compiled, dims, structure, stamp, version, deps: &deps };
+    // (What was tried in vain for these cells: they are then worked out, not
+    // brought up to date one by one, too.)
+    let mut tried = tried;
     if let Some((slot, cells, mapping)) = wider {
         let all: Vec<&[ElementId]> = cells.iter().collect();
-        if let Found::Values(values) = kept_values(&asked, &slot, &all, true)? {
-            stats::bump(|s| s.slices_contained += 1);
-            return Ok(mapping.iter().map(|i| values[*i]).collect());
+        match kept_values(&asked, &slot, &all, Some(targets))? {
+            Found::Values(values) => {
+                stats::bump(|s| s.slices_contained += 1);
+                return Ok(mapping.iter().map(|i| values[*i]).collect());
+            }
+            Found::InVain(_) => tried = tried.or(Some(Upkeep::default())),
+            Found::Afresh(_) => {}
         }
     }
     let slot = cacheable(stamp).then(|| exact.unwrap_or_else(|| cube.slice_cache().lock().slot(targets, structure)));
     let upkeep = match (&slot, tried) {
         // (Tried a moment ago: see `SLICE_FIRST`.)
         (Some(_), Some(upkeep)) => upkeep,
-        (Some(slot), None) => match kept_values(&asked, slot, targets, false)? {
+        (Some(slot), None) => match kept_values(&asked, slot, targets, None)? {
             Found::Values(values) => return Ok(values),
-            Found::Afresh(upkeep) => match gathered(&asked, slot, targets)? {
+            Found::Afresh(upkeep) | Found::InVain(upkeep) => match gathered(&asked, slot, targets)? {
                 Some(values) => return Ok(values),
                 None => upkeep,
             },

@@ -42,6 +42,14 @@ pub(crate) struct Slice {
     pub combinations: u128,
 }
 
+/// Leaf combinations cells cover, summed over the cells.
+pub(crate) fn combinations<'a>(dims: &[Arc<Dimension>], cells: impl Iterator<Item = &'a [ElementId]>) -> u128 {
+    cells.fold(0, |all, c| {
+        let of = c.iter().zip(dims).fold(1u128, |n, (&e, d)| n.saturating_mul(d.leaf_weights(e).len() as u128));
+        all.saturating_add(of)
+    })
+}
+
 const NONE: u32 = u32::MAX;
 /// The largest grid of requested element combinations kept as a table.
 const GRID_LIMIT: usize = 1 << 22;
@@ -52,7 +60,6 @@ impl Slice {
         let mut elements: Vec<FxHashMap<ElementId, u32>> = vec![FxHashMap::default(); n];
         let mut by_key: FxHashMap<Box<[u32]>, usize> = FxHashMap::default();
         let mut repeats = Vec::new();
-        let mut combinations: u128 = 0;
         for (t, coords) in targets.iter().enumerate() {
             let key: Box<[u32]> = coords
                 .iter()
@@ -68,10 +75,8 @@ impl Slice {
                     by_key.insert(key, t);
                 }
             }
-            let c =
-                coords.iter().zip(dims).fold(1u128, |acc, (&e, d)| acc.saturating_mul(d.leaf_weights(e).len() as u128));
-            combinations = combinations.saturating_add(c);
         }
+        let combinations = combinations(dims, targets.iter().copied());
         let counts: Vec<u32> = elements.iter().map(|m| m.len() as u32).collect();
         let mut index = Vec::with_capacity(n);
         let mut entries = Vec::with_capacity(n);

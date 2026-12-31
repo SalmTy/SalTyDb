@@ -93,6 +93,9 @@ pub(super) fn nonzero_keys(
     // from the cells changed since, or kept for the next time.
     let mut versions = None;
     if delta {
+        if !doubting && !changes_reach(model, cube, compiled) {
+            return Ok(Some(Arc::new(KeySet::empty(dims.len()))));
+        }
         if let Some(hit) = DELTA.with(|d| d.borrow().as_ref().and_then(|d| d.sets.get(&busy).cloned())) {
             return Ok(hit);
         }
@@ -158,6 +161,8 @@ pub(super) fn nonzero_keys(
         }
     }
     let started = std::time::Instant::now();
+    // (What listing it takes, where it is kept to be brought up to date.)
+    let metering = versions.is_some().then(Metering::begin);
     let mut around: Vec<FrameKey> = Vec::new();
     let _seeds = SeenSeedsGuard(busy);
     // What re-entry answers: the cells the last round added.
@@ -282,6 +287,7 @@ pub(super) fn nonzero_keys(
     if !delta {
         note_work(set_units(cells));
     }
+    let units = metering.map_or(0, Metering::end);
     if delta {
         followed(cells);
         if !used_outer {
@@ -298,15 +304,18 @@ pub(super) fn nonzero_keys(
     if !used_outer && keep {
         if let (Some(now), Some(keys)) = (&versions, &out) {
             let mut latest = NZ_LATEST.write();
+            let slot = (key.cube, key.generation, key.region, dense);
+            let before = latest.get(&slot).map_or(Upkeep::default(), |l| l.upkeep);
             if latest.len() >= NZ_LATEST_ENTRIES {
                 latest.clear();
             }
             latest.insert(
-                (key.cube, key.generation, key.region, dense),
+                slot,
                 Latest {
                     versions: now.iter().map(|(c, v)| (c.instance() as usize, *v)).collect(),
                     keys: Arc::downgrade(keys),
                     stale: 0,
+                    upkeep: before.listed_again(units),
                 },
             );
         }
@@ -347,7 +356,7 @@ pub(super) fn nonzero_keys_uncached(
     if routed(|r| r.is_some_and(|r| !r.local(cube))) {
         return Ok(delta.then(|| KeySet::empty(dims.len())));
     }
-    if delta && !follows() {
+    if delta && !follows(compiled.is_some()) {
         return Ok(None);
     }
     let stored = if delta { added_keys(cube, region) } else { stored_keys(cube, dims, region) };
@@ -505,7 +514,8 @@ pub(super) mod expand_tests {
     #[test]
     fn what_is_kept_about_a_dropped_cube_is_let_go() {
         let (gone, stays) = (usize::MAX - 71, usize::MAX - 72);
-        let latest = || Latest { versions: Vec::new(), keys: std::sync::Weak::new(), stale: 0 };
+        let latest =
+            || Latest { versions: Vec::new(), keys: std::sync::Weak::new(), stale: 0, upkeep: Upkeep::default() };
         NZ_LATEST.write().insert((gone, 1, 1, true), latest());
         NZ_LATEST.write().insert((stays, 1, 1, true), latest());
         cube_dropped(gone as u64);
@@ -545,7 +555,8 @@ pub(super) mod expand_tests {
         .unwrap();
         let cube = db.model().cube("Soundings").unwrap().instance() as usize;
         let other = usize::MAX - 73;
-        let latest = || Latest { versions: Vec::new(), keys: std::sync::Weak::new(), stale: 0 };
+        let latest =
+            || Latest { versions: Vec::new(), keys: std::sync::Weak::new(), stale: 0, upkeep: Upkeep::default() };
         NZ_LATEST.write().insert((cube, 1, 1, true), latest());
         NZ_LATEST.write().insert((other, 1, 1, true), latest());
         let held = |cube: usize| NZ_LATEST.read().contains_key(&(cube, 1, 1, true));
