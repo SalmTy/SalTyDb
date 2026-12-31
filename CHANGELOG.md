@@ -4,7 +4,7 @@ What changed in each release, newest first. A release's section here is the text
 release notes on GitHub (`tools/release.ps1` publishes it). What each milestone brought before
 the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 
-## Unreleased
+## 0.9.0-beta.28
 
 **Upgrade for these faults of 0.9.0-beta.27 and earlier versions**, each told under its heading below:
 
@@ -306,6 +306,7 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 - Grids with calculated members are worked out the same way for a user from whom cells of the cube are hidden as for everybody else, in blocks, each cell the formulas read asked about once; they were worked out one cell at a time for such a user, each asked about for every formula that read it (200,000 calculated cells of 20,000 rows, a third of them hidden: 770 ms, now 50; 23 for an administrator).
 - Users and groups: the memberships (`}ClientGroups`) are gone through once for a listing of users with their groups, of groups with their users, of a group's users and for the access review, instead of once for every user and, of groups with their users, for every user of every group: with 5,000 users in a group each, `Groups?$expand=Users` took 0.7 s a group, about an hour for all of them. A request with an application token or a provider's, and the first request of every session after a membership changed, look the user up in what is kept with the cube, from the second after a change on; each went through all of them. A membership given or taken away counts at the next request as before.
 - Element and cell security: the stored rights of a security cube are kept with it by group, for the users of every group. Each request that asked about many elements went through the rights of all groups, and so did, for cells, all but the last 32 sets of groups the whole server had asked for: with 500 users in groups of their own, a grid of secured cells each went through 35 million rights and now goes through 140,000, once after a right was written; a listing of 20,000 secured elements takes about a fifth to a third less time, whether users have a group each, share a few, or are in thirty of forty groups. A user in two to four groups of 50,000 cell rights each is asked about a million cells in about as long as one in a single such group, or less. A right written between any two requests costs no more than before. What is kept by group follows the rights stored and not the number of users: 8 bytes a right where users have a group each, 17 where they share ten, 20 where all are in one group with 216,000 rights on cells. Where users are in many groups with rights, or in several with many, what each different set of such groups has is kept as well (71 bytes a right with ten sets of thirty groups): that grows with the number of sets, up to thirty-two times the rights stored. All of it counts against `Server.CacheMemoryMb` (the tables of cell rights did not).
+- **Slower in one case:** queries over totals of a cube that others write to all the time wait for the one that brings those totals up to date. Measured over HTTP on 12 processors, the slowest hundredth of them takes 2.8 ms where it took 4.6 with four clients, 4.8 for 6.5 with eight, and 26 for 10 with twelve; the middle one takes as long as before.
 
 ### Less memory
 

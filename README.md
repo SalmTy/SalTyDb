@@ -184,8 +184,8 @@ Why it is faster:
 
 Every figure above comes from tests in this repository or from the measurement tools beside it;
 timings are wall-clock on a 6-core laptop and vary by 25–30% from run to run. The performance
-baseline (`tools/perf`) re-runs 75 measurement tests, tracks 2,027 figures and fails a change
-that does more than 10% more work on any of its 748 work counters.
+baseline (`tools/perf`) re-runs 85 measurement tests, tracks 3,576 figures and fails a change
+that does more than 10% more work on any of its 1,727 work counters.
 
 ## TM1 and SalTyDB
 
@@ -326,9 +326,9 @@ taken on the terms in [CONTRIBUTING.md](CONTRIBUTING.md), which keep both licens
 
 ## Tested with client programs
 
-0.9.0-beta.27 was run with these client products before it came out: TM1py, mdxpy,
-RushTI and bedrock on 2026-12-24, Arc and TM1py's own test suite with an earlier state of it on
-2026-12-22 (0.9.0-beta.26 and earlier do not have the setting below). Each row says what was run, not
+0.9.0-beta.28 was run with these client products before it came out: TM1py, mdxpy,
+RushTI and bedrock on 2026-12-31. Arc and TM1py's own test suite were run with a state before
+0.9.0-beta.27 on 2026-12-22 (0.9.0-beta.26 and earlier do not have the setting below). Each row says what was run, not
 more: "tested with" is not "certified" or "supported by", and a product that has no row
 was not run. [docs/clients.md](docs/clients.md) has the details and everything that does not work.
 
