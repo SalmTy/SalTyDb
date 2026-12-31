@@ -61,6 +61,23 @@ curl http://127.0.0.1:8080/api/v1/Cubes
 The Windows server is not yet code-signed, so SmartScreen may name an unknown publisher the first
 time it runs; unblock the archive (its Properties, or `Unblock-File`) before unpacking.
 
+### A full-stack example
+
+[SalTyDbSites](https://github.com/SalmTy/SalTyDbSites) is a complete planning website on SalTyDB that
+runs on your own machine: the database, a web server and the pages in the browser, with a worked
+example model, demonstration data and demonstration users to sign in as. With
+[Deno](https://deno.com) installed, on Windows or Linux:
+
+```bash
+git clone https://github.com/SalmTy/SalTyDbSites.git
+cd SalTyDbSites
+deno task setup    # installs the packages and gets the SalTyDB server
+deno task start    # builds the example's database and serves http://127.0.0.1:8000
+```
+
+Start there to see what an application on SalTyDB looks like, or copy its template for a model of
+your own.
+
 ### Ways to install
 
 | Method | Needs | How |
