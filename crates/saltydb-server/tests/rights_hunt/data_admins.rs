@@ -445,3 +445,95 @@ fn what_the_barrier_does_not_close_is_as_documented() {
         assert!(log.iter().any(|(user, object, _)| user == "sa" && object == "mole"), "{log:?}");
     }
 }
+
+/// Nor is a process with `HasSecurityAccess`, which does what its author
+/// wrote: a security administrator gives a group of theirs the right to run
+/// it, or a chore of it, with `Security.SecurityCubesByRights` or without.
+#[test]
+fn a_process_with_security_access_does_what_its_author_wrote_for_whom_a_security_administrator_lets_run_it() {
+    for by_rights in [true, false] {
+        let s = started_with(|d| d.security.security_cubes_by_rights = by_rights);
+        for (user, groups) in [("sa", "SecurityAdmin"), ("da", "DataAdmin")] {
+            s.user(user, &[groups]);
+        }
+        let adds = json!({ "Name": "adds", "HasSecurityAccess": true,
+            "PrologProcedure": "AssignClientToGroup(pUser, pGroup);",
+            "Parameters": [{ "Name": "pUser", "Value": "u1" }, { "Name": "pGroup", "Value": "DataAdmin" }] });
+        let sets = json!({ "Name": "sets", "HasSecurityAccess": true,
+            "PrologProcedure": "AssignClientPassword('da', 'known');" });
+        for process in [adds, sets] {
+            s.admin("POST", "Processes", process);
+        }
+        s.admin(
+            "POST",
+            "Chores",
+            json!({ "Name": "nightly", "StartTime": "2030-01-01T00:00:00Z", "Active": false,
+            "Frequency": "P01DT00H00M00S", "Tasks": [{ "Step": 0, "Process@odata.bind": "Processes('adds')" }] }),
+        );
+        s.rights("}ProcessSecurity", "G1", "");
+        s.rights("}ChoreSecurity", "G1", "");
+        let run = |process: &str, user: &str, group: &str| {
+            let with =
+                json!({ "Parameters": [{ "Name": "pUser", "Value": user }, { "Name": "pGroup", "Value": group }] });
+            let with = if process == "adds" { with } else { json!({}) };
+            s.by("sa", "POST", &act(&format!("Processes('{process}')"), "Execute"), with)
+        };
+        assert!(run("adds", "sa", "DataAdmin").status >= 400);
+        // The right is the security administrator's own to give.
+        s.group("Runs");
+        s.by("sa", "PATCH", "Users('sa')", in_groups(&["SecurityAdmin", "Runs"])).ok();
+        for process in ["adds", "sets"] {
+            s.write("sa", "}ProcessSecurity", &[process, "Runs"], "READ").ok();
+        }
+        s.write("sa", "}ChoreSecurity", &["nightly", "Runs"], "READ").ok();
+        s.by("sa", "POST", &act("Chores('nightly')", "Execute"), json!({})).ok();
+        assert_eq!(groups_of(&s, "u1"), ["DataAdmin", "G1"]);
+        run("sets", "", "").ok();
+        s.sign_in("da", "known").ok();
+        run("adds", "sa", "ADMIN").ok();
+        assert_eq!(groups_of(&s, "sa"), ["ADMIN", "Runs", "SecurityAdmin"]);
+        // (The audit log says who gave the right.)
+        let log = s.audited("db");
+        assert!(log.iter().any(|(user, object, _)| user == "sa" && object == "}ProcessSecurity"), "{log:?}");
+    }
+}
+
+/// Nor is a database that takes this one's users: a user a security
+/// administrator makes here is the data administrator of the name there.
+/// Not so of a database that does not take them.
+#[test]
+fn a_database_that_takes_these_users_takes_those_a_security_administrator_makes() {
+    for trusted in [true, false] {
+        let s = Server::start(&["db", "b"], |d| {
+            if d.name == "b" && trusted {
+                d.security.trust_users_of = vec!["db".into()];
+            }
+        });
+        s.dim_at("Admin@b", "A", "a", "");
+        s.dim_at("Admin@b", "M", "v", "");
+        s.cube_at("Admin@b", "Pay", &["A", "M"]);
+        s.put_at("Admin@b", "Pay", &["a", "v"], 77);
+        s.group_at("Admin@b", "G1");
+        s.rights_at("Admin@b", "}CubeSecurity", "G1", "Pay:NONE");
+        s.user("dora@b", &["DataAdmin"]);
+        s.user("boss@b", &["ADMIN"]);
+        s.user("sa", &["SecurityAdmin"]);
+        for user in ["dora", "boss"] {
+            s.by("sa", "POST", "Users", json!({ "Name": user, "Password": "known" })).ok();
+        }
+        let (dora, boss) = (s.session("dora", "known"), s.session("boss", "known"));
+        let q = "SELECT {[M].[M].[v]} ON 0 FROM [b].[Pay] WHERE ([A].[A].[a])";
+        let ask = |who: &str| s.with(who, "POST", "ExecuteMDX?$expand=Cells($select=Value)", json!({ "MDX": q }));
+        let r = ask(&dora);
+        if !trusted {
+            r.refused(400, "65").silent_of("77");
+            ask(&boss).refused(400, "65").silent_of("77");
+            continue;
+        }
+        assert_eq!(ask(&boss).ok().body["Cells"][0]["Value"], 77);
+        assert_eq!(r.ok().body["Cells"][0]["Value"], 77);
+        let at = format!("Cellsets('{}')/Cells", r.body["ID"].as_str().unwrap());
+        s.with(&dora, "PATCH", &at, json!([{ "Ordinal": 0, "Value": 78 }])).ok();
+        assert_eq!(s.cell_of("Admin@b", "Pay", &[("A", "a"), ("M", "v")]), 78);
+    }
+}

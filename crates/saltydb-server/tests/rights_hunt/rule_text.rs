@@ -228,6 +228,21 @@ fn a_trace_leaves_the_statements_out() {
     }
 }
 
+/// Of a cell hidden from the user a trace says that a rule gives it, no
+/// value, and the statement only where readers are shown the rules.
+#[test]
+fn a_trace_of_a_hidden_cell_has_its_type_and_the_statement_by_the_setting() {
+    for open in [false, true] {
+        let s = ruled(open);
+        s.cells("G1", &[("a", "w", "NONE")]);
+        let r = s.by("u1", "POST", &act("Cubes('C')", "TraceCellCalculation"), json!({ "Tuple": ["a", "w"] }));
+        let b = &r.ok().body;
+        assert_eq!((&b["Type"], &b["Value"]), (&json!("Rule"), &json!("")), "{}", r.text);
+        assert_eq!(b["Statements"].as_array().unwrap().len(), usize::from(open), "{}", r.text);
+        assert_eq!(r.text.contains("770077"), open, "{}", r.text);
+    }
+}
+
 /// What is wrong with a cube's rules quotes them: a reader is told where,
 /// not what.
 #[test]
