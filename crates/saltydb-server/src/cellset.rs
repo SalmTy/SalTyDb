@@ -263,9 +263,10 @@ impl Cellset {
                 let ruled = rules.as_ref().map(|rules| self.ruled(rules, &address)).transpose()?;
                 let mut cells = self.cells.write();
                 let before = cells.bytes();
-                if let Some((rules, ruled)) = rules.zip(ruled) {
+                // (Whoever reads: a cell a rule leaves its value is an
+                // input to a reader who may not write it, too.)
+                if let Some(ruled) = ruled {
                     cells.set_ruled(&ruled);
-                    cells.mark_rule_derived_where(|coords| address.holds(coords) && rules.covers(coords));
                 }
                 self.bytes.fetch_add(cells.bytes().saturating_sub(before), Ordering::Relaxed);
                 self.rules_pending.store(false, Ordering::Release);

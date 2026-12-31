@@ -729,14 +729,6 @@ pub(crate) fn apply_cell_security(
         restrict_writes(model, cube, &mut result.cells, &crate::rest::principal(), |_| true);
     }
     hide_cells(model, cube, &mut result.cells);
-    // A cell the caller may not write that a rule leaves its value (`STET`)
-    // shows as a rule's (where the rule flags were worked out with the
-    // cells; otherwise as they are: see `Cellset::complete_flags`).
-    if writes && !result.flags_pending {
-        if let Ok(Some(rules)) = saltydb_core::mdx::RuleFlags::new(model, cube) {
-            rules.mark_read_only(&mut result.cells);
-        }
-    }
 }
 
 /// The cells the caller may not read show no value (cell security, and a

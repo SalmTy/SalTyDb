@@ -806,15 +806,14 @@ fn cells_changed_in_the_sandbox_read_are_marked() {
     check_in(&s, "u", "usb", &want);
 }
 
-/// A cell a rule leaves its value (`STET`) shows as a rule's to a reader
-/// who may not write it, as on the reference server: `RuleDerived` true
-/// and 268435717 (read-only and a rule's), where a reader who may write it
-/// sees a plain cell (its list too). Through a listing (the rule flags
-/// worked out after the query), the query's answer (with it) and
-/// `$filter`, for the user (a row of `READ` elements) and the
+/// A cell a rule leaves its value (`STET`) is an input to a reader who may
+/// not write it too: `RuleDerived` false and 268435713 (read-only), where a
+/// reader who may write it sees a plain cell (its list too). Through a
+/// listing (the rule flags worked out after the query), the query's answer
+/// (with it) and `$filter`, for the user (a row of `READ` elements) and the
 /// administrator under a lock of the cube.
 #[test]
-fn a_read_only_cell_a_rule_leaves_its_value_shows_as_a_rules() {
+fn a_read_only_cell_a_rule_leaves_its_value_shows_as_an_input() {
     let s = model();
     admin(
         &s,
@@ -856,7 +855,7 @@ fn a_read_only_cell_a_rule_leaves_its_value_shows_as_a_rules() {
     m7(&mut admin_want, LIST);
     read("Admin", &admin_want);
     let mut user_want = user_expected();
-    m7(&mut user_want, READ_RULE);
+    m7(&mut user_want, READ);
     read("u", &user_want);
     admin(&s, "POST", &format!("Cubes('Q')/{SCHEMA_ALIAS}.Lock"), json!({}));
     let locked: Vec<u64> = admin_want
@@ -867,8 +866,7 @@ fn a_read_only_cell_a_rule_leaves_its_value_shows_as_a_rules() {
             u => 0x1000_0001 | (u & 0xF00),
         })
         .collect();
-    let mut locked = locked;
-    locked[at(1, "m7")] = READ_RULE;
+    assert_eq!(locked[at(1, "m7")], READ);
     read("Admin", &locked);
 }
 
@@ -1007,4 +1005,159 @@ fn the_cells_changed_in_a_sandbox_are_marked_by_the_first_reader_as_of_the_query
     for (k, w) in want.iter().enumerate().filter(|(_, w)| **w & 0x1000_0000 == 0) {
         assert_eq!(marked[k], w & CHANGED != 0, "cell {k} after the cube was deleted");
     }
+}
+
+/// What gives a cell its value is the same to everybody who sees it: the
+/// administrator's `RuleDerived` and rule's bit of `Updateable` are those of
+/// every other reader, whatever they may write. Rules that leave cells to
+/// what is stored by their area (`STET`), by a condition over a cell, or that
+/// pass every one on (`CONTINUE`), of leaves, consolidations and text; readers
+/// with `READ` of the cube, an element or a cell, all rights, and nobody's
+/// under a lock and a reservation; through a listing, the streamed writer,
+/// the query's answer, `$filter` and a sandbox. A hidden cell is told as
+/// before: read-only, with no value.
+#[test]
+fn what_gives_a_cell_its_value_is_the_same_to_every_reader() {
+    let s = serve_secured();
+    let ok = |method: &str, path: &str, body: Value| admin(&s, method, path, body);
+    let figures = ["plain", "area", "cond", "pass", "leaf", "any", "above", "twice", "note", "said", "kept"];
+    ok("POST", "Dimensions", dimension("Quay", "q1 q2 q3 qT:C", "qT>q1 qT>q2 qT>q3"));
+    let kinds: Vec<String> = figures
+        .iter()
+        .map(|f| if ["note", "said", "kept"].contains(f) { format!("{f}:S") } else { f.to_string() })
+        .collect();
+    ok("POST", "Dimensions", dimension("Load", &kinds.join(" "), ""));
+    ok("POST", "Cubes", cube("Berths", &["Quay", "Load"]));
+    let ti = |prolog: &str| {
+        let r = ok("POST", "ExecuteProcessWithReturn", json!({ "Process": { "PrologProcedure": prolog } }));
+        assert_eq!(r.body["ProcessExecuteStatusCode"], "CompletedSuccessfully", "{prolog}: {}", r.text);
+    };
+    let mut cells = String::new();
+    for (q, v) in [("q1", 5), ("q2", 0), ("q3", 7)] {
+        for f in ["plain", "area", "cond", "pass", "leaf", "above", "twice"] {
+            let v = if f == "plain" { v } else { v + 1 };
+            cells.push_str(&format!("CellPutN({v}, 'Berths', '{q}', '{f}');\n"));
+        }
+        cells.push_str(&format!("CellPutS('n', 'Berths', '{q}', 'note');\nCellPutS('k', 'Berths', '{q}', 'kept');\n"));
+    }
+    ti(&cells);
+    let rules = "['q1','area'] = N: STET;\n['area'] = N: 3;\n['cond'] = N: IF(['plain'] > 0, STET, 4);\n\
+                 ['pass'] = N: CONTINUE;\n['leaf'] = N: 1;\n['any'] = 2;\n['above'] = C: 9;\n\
+                 ['twice'] = N: IF(['plain'] > 6, CONTINUE, STET);\n['twice'] = N: 8;\n\
+                 ['note'] = S: STET;\n['said'] = S: 'ruled';\n['kept'] = S: IF(['plain'] > 0, STET, 'ruled');";
+    ok("PATCH", "Cubes('Berths')", json!({ "Rules": rules }));
+    for g in ["Writers", "Lookers", "Gated", "Spotted", "Blind"] {
+        ok("POST", "Groups", json!({ "Name": g }));
+    }
+    for (u, g) in [("wr", "Writers"), ("lk", "Lookers"), ("gt", "Gated"), ("sp", "Spotted"), ("bl", "Blind")] {
+        add_user(&s, u, &[g]);
+    }
+    ok("POST", "Cubes", cube("}CubeSecurity", &["}Cubes", "}Groups"]));
+    ok("POST", "Cubes", cube("}ElementSecurity_Quay", &["Quay", "}Groups"]));
+    ok("POST", "Cubes", cube("}CellSecurity_Berths", &["Quay", "Load", "}Groups"]));
+    let mut rights = String::new();
+    for g in ["Writers", "Lookers", "Gated", "Spotted", "Blind"] {
+        let level = |only: &str| if g == only { "READ" } else { "WRITE" };
+        rights.push_str(&format!("CellPutS('{}', '}}CubeSecurity', 'Berths', '{g}');\n", level("Lookers")));
+        for q in ["q1", "q2", "q3", "qT"] {
+            rights.push_str(&format!("CellPutS('{}', '}}ElementSecurity_Quay', '{q}', '{g}');\n", level("Gated")));
+            for f in figures {
+                let level = if g == "Blind" && q == "q1" { "NONE" } else { level("Spotted") };
+                rights.push_str(&format!("CellPutS('{level}', '}}CellSecurity_Berths', '{q}', '{f}', '{g}');\n"));
+            }
+        }
+    }
+    ti(&rights);
+    let columns: Vec<String> = figures.iter().map(|f| format!("[Load].[Load].[{f}]")).collect();
+    let mdx = format!(
+        "SELECT {{{}}} ON 0, {{[Quay].[Quay].[q1], [Quay].[Quay].[q2], [Quay].[Quay].[q3], [Quay].[Quay].[qT]}} ON 1 \
+         FROM [Berths]",
+        columns.join(", ")
+    );
+    // Per road: whether a rule gives each cell, by `RuleDerived` and by
+    // `Updateable`, which agree; and `Updateable` as it is.
+    let seen = |who: &str, sandbox: &str| -> Vec<(&'static str, Vec<bool>, Vec<u64>)> {
+        let select = "$select=Ordinal,Updateable,RuleDerived";
+        let q = if sandbox.is_empty() { String::new() } else { format!("&!sandbox={sandbox}") };
+        // (Signed in once: a password takes its time.)
+        let cookie = tags::session(&s, who);
+        let read = |path: &str| {
+            let r = s.send("GET", path, &[("Cookie", &cookie)], &Value::Null);
+            assert_eq!(r.status, 200, "{path}: {}", r.text);
+            r.body
+        };
+        let made = |expand: &str| {
+            let r = s.send("POST", expand, &[("Cookie", &cookie)], &json!({ "MDX": mdx }));
+            assert_eq!(r.status, 201, "{who}: {}", r.text);
+            r.body
+        };
+        let id = || made(&format!("ExecuteMDX?$select=ID{q}"))["ID"].as_str().unwrap().to_string();
+        let last = figures.len() * 4 - 1;
+        let listing = read(&format!("Cellsets('{}')/Cells?{select}{q}", id()))["value"].clone();
+        let part = format!("{SCHEMA_ALIAS}.GetPartition(Begin=0,End={last})");
+        let streamed = read(&format!("Cellsets('{}')/{part}?{select}{q}", id()))["value"].clone();
+        let answer = made(&format!("ExecuteMDX?$expand=Cells({select}){q}"))["Cells"].clone();
+        let roads = [("listing", listing), ("streamed", streamed), ("answer", answer)].map(|(road, cells)| {
+            let cells = cells.as_array().unwrap();
+            assert_eq!(cells.len(), last + 1, "{who}: {road}");
+            let bits: Vec<u64> = cells.iter().map(|c| c["Updateable"].as_u64().unwrap()).collect();
+            let ruled: Vec<bool> = cells.iter().map(|c| c["RuleDerived"].as_bool().unwrap()).collect();
+            assert_eq!(
+                ruled,
+                bits.iter().map(|b| b & 0x04 != 0).collect::<Vec<_>>(),
+                "{who}: {road}: the two disagree"
+            );
+            (road, ruled, bits)
+        });
+        let found = read(&format!("Cellsets('{}')/Cells?$filter=RuleDerived&$select=Ordinal{q}", id()));
+        let found: Vec<u64> =
+            found["value"].as_array().unwrap().iter().map(|c| c["Ordinal"].as_u64().unwrap()).collect();
+        let ruled = (0..=last as u64).map(|i| found.contains(&i)).collect();
+        roads.into_iter().chain([("filter", ruled, Vec::new())]).collect()
+    };
+    let (yes, no) = (true, false);
+    //          plain area cond pass leaf any above twice note said kept
+    let want = [
+        [no, no, no, no, yes, yes, no, no, no, yes, no],
+        [no, yes, yes, no, yes, yes, no, no, no, yes, yes],
+        [no, yes, no, no, yes, yes, no, yes, no, yes, no],
+        [no, no, no, no, no, yes, yes, no, no, yes, no],
+    ]
+    .concat();
+    let readers = ["Admin", "wr", "lk", "gt", "sp", "bl"];
+    let all = |state: &str, sandbox: &str| {
+        for who in readers.into_iter().filter(|w| sandbox.is_empty() || *w == "Admin" || *w == "wr") {
+            for (road, ruled, bits) in seen(who, sandbox) {
+                for i in 0..want.len() {
+                    let cell =
+                        format!("{who}, {road}, {state}: q{} {}", i / figures.len() + 1, figures[i % figures.len()]);
+                    if who == "bl" && i < figures.len() {
+                        // (Hidden: read-only, whatever gives it.)
+                        assert!(bits.is_empty() || bits[i] & 0x1000_0003 == 0x1000_0001, "{cell}");
+                        continue;
+                    }
+                    assert_eq!(ruled[i], want[i], "{cell}");
+                    // (Who may not write reads the write bits alone otherwise.)
+                    let read_only = matches!(who, "lk" | "gt" | "sp") || state == "locked";
+                    if !bits.is_empty() && read_only {
+                        assert_eq!(bits[i], if want[i] { READ_RULE } else { READ }, "{cell}");
+                    }
+                }
+            }
+        }
+    };
+    all("as it is", "");
+    for who in ["Admin", "wr"] {
+        let body = json!({ "Name": "sb", "IncludeInSandboxDimension": false });
+        let made = s.send("POST", "Sandboxes", &[("Authorization", &auth(who))], &body);
+        assert!(made.status < 300, "{}", made.text);
+    }
+    all("through a sandbox", "sb");
+    ti("SecurityOverlayCreateGlobalDefault('Berths', '1:0');\nSecurityOverlayGlobalLockCell(1, 'Berths', 'q2');");
+    all("under an overlay", "");
+    ti("CellPutS('ALLOWED', '}CubeProperties', 'Berths', 'DATARESERVATIONMODE');\n\
+        CubeDataReservationAcquire('Berths', 'Admin', 0, 'q1|area');");
+    all("reserved", "");
+    ok("POST", &format!("Cubes('Berths')/{SCHEMA_ALIAS}.Lock"), json!({}));
+    all("locked", "");
 }

@@ -92,7 +92,9 @@ checkpointed and replicated like other model changes.
   the last of them, as in TM1; an area that does is refused.
 * Cells calculated by a rule cannot be written (code `147`; string rule cells code `285`).
   Cells where the rule yields `STET` can.
-* Cellsets report `RuleDerived: true` and `Updateable: 268435716` for rule cells.
+* Cellsets report `RuleDerived: true` and `Updateable: 268435716` for rule cells
+  (268435717 to a reader who may not write there). A cell where the rule yields `STET` is an
+  input to every reader: `RuleDerived: false`, read-only (268435713) where they may not write.
 
 Operators: `+ - * / \ ^` (in a row to the left: `2 ^ 3 ^ 2` is 64), `|` (concatenation), comparisons `= <> < > <= >=` and string forms
 `@= @<> @< @> @<= @>=`, logic `&` (and), `%` (or), `~` (not). Functions: `IF`, `DB`, `ATTRS`,
