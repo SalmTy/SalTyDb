@@ -471,9 +471,9 @@ pub(super) fn kept_values(
         let back = earlier(version, deps, (e.version, &e.deps));
         if updating && !back && here.updating.is_none() {
             stats::bump(|s| s.slices_waited += 1);
-            let _waiting = crate::cancel::waiting_for(|| {
-                format!("totals of '{}' another query is bringing up to date", cube.name())
-            });
+            // (Not of which cube: a user reads this of their own work, and it
+            // may be one hidden from them that another cube's rules read.)
+            let _waiting = crate::cancel::waiting_for(|| "totals another query is bringing up to date".into());
             while state.updating {
                 slot.wait(&mut state);
                 crate::cancel::check()?;

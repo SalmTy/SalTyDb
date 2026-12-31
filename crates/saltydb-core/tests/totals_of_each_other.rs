@@ -448,7 +448,10 @@ fn readers_wait_for_the_one_who_brings_totals_up_to_date_until_cancelled() {
                 (got, std::time::Instant::now())
             });
             std::thread::sleep(Duration::from_millis(150));
-            assert!(token.waiting().is_some_and(|(what, _)| what.contains("Stand")), "it says what it waits for");
+            // (Without the cube's name: the waiting user may have no right to
+            // it, where the rules of a cube they read lead there.)
+            let waits = token.waiting().map(|(what, _)| what);
+            assert_eq!(waits.as_deref(), Some("totals another query is bringing up to date"));
             let cancelled = std::time::Instant::now();
             token.cancel();
             let (got, stopped) = third.join().unwrap();
