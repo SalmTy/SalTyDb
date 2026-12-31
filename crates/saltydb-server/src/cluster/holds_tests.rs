@@ -415,3 +415,110 @@ fn a_side_without_the_catalogs_majority_takes_no_write_over_undecided_cells() {
 fn holds(node: &Node, cube: &str, value: f64) -> bool {
     cell(node, "P", cube) == Some(CellValue::Number(value))
 }
+
+/// A write that waits at a shard's leader for the cube's owner is made in the
+/// lead it was checked in, or not at all. Here that node loses the lead while
+/// the write waits, the cube is moved to another shard, which this node's
+/// catalog does not have yet, and it wins the lead again: nothing is settled in
+/// this term. The write is sent on, and lands where the cube is. (It went into
+/// the log of the shard by what had been settled in the term before. That the
+/// cube was closed there by the move is all that kept it from being taken: it
+/// was answered with an error, and after 15 s as one that may have been made
+/// where the catalog did not come.)
+#[test]
+fn a_write_checked_in_one_lead_is_not_made_in_the_next() {
+    let (_nodes, all) = cluster_of(&["a", "b", "c"], 2, &["P"]);
+    let refs: Vec<&Node> = all.iter().collect();
+    let (a, b, c) = (refs[0], refs[1], refs[2]);
+    // (Shard 0 is on nodes a and b.)
+    let k = (0..3).map(|k| format!("K{k}")).find(|k| shard_of(a, k) == 0).unwrap();
+    write(a, "P", &k, 10.0);
+    lead(&refs, c, None);
+    lead(&refs, a, Some(0));
+    let (ca, on_a) = (cluster(a).clone(), a.get("P").unwrap().clone());
+    let term = || ca.raft("P", Some(0)).unwrap().metrics().borrow_watched().current_term;
+    wait_long("settled", || ca.settle_shard("P", 0, Duration::from_secs(1)).is_ok(), || said(&refs));
+    let first = term();
+    // A transaction of node c owns the cube there.
+    let owner = (cluster(c).me() << 48) + 77;
+    on_a.own_cube(on_a.model().cube(&k).unwrap(), owner, Duration::ZERO, None).unwrap();
+    let late = std::thread::scope(|s| {
+        let cells = vec![saltydb_core::CellWrite { coords: vec![0, 0], value: CellValue::Number(20.0) }];
+        let ops = vec![Op::WriteCells { cube: k.clone(), cells }];
+        let late = s.spawn(|| ca.write_local(&on_a, Some(0), ops, &saltydb_core::Holder::default()));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!late.is_finished(), "it does not wait for the owner");
+        ca.hold_catalog(true);
+        lead(&refs, b, Some(0));
+        b.get("P").unwrap().release_owners_of_node(0, cluster(c).me());
+        again(|| b.get("P").unwrap().move_cube(&k, 1));
+        lead(&refs, a, Some(0));
+        assert!(!late.is_finished() && term() > first && shard_of(a, &k) == 0, "not the order this is about");
+        on_a.release_cube(on_a.model().cube(&k).unwrap(), owner);
+        std::thread::sleep(Duration::from_millis(500));
+        ca.hold_catalog(false);
+        late.join().unwrap()
+    });
+    match late {
+        Ok(Msg::NotLeader { .. }) | Err(Error::Cluster { sent: false, .. }) => {}
+        other => panic!("taken into the log: {:?}", other.map(|m| m.kind())),
+    }
+    // It is sent again, as whoever routes it does, and lands where the cube is.
+    wait_long("the move known", || shard_of(a, &k) == 1, || said(&refs));
+    let read = |n: &Node| {
+        let db = n.get("P").unwrap();
+        again(|| db.read_one(&db.model(), db.model().cube(&k)?, &[0, 0]))
+    };
+    assert_eq!(read(b), CellValue::Number(10.0));
+    write(a, "P", &k, 20.0);
+    // (At once through the node it was written at; another's copy answers with
+    // what it has heard of.)
+    assert_eq!(read(a), CellValue::Number(20.0));
+    wait_long("it at every node", || refs.iter().all(|n| read(n) == CellValue::Number(20.0)), || said(&refs));
+    drop((on_a, ca));
+    all.into_iter().for_each(stopped);
+}
+
+/// The writes that wait for a shard's group are put into one entry only where
+/// they were checked in the same lead: one of another lead is made in none,
+/// whichever comes first.
+#[test]
+fn writes_checked_in_two_leads_make_no_entry_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let (registry, cluster, db) = one_node_with_a_cube(dir.path());
+    let raft = cluster.raft("P", Some(0)).unwrap();
+    let lead = cluster.settle_shard("P", 0, Duration::from_secs(5)).unwrap().expect("it leads");
+    let gone = crate::raft::leader(lead.term - 1, lead.node_id);
+    let created = db.model().cube("K").unwrap().created_ms();
+    let change = |value: f64| {
+        let cells = vec![saltydb_core::CellWrite { coords: vec![0, 0], value: CellValue::Number(value) }];
+        let made_on =
+            saltydb_core::ShardWrite { catalog_lsn: db.last_lsn(), incarnations: vec![("K".into(), created)] };
+        let ops = vec![Op::WriteCells { cube: "K".into(), cells }];
+        Change { timestamp_us: 1, ops, shard: Some(made_on), user: None }
+    };
+    let mut last = 0.0;
+    for leads in [[lead, gone, lead], [gone, lead, gone], [gone, gone, lead]] {
+        // (All there before the proposer looks.)
+        let (to, waiting) = tokio::sync::mpsc::unbounded_channel();
+        let mut answers = Vec::new();
+        for of in leads {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            last += 1.0;
+            assert!(to.send(((raft.clone(), Some(of)), change(last), tx)).is_ok());
+            answers.push((of, last, rx));
+        }
+        drop(to);
+        cluster.run(proposer(waiting)).unwrap();
+        let mut made = None;
+        for (of, value, rx) in answers {
+            match rx.recv().unwrap() {
+                Proposed::Reply(r) if of == lead => made = r.error.is_none().then_some(value),
+                Proposed::NotLeader(_) if of == gone => {}
+                _ => panic!("{of:?} of {leads:?}"),
+            }
+        }
+        assert_eq!(db.read_cell("K", &["x".into(), "x".into()]).unwrap(), CellValue::Number(made.unwrap()));
+    }
+    drop(registry);
+}

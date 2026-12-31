@@ -47,25 +47,29 @@ impl Cluster {
 
     /// See `Remote::settle_owners`: the nodes asked once, and the catalog
     /// waited for `most` at most. An error where the shard is not settled:
-    /// nothing is done yet, and it can be asked again.
-    pub(super) fn settle_shard(&self, database: &str, shard: u32, most: Duration) -> Result<()> {
-        let Some(raft) = self.raft(database, Some(shard)) else { return Ok(()) };
+    /// nothing is done yet, and it can be asked again. Answered with the lead
+    /// it is settled for, and with none where this node does not lead the
+    /// shard: what is written goes by that lead (see `propose`), as in a later
+    /// term of this node's nothing is settled again.
+    pub(super) fn settle_shard(&self, database: &str, shard: u32, most: Duration) -> Result<Option<Lead>> {
+        let Some(raft) = self.raft(database, Some(shard)) else { return Ok(None) };
         let term = {
             let m = raft.metrics();
             let m = m.borrow_watched();
             if m.current_leader != Some(self.me()) {
-                return Ok(());
+                return Ok(None);
             }
             m.current_term
         };
+        let lead = Some(crate::raft::leader(term, self.me()));
         let key = (database.to_string(), shard);
         if self.settled.lock().get(&key) == Some(&term) {
-            return Ok(());
+            return Ok(lead);
         }
         let one = self.settling.lock().entry(key.clone()).or_default().clone();
         let _settling = one.lock();
         if self.settled.lock().get(&key) == Some(&term) {
-            return Ok(());
+            return Ok(lead);
         }
         let db = self.database(database)?;
         let mut caught_up = Ok(());
@@ -94,7 +98,7 @@ impl Cluster {
             log.forget_unheld();
         }
         self.settled.lock().insert(key, term);
-        Ok(())
+        Ok(lead)
     }
 
     /// Waits, for `most` at most, until this node has applied what was

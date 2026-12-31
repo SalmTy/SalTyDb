@@ -584,9 +584,13 @@ enum Proposed {
     TooLarge(String),
 }
 
-/// A write waiting to be proposed: the group, the write and where its
-/// outcome goes.
-type Waiting = (Raft, Change, std::sync::mpsc::SyncSender<Proposed>);
+/// A node's lead of a group in one term: what a shard's leader settled (see
+/// `settling`), and the writes it checked, hold for that one alone.
+type Lead = openraft::type_config::alias::CommittedLeaderIdOf<TypeConfig>;
+
+/// A write waiting to be proposed: the group with the lead it was checked in,
+/// the write and where its outcome goes.
+type Waiting = ((Raft, Option<Lead>), Change, std::sync::mpsc::SyncSender<Proposed>);
 
 /// Writes of one entry at most, and cells.
 const BATCH_WRITES: usize = 256;
@@ -594,12 +598,14 @@ const BATCH_CELLS: usize = 100_000;
 
 /// Proposes a write to a group and waits for it to be applied here. A
 /// command too large for one entry goes as pieces, an entry each (see
-/// `raft::Part`): it is applied with the last, whose answer is its own.
-async fn propose(raft: Raft, cmd: Cmd) -> Proposed {
+/// `raft::Part`): it is applied with the last, whose answer is its own. With
+/// a `lead`, only while this node has that one: in another term the group is
+/// answered not to be led, and nothing of the command is in its log.
+async fn propose((raft, lead): (Raft, Option<Lead>), cmd: Cmd) -> Proposed {
     use crate::raft::{Whole, ENTRY_BYTES, PART_BYTES};
     let mut pieces = match cmd.into_pieces(PART_BYTES, ENTRY_BYTES) {
         Ok(pieces) => pieces,
-        Err(Whole::Entry(cmd)) => return propose_entry(&raft, cmd, WRITE_TIMEOUT).await,
+        Err(Whole::Entry(cmd)) => return propose_entry(&raft, lead, cmd, WRITE_TIMEOUT).await,
         // (Not proposed: the log takes no entry of that size.)
         Err(Whole::TooLarge(bytes)) => {
             return Proposed::TooLarge(format!(
@@ -613,7 +619,7 @@ async fn propose(raft: Raft, cmd: Cmd) -> Proposed {
     while let Some(piece) = pieces.next_piece().await {
         // (The last piece is answered once the whole command is applied.)
         let wait = if i + 1 == of { WRITE_TIMEOUT + Duration::from_millis(of as u64 * 250) } else { WRITE_TIMEOUT };
-        outcome = propose_entry(&raft, piece, wait).await;
+        outcome = propose_entry(&raft, lead, piece, wait).await;
         i += 1;
         if !matches!(&outcome, Proposed::Reply(r) if r.error.is_none()) {
             return outcome;
@@ -625,8 +631,19 @@ async fn propose(raft: Raft, cmd: Cmd) -> Proposed {
     outcome
 }
 
-async fn propose_entry(raft: &Raft, cmd: Cmd, wait: Duration) -> Proposed {
-    match tokio::time::timeout(wait, raft.client_write(cmd)).await {
+async fn propose_entry(raft: &Raft, lead: Option<Lead>, cmd: Cmd, wait: Duration) -> Proposed {
+    // (The lead is compared as the entry is taken into the log: asked about
+    // here, it could be lost and won again before that.)
+    let write = async {
+        let Some(lead) = lead else { return raft.client_write(cmd).await };
+        let (responder, done) = openraft::impls::ProgressResponder::complete_only();
+        raft.write(cmd).with_leader(lead).responder(responder).await.map_err(RaftError::Fatal)?;
+        match done.await {
+            Ok(done) => done.map_err(RaftError::APIError),
+            Err(_) => Err(RaftError::Fatal(openraft::errors::Fatal::Stopped)),
+        }
+    };
+    match tokio::time::timeout(wait, write).await {
         Err(_) => Proposed::TimedOut,
         Ok(Ok(resp)) => Proposed::Reply(resp.data),
         // (Also a leader that a majority has not acknowledged for its
@@ -651,27 +668,40 @@ async fn proposer(mut waiting: tokio::sync::mpsc::UnboundedReceiver<Waiting>) {
     // (Whoever's they are: the entry's log record says whose each of its
     // operations is. Held to one user an entry, sixty-four planners saving
     // under their own names got an entry, and its sync, each.)
+    // (One checked in another lead than those before it: of the next entry.
+    // An entry is made in one lead, and holds what was checked in that one.)
+    let mut over = None;
     loop {
-        let Some(first) = waiting.recv().await else { break };
+        let first = match over.take() {
+            Some(first) => first,
+            None => match waiting.recv().await {
+                Some(first) => first,
+                None => break,
+            },
+        };
         let mut count = cells(&first.1);
         let mut writes = vec![first];
         while writes.len() < BATCH_WRITES && count < BATCH_CELLS {
             match waiting.try_recv() {
-                Ok(next) => {
+                Ok(next) if next.0 .1 == writes[0].0 .1 => {
                     count += cells(&next.1);
                     writes.push(next);
+                }
+                Ok(next) => {
+                    over = Some(next);
+                    break;
                 }
                 Err(_) => break,
             }
         }
-        let raft = writes[0].0.clone();
+        let to_group = writes[0].0.clone();
         if writes.len() == 1 {
             let (_, change, to) = writes.pop().expect("one write");
-            let _ = to.send(propose(raft, Cmd::Write(change)).await);
+            let _ = to.send(propose(to_group, Cmd::Write(change)).await);
             continue;
         }
         let (writes, to): (Vec<Change>, Vec<_>) = writes.into_iter().map(|(_, change, to)| (change, to)).unzip();
-        let outcome = propose(raft, Cmd::Batch { timestamp_us: now_us(), writes }).await;
+        let outcome = propose(to_group, Cmd::Batch { timestamp_us: now_us(), writes }).await;
         match outcome {
             Proposed::Reply(reply) if reply.batch.len() == to.len() => {
                 for (to, reply) in to.iter().zip(reply.batch) {
@@ -1851,15 +1881,21 @@ impl Cluster {
         // (An error until here is one of a write that was not proposed: also
         // where it says that another node, asked for a cell a rule reads, did
         // not answer.)
-        let (ops, shard, accepted) = match group {
+        let (ops, shard, accepted, lead) = match group {
             None => {
                 self.log_is_past(db.name(), None, db.applied_lsn(None), CATALOG_ASK)?;
-                (db.prepare_catalog(ops).map_err(unsent)?, None, None)
+                (db.prepare_catalog(ops).map_err(unsent)?, None, None, None)
             }
+            // (Made in the lead it is checked in or not at all: a write waits
+            // here for the cube's owner, and this node may lose the lead
+            // meanwhile and win it again, with what other leaders took and
+            // where they moved the cube not known here yet.)
             Some(shard) => {
-                self.settle_shard(db.name(), shard, CATALOG_ASK)?;
+                let Some(lead) = self.settle_shard(db.name(), shard, CATALOG_ASK)? else {
+                    return Ok(Msg::NotLeader { leader: self.raft_leader(&raft) });
+                };
                 let (w, accepted) = db.prepare_shard(shard, &ops, holder).map_err(unsent)?;
-                (ops, Some(w), Some(accepted))
+                (ops, Some(w), Some(accepted), Some(lead))
             }
         };
         let change = Change { timestamp_us: now_us(), ops, shard, user: saltydb_core::audit::acting() };
@@ -1872,7 +1908,7 @@ impl Cluster {
             // puts those waiting together into one entry.
             Some(shard) if Database::batchable(&change.ops) => {
                 let (tx, rx) = std::sync::mpsc::sync_channel(1);
-                let mut waiting = (raft, change, tx);
+                let mut waiting = ((raft, lead), change, tx);
                 loop {
                     let proposer = {
                         let mut proposers = self.proposers.lock();
@@ -1896,7 +1932,7 @@ impl Cluster {
                 }
                 rx.recv().map_err(|_| io_err("cluster runtime stopped"))?
             }
-            _ => self.run(propose(raft, Cmd::Write(change)))?,
+            _ => self.run(propose((raft, lead), Cmd::Write(change)))?,
         };
         match proposed {
             Proposed::Reply(reply) => match reply.error {

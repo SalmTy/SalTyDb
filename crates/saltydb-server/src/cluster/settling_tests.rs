@@ -69,9 +69,12 @@ fn a_shard_is_settled_once_a_majority_told_how_far_the_catalog_is() {
     // It answers with an error; it could not be reached a moment ago.
     assert_eq!(refused("fewer than a majority"), 1);
     *says.lock() = Some(Some(entry(5, first)));
-    cluster.peer(2).unwrap().mark_down();
+    // (For longer than the second a node is taken to be down for: that ran out
+    // on a busy machine before the shard was asked about, and node b answered.)
+    let down = |until: Option<Instant>| *cluster.peer(2).unwrap().down_until.lock() = until;
+    down(Some(Instant::now() + Duration::from_secs(600)));
     assert_eq!(refused("fewer than a majority"), 0);
-    *cluster.peer(2).unwrap().down_until.lock() = None;
+    down(None);
     // It has entries this node lacks: the last of its log is waited for.
     *says.lock() = Some(Some(entry(5, first + 3)));
     assert_eq!(refused("did not reach entry"), 1);

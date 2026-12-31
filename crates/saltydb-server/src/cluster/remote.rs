@@ -302,7 +302,7 @@ impl Remote for Cluster {
                     saltydb_core::cancel::check()?;
                     std::thread::sleep(Duration::from_millis(100));
                 }
-                done => return done,
+                done => return done.map(drop),
             }
         }
     }

@@ -56,12 +56,20 @@ fn wait_cell(nodes: &[&Node], cube: &str, value: f64) {
     wait_long(&format!("{value} in {cube} on every node"), has, || said(nodes));
 }
 
-/// Makes `leader` lead the catalog, the others standing still meanwhile.
+/// Makes `leader` lead the catalog, the others standing still meanwhile. (Not
+/// while one of them has more of the log: that one votes for nobody with less,
+/// and sends nothing while it stands still. A leader elected the moment before
+/// has an entry of its own that the others lack, and with a node of the four
+/// stopped its vote is needed: nobody was elected for as long as it was held.)
 fn lead_catalog(leader: &Node, others: &[&Node]) {
     let hold = |held| others.iter().for_each(|n| cluster(n).hold("P", None, held).unwrap());
-    hold(true);
     let all: Vec<&Node> = others.iter().copied().chain([leader]).collect();
-    let leads = || cluster(leader).raft("P", None).is_some_and(|r| cluster(leader).leads_now(&r, "P", None));
+    let logged = |n: &Node| cluster(n).catalog_logged("P").unwrap();
+    let behind = || others.iter().any(|n| logged(n) > logged(leader));
+    let leads = || {
+        hold(!behind());
+        cluster(leader).raft("P", None).is_some_and(|r| cluster(leader).leads_now(&r, "P", None))
+    };
     wait_long("the chosen node to lead the catalog", leads, || said(&all));
     hold(false);
 }
