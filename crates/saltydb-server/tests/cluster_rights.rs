@@ -178,6 +178,21 @@ impl Cluster {
         self.nodes[n].ok("POST", &format!("Cubes('{cube}')/{SCHEMA_ALIAS}.UpdateCells"), body);
     }
 
+    /// The gate shut (1) or opened (0) through node `n`, and every node's
+    /// copy of it so: a copy answers with what its node has heard of, and the
+    /// writer is told once most of the copies have it, not all. (A right that
+    /// rests on it was looked at at a node that had not heard yet.)
+    #[track_caller]
+    fn gate(&self, n: usize, shut: i64) {
+        self.put(n, "Gate", &["r1", "v"], json!(shut));
+        for node in &self.nodes {
+            until(&format!("the gate at node {}", node.id), || match node.rows(ADMIN, "Gate")?[1] {
+                Some(v) if v.unwrap_or(0) == shut => Ok(()),
+                v => Err(format!("{v:?}, not {shut}")),
+            });
+        }
+    }
+
     fn move_to(&self, cube: &str, shard: u32) {
         self.nodes[0].ok("POST", &format!("Cubes('{cube}')/saltydb.MoveToShard"), json!({ "Shard": shard }));
         self.settle();
@@ -418,12 +433,12 @@ fn rights_changed_through_one_node_count_at_every_node_after_a_loss_and_a_move()
         }
     };
     round(&cl, true, "as made");
-    cl.put(1, "Gate", &["r1", "v"], json!(1));
+    cl.gate(1, 1);
     round(&cl, false, "the gate shut");
     let gone = cl.leader("Gate");
     cl.lose(gone);
     round(&cl, false, "after the gate's leader was lost");
-    cl.put(0, "Gate", &["r1", "v"], json!(0));
+    cl.gate(0, 0);
     round(&cl, true, "the gate opened under another leader");
     for cube in ["Gate", "Pier"] {
         let to = (cl.shard(cube) + 1) % 3;
@@ -431,7 +446,7 @@ fn rights_changed_through_one_node_count_at_every_node_after_a_loss_and_a_move()
         assert_eq!(cl.shard(cube), to);
     }
     round(&cl, true, "moved");
-    cl.put(1, "Gate", &["r1", "v"], json!(1));
+    cl.gate(1, 1);
     round(&cl, false, "the gate shut on its new shard");
     let path = "Cubes('%7DCellSecurity_Pier')/saltydb.MoveToShard";
     let (status, text) = cl.nodes[0].call(ADMIN, "POST", path, &json!({ "Shard": 1 }));
