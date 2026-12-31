@@ -5,7 +5,7 @@
 use saltydb_core::name_prefix;
 
 use saltydb_core::security::{ElementFilter, Level, Principal, ADMIN, DATA_ADMIN, SECURITY_ADMIN};
-use saltydb_core::Op;
+use saltydb_core::{AttrValue, AttributeKind, Op};
 
 use crate::*;
 
@@ -517,4 +517,33 @@ fn a_built_in_group_leaves_another_hierarchy() {
     drop(m);
     // (Out of the leaves is out of every hierarchy.)
     assert!(db.execute(vec![delete("}Groups", "Leaves", "ADMIN")]).is_err());
+}
+
+/// A cube is not made under a name that is another's alias in `}Cubes`, also
+/// where the change is proposed to a cluster; and where the alias comes in the
+/// same transaction, the rights written as the cube is made are written on no
+/// other.
+#[test]
+fn a_cube_made_under_an_alias_of_another_gives_no_right_on_that() {
+    let db = guarded();
+    let dimensions = ["}Cubes", "}Groups"].map(String::from).to_vec();
+    db.execute(vec![Op::CreateCube { name: "}CubeSecurity".into(), dimensions }]).unwrap();
+    let attribute = |d: &str, kind| Op::AddAttribute { dimension: d.into(), name: "Cap".into(), kind };
+    let alias = |to: &str| Op::SetAttribute {
+        dimension: "}Cubes".into(),
+        hierarchy: String::new(),
+        element: "}ClientGroups".into(),
+        attribute: "Cap".into(),
+        value: Some(AttrValue::Text(to.into())),
+    };
+    db.execute(vec![attribute("}Cubes", AttributeKind::Alias), alias("}ElementAttributes_A")]).unwrap();
+    let make = || vec![attribute("A", AttributeKind::String)];
+    for e in [db.execute(make()).unwrap_err(), db.prepare_catalog(make()).unwrap_err()] {
+        assert!(e.to_string().contains("is an alias of '}ClientGroups' in }Cubes"), "{e}");
+    }
+    // (Taken away before it, the alias is in nobody's way.)
+    db.prepare_catalog([vec![alias("")], make()].concat()).unwrap();
+    db.execute(vec![alias("")]).unwrap();
+    db.execute([vec![alias("}ElementAttributes_A")], make()].concat()).unwrap();
+    assert_eq!(text(&db, "}CubeSecurity", &["}ClientGroups", "G1"]), "");
 }

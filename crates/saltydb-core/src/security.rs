@@ -261,6 +261,13 @@ fn is_dimension_of_rights(dimension: &str) -> bool {
         .any(|d| crate::name::names_equal(d, dimension))
 }
 
+/// Whether a dimension lists the objects of the model that rights are given
+/// on. (An element taken out of one takes the rights on its object with it,
+/// and leaves its name to be another's alias.)
+fn is_list_of_objects(dimension: &str) -> bool {
+    [CUBES, DIMENSIONS, PROCESSES, CHORES].iter().any(|d| crate::name::names_equal(d, dimension))
+}
+
 /// Whether a cube holds the attributes of the users or of the groups.
 pub fn is_security_attribute_cube(cube: &str) -> bool {
     crate::name::with_key(cube, |k| {
@@ -274,7 +281,7 @@ pub fn is_security_attribute_cube(cube: &str) -> bool {
 /// cells, rules, the cubes themselves). What a process without security
 /// access (`HasSecurityAccess`) may not do, by whichever function. (An
 /// element taken out of a dimension of rights counts too, and one made a
-/// total: the cells over it go.) Names are compared as the model resolves them (case and spaces ignored).
+/// total: the cells over it go. So does one taken out of a list of objects.) Names are compared as the model resolves them (case and spaces ignored).
 pub fn touches_security(op: &crate::Op) -> bool {
     use crate::Op;
     match op {
@@ -284,11 +291,11 @@ pub fn touches_security(op: &crate::Op) -> bool {
         | Op::DetachElement { dimension, .. }
         | Op::ReleaseElements { dimension }
         | Op::ReplaceHierarchy { dimension, .. }
-        | Op::AddEdge { dimension, .. }
-            if is_dimension_of_rights(dimension) =>
+            if is_dimension_of_rights(dimension) || is_list_of_objects(dimension) =>
         {
             true
         }
+        Op::AddEdge { dimension, .. } if is_dimension_of_rights(dimension) => true,
         Op::CreateUser { .. }
         | Op::UpdateUser { .. }
         | Op::DeleteUser { .. }
@@ -331,7 +338,7 @@ pub fn touches_security(op: &crate::Op) -> bool {
 /// Whether a change of the model is a change of the users, the groups or
 /// the security cubes, which data administrators (who change the model) do
 /// not make: the elements and hierarchies of `}Clients` and `}Groups`, an
-/// element taken out of the dimensions of rights, a security cube made
+/// element taken out of the dimensions of rights or the lists of objects, a security cube made
 /// (until rights are written in it, it hides what it is for from
 /// everybody), its rules, its clearing and its deletion, and the attributes
 /// of `}Clients` and `}Groups`, by their definitions or by the rules of
@@ -1173,7 +1180,9 @@ impl Principal {
         }
         // The user's entry in `}CubeSecurity` (`None`: there is no such cube).
         let entry = match (model.cube(CUBE_SECURITY), model.dimension(CUBES)) {
-            (Ok(sec), Ok(cubes)) => Some(match cubes.lookup_default(cube) {
+            // (By its own name: with an alias of that name another cube's
+            // rights held for it.)
+            (Ok(sec), Ok(cubes)) => Some(match cubes.own_default(cube) {
                 Some(id) => self.level_in(model, sec, id, Level::Admin),
                 None => Level::None,
             }),
@@ -1356,7 +1365,7 @@ impl Principal {
         if let Some(level) = crate::name::with_key(object, |k| known.levels.get(k).copied()) {
             return level;
         }
-        let level = match dim.lookup_default(object) {
+        let level = match dim.own_default(object) {
             Some(id) => self.level_in(model, sec, id, Level::Admin),
             None => Level::None,
         };
@@ -1375,7 +1384,7 @@ impl Principal {
             return l;
         }
         let level = match (model.cube(DIMENSION_SECURITY), model.dimension(DIMENSIONS)) {
-            (Ok(sec), Ok(dims)) => match dims.lookup_default(dim) {
+            (Ok(sec), Ok(dims)) => match dims.own_default(dim) {
                 Some(id) => self.level_in(model, sec, id, Level::Admin),
                 None if dim.starts_with('}') => match crate::cube::is_attribute_object_name(dim) {
                     true if !self.every_element
@@ -2178,5 +2187,36 @@ mod gate_tests {
             assert!(!is_security_cube(other) && !touches_security(&Op::DeleteCube { name: other.into() }), "{other}");
         }
         assert!(!touches_security(&Op::DeleteDimension { name: "Clients".into() }));
+        // Of the lists of objects, what takes an element out; not what adds
+        // one or puts it under another, nor their attributes.
+        for list in ["}Cubes", "} dimensions", "}Processes", "}Chores"] {
+            let (dimension, hierarchy, name) = (list.to_string(), String::new(), "x".to_string());
+            for op in [
+                Op::DeleteElement { dimension: dimension.clone(), hierarchy: hierarchy.clone(), name: name.clone() },
+                Op::DetachElement { dimension: dimension.clone(), hierarchy: hierarchy.clone(), name: name.clone() },
+                Op::DeleteDimension { name: dimension.clone() },
+            ] {
+                assert!(touches_security(&op) && is_administrators_change(&op, true), "{op:?}");
+            }
+            let element_type = crate::ElementType::Numeric;
+            for op in [
+                Op::AddElement {
+                    dimension: dimension.clone(),
+                    hierarchy: hierarchy.clone(),
+                    name: name.clone(),
+                    element_type,
+                },
+                Op::AddEdge {
+                    dimension: dimension.clone(),
+                    hierarchy,
+                    parent: "all".into(),
+                    child: name.clone(),
+                    weight: 1.0,
+                },
+                Op::AddAttribute { dimension, name, kind: crate::AttributeKind::Alias },
+            ] {
+                assert!(!touches_security(&op), "{op:?}");
+            }
+        }
     }
 }

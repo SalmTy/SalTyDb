@@ -68,7 +68,7 @@ pub(super) fn stage_attribute_objects(
 pub(super) fn grant_on_making(model: &mut Model, name: &str, effects: &mut Vec<Effect>) -> Result<()> {
     let Some(cube) = crate::picklist::cube_of_control(name) else { return Ok(()) };
     let (Ok(sec), Ok(listing)) = (model.cube(CUBE_SECURITY), model.dimension(CUBES)) else { return Ok(()) };
-    let Some(id) = listing.lookup_default(cube) else { return Ok(()) };
+    let Some(id) = listing.own_default(cube) else { return Ok(()) };
     if !is_rights_cube(model, sec) {
         return Ok(());
     }
@@ -100,6 +100,8 @@ fn is_rights_cube(model: &Model, sec: &Cube) -> bool {
 }
 
 /// Writes `level` in `}CubeSecurity` for cube `cube` and each of `groups`.
+/// (At the cube's own element: at one that had its name for an alias, every
+/// group got `WRITE` on another cube.)
 fn grant(model: &mut Model, cube: &str, groups: &[ElementId], level: &str, effects: &mut Vec<Effect>) -> Result<()> {
     if groups.is_empty() {
         return Ok(());
@@ -108,7 +110,7 @@ fn grant(model: &mut Model, cube: &str, groups: &[ElementId], level: &str, effec
     if !is_rights_cube(model, sec) {
         return Ok(());
     }
-    let Some(id) = listing.lookup_default(cube) else { return Ok(()) };
+    let Some(id) = listing.own_default(cube) else { return Ok(()) };
     let cells: Vec<CellWrite> =
         groups.iter().map(|&g| CellWrite { coords: vec![id, g], value: CellValue::String(level.into()) }).collect();
     let (cube, writes) = validate_writes(model, CUBE_SECURITY, &cells, false)?;

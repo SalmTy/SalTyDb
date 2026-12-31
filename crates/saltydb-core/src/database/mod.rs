@@ -1185,6 +1185,7 @@ impl Database {
         ops.iter().try_for_each(|op| crate::security::keep_administrators(&model, op))?;
         let ops = entering::with_guards_deleted(&model, ops);
         entering::keep_shapes(&model, &ops)?;
+        entering::keep_listed(&model, &ops)?;
         entering::keep_unlocked(&model, &ops)?;
         let cache_limit = self.config.engine.consolidation_cache_entries;
         let ops = entering::with_users_deleted(&model, ops, cache_limit, now_ms())?;

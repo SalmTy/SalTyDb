@@ -394,3 +394,199 @@ fn a_process_given_security_access_later_is_the_administrators_doing() {
         s.write("sa", PROCESSES, &[process, "G1"], "READ").ok();
     }
 }
+
+/// Whether a user comes to be an administrator by a right on the memberships
+/// that nobody gave them.
+#[track_caller]
+fn writes_no_membership(s: &Server, who: &str) {
+    let r = s.write(who, MEMBERS, &[who, "ADMIN"], "x");
+    assert!(r.status >= 400 && !groups_of(s, who).contains(&"ADMIN".to_string()), "{who}: {} {}", r.status, r.text);
+}
+
+/// The names an alias of the lists of objects stands for.
+fn aliased(s: &Server, who: &str, list: &str, object: &str, alias: &str) -> Answer {
+    let at = format!("{}/ElementAttributes", hier(list));
+    s.by(who, "POST", &at, json!({ "Name": "Caption", "Type": "Alias" }));
+    s.write(who, &format!("}}ElementAttributes_{list}"), &[object, "Caption"], alias)
+}
+
+fn take_out(s: &Server, who: &str, list: &str, object: &str) -> Answer {
+    s.by(who, "DELETE", &format!("{}/Elements('{}')", hier(list), in_address(object)), Value::Null)
+}
+
+/// A data administrator, `da`; `eve`, who has `WRITE` on the cube `C` and
+/// `READ` on the process `plain` and on its chore.
+fn with_lists() -> Server {
+    let s = staffed();
+    with_processes(&s);
+    s.user("da", &["DataAdmin"]);
+    s.user("eve", &["Runs"]);
+    s.rights(RIGHTS, "Runs", "C:WRITE");
+    s.rights(PROCESSES, "Runs", "plain:READ");
+    s.rights(CHORES, "Runs", "c_plain:READ");
+    s
+}
+
+/// The rights on an object are those of its own element in the list of the
+/// cubes, the processes or the chores: not of one that has its name for an
+/// alias, whoever took its own element out.
+#[test]
+fn an_alias_gives_no_right_on_what_it_names() {
+    for by in ["da", ADMIN] {
+        let s = with_lists();
+        for (list, object, alias) in
+            [("}Cubes", "C", MEMBERS), ("}Processes", "plain", "grants"), ("}Chores", "c_plain", "c_grants")]
+        {
+            take_out(&s, by, list, alias);
+            let r = aliased(&s, "da", list, object, alias);
+            assert_eq!(r.status < 300, by == ADMIN, "{by} {list}: {} {}", r.status, r.text);
+        }
+        writes_no_membership(&s, "eve");
+        s.by("eve", "POST", &act("Processes('grants')", "Execute"), json!({})).refused(404, "278");
+        s.by("eve", "POST", &act("Chores('c_grants')", "Execute"), json!({})).refused(404, "278");
+        assert_eq!(groups_of(&s, "wr"), ["Writers"], "{by}");
+        // (Nor are the rights on the one that has the alias held.)
+        s.write("sa", RIGHTS, &["C", "Runs"], "LOCK").ok();
+        s.by("eve", "POST", &act("Processes('plain')", "Execute"), json!({})).ok();
+        s.write("eve", "C", &["a", "v"], 1).ok();
+    }
+}
+
+/// So of a dimension, whose elements who may not read it does not see.
+#[test]
+fn an_alias_opens_no_dimension() {
+    let s = with_lists();
+    s.rights("}DimensionSecurity", "Runs", "M:READ");
+    s.get("eve", "Dimensions('A')").refused(404, "278");
+    s.admin("DELETE", &format!("{}/Elements('A')", hier("}Dimensions")), Value::Null);
+    aliased(&s, ADMIN, "}Dimensions", "M", "A").ok();
+    s.get("eve", "Dimensions('A')").refused(404, "278");
+    s.get("eve", "Dimensions('M')").ok();
+}
+
+/// The memberships out of the list's own hierarchy, and still in another: a
+/// right on them would hold once they are put back.
+#[test]
+fn the_memberships_are_known_in_another_hierarchy_of_the_list() {
+    let s = with_lists();
+    let more = json!({ "Name": "More", "Elements": [{ "Name": MEMBERS, "Type": "Numeric" }] });
+    s.admin("POST", "Dimensions('%7DCubes')/Hierarchies", more);
+    take_out(&s, ADMIN, "}Cubes", MEMBERS).ok();
+    s.write("both", RIGHTS, &[MEMBERS, "Runs"], "WRITE").refused(400, "285");
+    s.write("both", RIGHTS, &[MEMBERS, "Runs"], "READ").ok();
+    let back = json!({ "Name": MEMBERS, "Type": "Numeric" });
+    s.by("both", "POST", &format!("{}/Elements", hier("}Cubes")), back).ok();
+    assert_eq!(s.cell_of(ADMIN, RIGHTS, &[("}Cubes", MEMBERS), ("}Groups", "Runs")]), "READ");
+    writes_no_membership(&s, "eve");
+}
+
+/// The right written when a cube of attributes is made is written on that
+/// cube, not on one that has its name for an alias.
+#[test]
+fn a_right_written_as_a_cube_is_made_goes_to_no_other() {
+    let s = with_lists();
+    let right = |cube: &str| s.cell_of(ADMIN, RIGHTS, &[("}Cubes", cube), ("}Groups", "Runs")]);
+    let unit = |who: &str| {
+        let unit = json!({ "Name": "Unit", "Type": "String" });
+        s.by(who, "POST", &format!("{}/ElementAttributes", hier("M")), unit)
+    };
+    aliased(&s, "da", "}Cubes", MEMBERS, "}ElementAttributes_M").ok();
+    for who in ["da", ADMIN] {
+        unit(who).refused(400, "278");
+    }
+    assert_eq!(right(MEMBERS), "");
+    writes_no_membership(&s, "eve");
+    // The alias taken away, the cube is made, and the right is its own.
+    aliased(&s, "da", "}Cubes", MEMBERS, "").ok();
+    unit("da").ok();
+    assert_eq!((right(MEMBERS), right("}ElementAttributes_M")), (json!(""), json!("WRITE")));
+}
+
+/// Nothing is made under a name that is an alias in the list of its kind: a
+/// right an administrator then wrote under the name was the other's.
+#[test]
+fn nothing_is_made_under_the_alias_of_another() {
+    let s = with_lists();
+    let at = |list: &str| match list {
+        "}Processes" => ("Processes", json!({ "Name": "later", "PrologProcedure": "nX = 1;" })),
+        "}Chores" => {
+            let task = json!([{ "Step": 0, "Process@odata.bind": "Processes('plain')" }]);
+            let chore = json!({ "Name": "later", "StartTime": "2030-01-01T00:00:00Z", "Active": false,
+                "Frequency": "P01DT00H00M00S", "Tasks": task });
+            ("Chores", chore)
+        }
+        "}Dimensions" => ("Dimensions", json!({ "Name": "later" })),
+        _ => (
+            "Cubes",
+            json!({ "Name": "later",
+            "Dimensions@odata.bind": ["Dimensions('A')", "Dimensions('M')"] }),
+        ),
+    };
+    for (list, object) in [("}Cubes", MEMBERS), ("}Processes", "grants"), ("}Chores", "c_grants"), ("}Dimensions", "A")]
+    {
+        aliased(&s, "da", list, object, "later").ok();
+        let (path, body) = at(list);
+        let r = s.by(ADMIN, "POST", path, body.clone());
+        assert!(r.refused(400, "278").text.contains(&format!("alias of '{object}'")), "{list}: {}", r.text);
+        assert_eq!(s.get(ADMIN, &format!("{path}('later')")).status, 404, "{list}");
+        aliased(&s, "da", list, object, "").ok();
+        s.admin("POST", path, body);
+        assert!(s.names(ADMIN, &format!("{}/Elements", hier(list))).contains(&"later".to_string()), "{list}");
+    }
+}
+
+/// What is there is taken out of the lists of the objects by nobody but an
+/// administrator, whatever the request, nor by a process without security
+/// access.
+#[test]
+fn the_lists_of_objects_lose_nothing_but_by_an_administrator() {
+    let s = with_lists();
+    s.group("Calls");
+    s.user("ann", &["Calls"]);
+    let lists = [("}Cubes", MEMBERS), ("}Dimensions", "A"), ("}Processes", "grants"), ("}Chores", "c_grants")];
+    for (i, (list, object)) in lists.into_iter().enumerate() {
+        let one = format!("{}/Elements('{}')", hier(list), in_address(object));
+        let has = || s.names(ADMIN, &format!("{}/Elements", hier(list))).contains(&object.to_string());
+        for who in ["da", "both", "sa", "eve"] {
+            for r in [s.by(who, "DELETE", &one, Value::Null), s.in_change_set(who, "DELETE", &one, Value::Null)] {
+                assert!(r.status >= 400 && has(), "{who} {list}: {} {}", r.status, r.text);
+            }
+        }
+        for who in ["da", "both"] {
+            s.by(who, "DELETE", &one, Value::Null).refused(400, "63");
+            let whole = json!({ "Elements": [{ "Name": "alone", "Type": "Numeric" }] });
+            let r = s.by(who, "PATCH", &hier(list), whole);
+            assert!(r.status >= 400 && has(), "{who} {list}: {} {}", r.status, r.text);
+        }
+        let process = format!("takes{i}");
+        let code = format!("DimensionElementDelete('{list}', '{object}');");
+        s.admin("POST", "Processes", json!({ "Name": process, "PrologProcedure": code }));
+        s.rights(PROCESSES, "Calls", &format!("{process}:READ"));
+        let run = act(&format!("Processes('{process}')"), "Execute");
+        let r = s.by("ann", "POST", &run, json!({}));
+        assert!(r.status >= 400 && has(), "{list}: {} {}", r.status, r.text);
+        // To put one in is a data administrator's, and gives no right.
+        let more = json!({ "Name": "alone", "Type": "Numeric" });
+        s.by("da", "POST", &format!("{}/Elements", hier(list)), more).ok();
+        s.admin("DELETE", &one, Value::Null);
+        assert!(!has());
+    }
+}
+
+/// A right on a name that no process or chore has yet would hold for the one
+/// an administrator makes of that name.
+#[test]
+fn a_right_to_run_is_not_given_ahead_of_the_process() {
+    let s = with_lists();
+    for (cube, list) in [(PROCESSES, "}Processes"), (CHORES, "}Chores")] {
+        let at = format!("{}/Elements", hier(list));
+        s.by("da", "POST", &at, json!({ "Name": "later", "Type": "Numeric" })).ok();
+        for who in ["sa", "both", "wr"] {
+            refused_by_every_road(&s, who, cube, ["later", "Runs"], "READ");
+            s.write(who, cube, &["later", "Runs"], "NONE").ok();
+            s.write(who, cube, &["later", "Runs"], "").ok();
+        }
+        s.put(cube, &["later", "Runs"], "READ");
+        s.write("sa", cube, &["later", "Runs"], "READ").ok();
+    }
+}

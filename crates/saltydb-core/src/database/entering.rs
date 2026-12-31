@@ -176,6 +176,50 @@ pub(super) fn with_users_deleted(model: &Model, ops: Vec<Op>, cache_limit: usize
     Ok(out)
 }
 
+/// Refuses to make a cube, a dimension, a process or a chore whose name is
+/// written as an alias of another in the list of its kind (`}Cubes`,
+/// `}Dimensions`, `}Processes`, `}Chores`): the list would not have it, and a
+/// right written under its name would be the other's. (Not where an
+/// operation before it changes the list or its attributes: the alias may be
+/// gone by then.)
+pub(super) fn keep_listed(model: &Model, ops: &[Op]) -> Result<()> {
+    use crate::security::{CHORES, CUBES, DIMENSIONS, PROCESSES};
+    for (i, op) in ops.iter().enumerate() {
+        let (list, name) = match op {
+            Op::CreateCube { name, .. } => (CUBES, name.clone()),
+            Op::AddAttribute { dimension, .. }
+                if model.dimension(dimension).is_ok_and(|d| d.attributes().len() == 0) =>
+            {
+                (CUBES, format!("{ATTRIBUTES_PREFIX}{dimension}"))
+            }
+            Op::CreateDimension { name } | Op::CreateEmptyDimension { name } if !name.starts_with('}') => {
+                (DIMENSIONS, name.clone())
+            }
+            Op::SetProcess { process } if model.process(&process.name).is_err() => (PROCESSES, process.name.clone()),
+            Op::SetChore { chore } if model.chore(&chore.name).is_err() => (CHORES, chore.name.clone()),
+            _ => continue,
+        };
+        let Ok(listing) = model.dimension(list) else { continue };
+        let Some(other) = listing.alias_written(&name).filter(|e| listing.element(*e).is_some()) else { continue };
+        let attributes = format!("{ATTRIBUTES_PREFIX}{list}");
+        let changes = |op: &Op| match op {
+            Op::DeleteElement { dimension, .. }
+            | Op::DetachElement { dimension, .. }
+            | Op::ReplaceHierarchy { dimension, .. }
+            | Op::DeleteAttribute { dimension, .. }
+            | Op::SetAttribute { dimension, .. } => names_equal(dimension, list),
+            op => op.cells_of().is_some_and(|c| names_equal(c, &attributes)),
+        };
+        if !ops[..i].iter().any(changes) {
+            let other = listing.element_name(other);
+            return Err(Error::invalid(format!(
+                "the name '{name}' is an alias of '{other}' in {list}: take that away first"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// The cubes that restrict the cells of one: its cell security and its
 /// security overlay.
 fn guards(cube: &str) -> [String; 2] {

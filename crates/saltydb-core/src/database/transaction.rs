@@ -369,6 +369,7 @@ impl Transaction<'_> {
         }
         let ops = super::entering::with_guards_deleted(&self.model, ops);
         super::entering::keep_unlocked(&self.model, &ops)?;
+        super::entering::keep_listed(&self.model, &ops)?;
         let cache_limit = self.db.config.engine.consolidation_cache_entries;
         let mut ops = super::entering::with_users_deleted(&self.model, ops, cache_limit, self.now)?;
         if ops.iter().any(super::entering::clears_accounts) {

@@ -49,9 +49,9 @@ const WRITES_MEMBERSHIPS: &str =
 const WRITES_USERS: &str =
     "Only an administrator (ADMIN) gives a right of WRITE or more on users while a group writes }ClientGroups: it makes administrators of them.";
 const RUNS_PROCESS: &str =
-    "Only an administrator (ADMIN) gives READ on a process with HasSecurityAccess, or on one that calls such a process or may: whoever runs it changes security.";
+    "Only an administrator (ADMIN) gives READ on a process with HasSecurityAccess, on one that calls such a process or may, or on a name without a process: whoever runs it changes security.";
 const RUNS_CHORE: &str =
-    "Only an administrator (ADMIN) gives READ on a chore with a process that has HasSecurityAccess, or that calls such a process or may: whoever runs it changes security.";
+    "Only an administrator (ADMIN) gives READ on a chore with a process that has HasSecurityAccess, or that calls such a process or may, or on a name without a chore: whoever runs it changes security.";
 
 /// The rights in a security cube that lead to the administrators.
 enum Leads {
@@ -67,7 +67,11 @@ impl Leads {
     fn of(model: &Model, cube: &str) -> Option<Leads> {
         let is = |name: &str| names_equal(cube, name);
         if is(CUBE_SECURITY) {
-            return model.control_id(CUBES, CLIENT_GROUPS).map(Leads::Memberships);
+            // (By its own name, as the rights are read. Out of the list's own
+            // hierarchy it may be in another, and put back.)
+            let cubes = model.dimension(CUBES).ok()?;
+            let own = || cubes.hierarchies().find_map(|h| cubes.find_in(h, CLIENT_GROUPS));
+            return cubes.own_default(CLIENT_GROUPS).or_else(own).map(Leads::Memberships);
         }
         if is(PROCESS_SECURITY) {
             return Some(Leads::Processes);
@@ -121,15 +125,16 @@ impl<'a> Reach<'a> {
     }
 
     /// Whether an object of `}Processes` or `}Chores` changes security for
-    /// whoever may run it.
+    /// whoever may run it, or may come to: an element without its process or
+    /// chore holds the rights on whatever an administrator makes of its name.
     fn runs_security(&self, list: &str, object: ElementId) -> bool {
         let Some(name) = self.model.dimension(list).ok().filter(|d| d.element(object).is_some()) else { return false };
         let name = name.element_name(object);
         let mut runs = self.runs.borrow_mut();
         let runs = runs.get_or_insert_with(|| SecurityRuns::of(self.model));
         match names_equal(list, CHORES) {
-            true => self.model.chore(name).is_ok_and(|c| runs.chore(c)),
-            false => runs.process(name),
+            true => self.model.chore(name).map_or(true, |c| runs.chore(c)),
+            false => self.model.process(name).is_err() || runs.process(name),
         }
     }
 

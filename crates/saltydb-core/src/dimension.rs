@@ -1495,6 +1495,18 @@ impl Dimension {
         self.try_lookup_in(self.default_hierarchy()?, name)
     }
 
+    /// The element of the default hierarchy that has this name itself, no
+    /// alias: how the rights on an object are found in the list of the
+    /// objects of its kind.
+    pub fn own_default(&self, name: &str) -> Option<ElementId> {
+        self.find_in(self.default_hierarchy()?, name)
+    }
+
+    /// The element a name was written for as an alias (not one a rule gives).
+    pub(crate) fn alias_written(&self, name: &str) -> Option<ElementId> {
+        crate::name::with_key(name, |key| self.aliases.get(key).copied())
+    }
+
     /// The leaf of `Leaves` with this name: what a cell's address means by a
     /// name the default hierarchy does not have.
     pub fn other_leaf(&self, name: &str) -> Option<ElementId> {

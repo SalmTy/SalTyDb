@@ -580,7 +580,7 @@ comes into `DataAdmin` or a group with `WRITE` on `}ClientGroups`, or is in one,
 Security cubes (`}CubeSecurity`, `}ElementSecurity_<dim>`, ...) are ordinary cubes: create them with
 `POST Cubes` and write rights with `tm1.Update`. The rights that lead to the administrators are given by `ADMIN` alone, by whatever
 request (else `400`, code `285`): `WRITE` or more on `}ClientGroups`, and `READ` on a process that has `HasSecurityAccess`, on one
-that calls such a process, or on a chore of either; and the rules of `}CubeSecurity`, `}ProcessSecurity` and `}ChoreSecurity`
+that calls such a process, on a chore of either, or on a name in `}Processes` or `}Chores` that has no process or chore yet; and the rules of `}CubeSecurity`, `}ProcessSecurity` and `}ChoreSecurity`
 (`63`; [all of it](security.md#who-makes-a-data-administrator)).
 
 ## Logs
